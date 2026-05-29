@@ -1,0 +1,31 @@
+from glob import glob
+from setuptools import setup
+
+package_name = "tomato_moveit_teach"
+
+setup(
+    name=package_name,
+    version="0.1.0",
+    packages=[package_name],
+    data_files=[
+        ("share/ament_index/resource_index/packages", [f"resource/{package_name}"]),
+        (f"share/{package_name}", ["package.xml"]),
+        (f"share/{package_name}/config", glob("config/*.srdf") + glob("config/*.yaml")),
+        (f"share/{package_name}/launch", glob("launch/*.py")),
+        (f"share/{package_name}/rviz", glob("rviz/*.rviz")),
+    ],
+    install_requires=["setuptools"],
+    scripts=[
+        "scripts/tomato_scene_node",
+        "scripts/teach_grasp_marker",
+        "scripts/grasp_pose_saver",
+        "scripts/home_joint_state_publisher",
+        "scripts/planned_joint_saver",
+    ],
+    zip_safe=True,
+    maintainer="tomato_moveit_teach",
+    maintainer_email="user@example.com",
+    description="MoveIt/RViz teaching helpers for UR5 tomato grasp poses.",
+    license="Apache-2.0",
+    entry_points={},
+)

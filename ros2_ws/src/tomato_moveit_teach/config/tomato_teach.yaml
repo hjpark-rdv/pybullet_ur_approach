@@ -1,0 +1,6 @@
+object_position: [0.455, -0.175, 0.34]
+object_radius: 0.04
+base_frame: base_link
+tomato_frame: tomato_tf
+tool_frame: tool0
+output_path: /root/pybullet_ur_approach/taught_grasps_moveit.json

@@ -1,0 +1,299 @@
+from pathlib import Path
+
+import yaml
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.conditions import IfCondition
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def load_yaml(path: Path) -> dict:
+    with path.open("r", encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
+
+
+def load_robot_description(
+    repo_root: Path,
+    tool_length: float,
+    tool_radius: float,
+) -> str:
+    urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
+    urdf = urdf_path.read_text(encoding="utf-8")
+    mesh_root = (repo_root / "assets" / "ur5" / "meshes").resolve()
+    urdf = urdf.replace('filename="../meshes/', f'filename="file://{mesh_root}/')
+    return append_tool_gripper(urdf, tool_length, tool_radius)
+
+
+def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> str:
+    finger_len = 0.075
+    opening = 0.095
+    finger_thickness = 0.007
+    palm_depth = 0.012
+    grasp_z = palm_depth + finger_len * 0.62
+
+    tool_xml = f"""
+  <material name="tool_yellow">
+    <color rgba="0.95 0.86 0.18 1.0"/>
+  </material>
+  <material name="gripper_dark">
+    <color rgba="0.24 0.26 0.28 1.0"/>
+  </material>
+  <material name="gripper_blue">
+    <color rgba="0.0 0.35 1.0 1.0"/>
+  </material>
+  <material name="gripper_orange">
+    <color rgba="1.0 0.45 0.0 1.0"/>
+  </material>
+  <material name="gripper_blue_tip">
+    <color rgba="0.0 0.75 1.0 1.0"/>
+  </material>
+  <material name="gripper_orange_tip">
+    <color rgba="1.0 0.80 0.0 1.0"/>
+  </material>
+
+  <link name="tool_rod_link">
+    <visual>
+      <origin xyz="{tool_length * 0.5:.6f} 0 0" rpy="0 1.57079632679 0"/>
+      <geometry>
+        <cylinder radius="{tool_radius:.6f}" length="{tool_length:.6f}"/>
+      </geometry>
+      <material name="tool_yellow"/>
+    </visual>
+  </link>
+  <joint name="tool0_to_tool_rod" type="fixed">
+    <parent link="tool0"/>
+    <child link="tool_rod_link"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </joint>
+
+  <link name="tool_gripper_link">
+    <visual>
+      <origin xyz="0 0 {palm_depth * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{opening * 1.24:.6f} 0.028000 {palm_depth:.6f}"/>
+      </geometry>
+      <material name="gripper_dark"/>
+    </visual>
+    <visual>
+      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
+      </geometry>
+      <material name="gripper_blue"/>
+    </visual>
+    <visual>
+      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
+      </geometry>
+      <material name="gripper_orange"/>
+    </visual>
+    <visual>
+      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
+      </geometry>
+      <material name="gripper_blue_tip"/>
+    </visual>
+    <visual>
+      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
+      </geometry>
+      <material name="gripper_orange_tip"/>
+    </visual>
+  </link>
+  <joint name="tool_gripper_z_joint" type="revolute">
+    <parent link="tool0"/>
+    <child link="tool_gripper_link"/>
+    <origin xyz="{tool_length:.6f} 0 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit effort="5.0" lower="-3.14159265359" upper="3.14159265359" velocity="3.14159265359"/>
+  </joint>
+
+  <link name="grasp_tf"/>
+  <joint name="tool_gripper_to_grasp_tf" type="fixed">
+    <parent link="tool_gripper_link"/>
+    <child link="grasp_tf"/>
+    <origin xyz="0 0 {grasp_z:.6f}" rpy="0 0 0"/>
+  </joint>
+"""
+    return urdf.replace("</robot>", f"{tool_xml}\n</robot>")
+
+
+def launch_setup(context, *args, **kwargs):
+    package_share = Path(get_package_share_directory("tomato_moveit_teach"))
+    config_dir = package_share / "config"
+    rviz_config = package_share / "rviz" / "teach.rviz"
+
+    repo_root = Path(LaunchConfiguration("repo_root").perform(context)).expanduser().resolve()
+    object_position = [
+        float(LaunchConfiguration("object_x").perform(context)),
+        float(LaunchConfiguration("object_y").perform(context)),
+        float(LaunchConfiguration("object_z").perform(context)),
+    ]
+    object_radius = float(LaunchConfiguration("object_radius").perform(context))
+    output_path = str(Path(LaunchConfiguration("output_path").perform(context)).expanduser().resolve())
+    tool_length = float(LaunchConfiguration("tool_length").perform(context))
+    tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
+    gripper_z_rot = float(LaunchConfiguration("gripper_z_rot_deg").perform(context)) * 3.141592653589793 / 180.0
+    joint_names = [
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint",
+        "tool_gripper_z_joint",
+    ]
+    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0, gripper_z_rot]
+
+    robot_description = {
+        "robot_description": load_robot_description(
+            repo_root,
+            tool_length,
+            tool_radius,
+        )
+    }
+    robot_description_semantic = {
+        "robot_description_semantic": (config_dir / "ur5.srdf").read_text(encoding="utf-8")
+    }
+    robot_description_kinematics = {"robot_description_kinematics": load_yaml(config_dir / "kinematics.yaml")}
+    robot_description_planning = {"robot_description_planning": load_yaml(config_dir / "joint_limits.yaml")}
+    ompl_planning = load_yaml(config_dir / "ompl_planning.yaml")
+    moveit_controllers = load_yaml(config_dir / "moveit_controllers.yaml")
+
+    move_group_params = [
+        robot_description,
+        robot_description_semantic,
+        robot_description_kinematics,
+        robot_description_planning,
+        ompl_planning,
+        moveit_controllers,
+        {
+            "publish_robot_description": True,
+            "publish_robot_description_semantic": True,
+            "allow_trajectory_execution": True,
+            "capabilities": "",
+            "disable_capabilities": "",
+        },
+    ]
+
+    rviz_params = [
+        robot_description,
+        robot_description_semantic,
+        robot_description_kinematics,
+        robot_description_planning,
+        ompl_planning,
+    ]
+
+    return [
+        Node(
+            package="tf2_ros",
+            executable="static_transform_publisher",
+            arguments=["0", "0", "0", "0", "0", "0", "world", "base_link"],
+        ),
+        Node(
+            package="robot_state_publisher",
+            executable="robot_state_publisher",
+            parameters=[robot_description],
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
+            executable="home_joint_state_publisher",
+            parameters=[
+                {
+                    "output_path": output_path,
+                    "joint_names": joint_names,
+                    "joint_positions": joint_positions,
+                }
+            ],
+            output="screen",
+        ),
+        Node(
+            package="moveit_ros_move_group",
+            executable="move_group",
+            parameters=move_group_params,
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
+            executable="tomato_scene_node",
+            parameters=[
+                {
+                    "base_frame": "base_link",
+                    "tomato_frame": "tomato_tf",
+                    "object_position": object_position,
+                    "object_radius": object_radius,
+                }
+            ],
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
+            executable="grasp_pose_saver",
+            parameters=[
+                {
+                    "reference_frame": "tomato_tf",
+                    "tool_frame": "grasp_tf",
+                    "output_path": output_path,
+                }
+            ],
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
+            executable="planned_joint_saver",
+            parameters=[
+                robot_description,
+                {
+                    "output_path": output_path,
+                    "reference_frame": "base_link",
+                    "tool_frame": "grasp_tf",
+                }
+            ],
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
+            executable="teach_grasp_marker",
+            parameters=[
+                {
+                    "reference_frame": "tomato_tf",
+                    "grasp_frame": "taught_grasp_tf",
+                    "object_radius": object_radius,
+                    "output_path": output_path,
+                }
+            ],
+            output="screen",
+        ),
+        Node(
+            package="rviz2",
+            executable="rviz2",
+            arguments=["-d", str(rviz_config)],
+            parameters=rviz_params,
+            condition=IfCondition(LaunchConfiguration("use_rviz")),
+            output="screen",
+        ),
+    ]
+
+
+def generate_launch_description():
+    return LaunchDescription(
+        [
+            DeclareLaunchArgument("repo_root", default_value="/root/pybullet_ur_approach"),
+            DeclareLaunchArgument("object_x", default_value="0.455"),
+            DeclareLaunchArgument("object_y", default_value="-0.175"),
+            DeclareLaunchArgument("object_z", default_value="0.34"),
+            DeclareLaunchArgument("object_radius", default_value="0.04"),
+            DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
+            DeclareLaunchArgument("tool_length", default_value="0.15"),
+            DeclareLaunchArgument("tool_radius", default_value="0.006"),
+            DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
+            DeclareLaunchArgument("use_rviz", default_value="true"),
+            OpaqueFunction(function=launch_setup),
+        ]
+    )

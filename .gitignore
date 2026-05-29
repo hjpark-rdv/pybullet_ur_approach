@@ -1,2 +1,11 @@
 __pycache__/
 *.py[cod]
+
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+
+taught_grasps.json
+taught_grasps_moveit.json
+Tomato3D_obj_1_textured/
+base.obj

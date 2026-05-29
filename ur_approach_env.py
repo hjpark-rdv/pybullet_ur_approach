@@ -11,9 +11,9 @@ import argparse
 import json
 import math
 import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 import numpy as np
 import pybullet as p
@@ -23,6 +23,23 @@ import pybullet_data
 ROOT = Path(__file__).resolve().parent
 DEFAULT_ROBOT_URDF = ROOT / "assets" / "ur5" / "urdf" / "ur5.urdf"
 DEFAULT_TOMATO_MESH_DIR = ROOT / "Tomato3D_obj_1_textured"
+DEFAULT_MOVEIT_TAUGHT_GRASP = ROOT / "taught_grasps_moveit.json"
+LEGACY_DEFAULT_OBJECT_POS = (0.65, -0.25, 0.34)
+DEFAULT_OBJECT_DISTANCE_SCALE = 0.70
+DEFAULT_OBJECT_POS = (
+    LEGACY_DEFAULT_OBJECT_POS[0] * DEFAULT_OBJECT_DISTANCE_SCALE,
+    LEGACY_DEFAULT_OBJECT_POS[1] * DEFAULT_OBJECT_DISTANCE_SCALE,
+    LEGACY_DEFAULT_OBJECT_POS[2],
+)
+MOVEIT_ARM_JOINT_NAMES = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_joint",
+    "wrist_1_joint",
+    "wrist_2_joint",
+    "wrist_3_joint",
+)
+MOVEIT_GRIPPER_Z_JOINT_NAME = "tool_gripper_z_joint"
 
 
 @dataclass
@@ -45,6 +62,81 @@ class GraspResult:
     ee_position: tuple[float, float, float]
     tool_tip_position: tuple[float, float, float]
     object_position: tuple[float, float, float]
+
+
+def _number_from_mapping(mapping: Mapping[str, object], key: str, source: str) -> float:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{source} is missing numeric '{key}'.")
+    return float(value)
+
+
+def load_moveit_taught_grasp(
+    path: Path,
+    index: int = -1,
+) -> tuple[dict[str, float], float, dict[str, object]]:
+    path = Path(path).expanduser().resolve()
+    raw_data = json.loads(path.read_text(encoding="utf-8"))
+    records = raw_data if isinstance(raw_data, list) else [raw_data]
+    if not records:
+        raise ValueError(f"No taught grasp records found in {path}.")
+
+    try:
+        record = records[index]
+    except IndexError as exc:
+        raise ValueError(f"MoveIt taught grasp index {index} is out of range for {path}.") from exc
+    if not isinstance(record, Mapping):
+        raise ValueError(f"MoveIt taught grasp record at index {index} must be a JSON object.")
+
+    robot_joints = record.get("robot_joint_positions_rad")
+    if not isinstance(robot_joints, Mapping):
+        raise ValueError("MoveIt taught grasp must contain 'robot_joint_positions_rad'.")
+    robot_joint_positions = {
+        name: _number_from_mapping(robot_joints, name, "robot_joint_positions_rad")
+        for name in MOVEIT_ARM_JOINT_NAMES
+    }
+
+    gripper_joints = record.get("gripper_joint_positions_rad", {})
+    if not isinstance(gripper_joints, Mapping):
+        raise ValueError("'gripper_joint_positions_rad' must be a JSON object when present.")
+    gripper_z_rotation = 0.0
+    if MOVEIT_GRIPPER_Z_JOINT_NAME in gripper_joints:
+        gripper_z_rotation = _number_from_mapping(
+            gripper_joints,
+            MOVEIT_GRIPPER_Z_JOINT_NAME,
+            "gripper_joint_positions_rad",
+        )
+
+    return robot_joint_positions, gripper_z_rotation, dict(record)
+
+
+def relocate_saved_grasp_position(
+    saved_grasp_xyz: np.ndarray,
+    current_object_pos: Iterable[float],
+    record: Mapping[str, object],
+) -> tuple[np.ndarray, np.ndarray]:
+    current_object_xyz = np.array(tuple(current_object_pos), dtype=float)
+    source_object_xyz = np.array(LEGACY_DEFAULT_OBJECT_POS, dtype=float)
+    record_object_position = record.get("object_position")
+    if isinstance(record_object_position, Mapping):
+        source_object_xyz = np.array(
+            [
+                _number_from_mapping(record_object_position, "x", "object_position"),
+                _number_from_mapping(record_object_position, "y", "object_position"),
+                _number_from_mapping(record_object_position, "z", "object_position"),
+            ],
+            dtype=float,
+        )
+    elif isinstance(record_object_position, (list, tuple)) and len(record_object_position) == 3:
+        source_object_xyz = np.array([float(value) for value in record_object_position], dtype=float)
+    else:
+        saved_distance_to_legacy = float(np.linalg.norm(saved_grasp_xyz - source_object_xyz))
+        saved_distance_to_current = float(np.linalg.norm(saved_grasp_xyz - current_object_xyz))
+        if saved_distance_to_current <= saved_distance_to_legacy:
+            source_object_xyz = current_object_xyz
+
+    offset = current_object_xyz - source_object_xyz
+    return saved_grasp_xyz + offset, offset
 
 
 class URApproachEnv:
@@ -87,6 +179,9 @@ class URApproachEnv:
         self.gripper_tf_debug_ids: list[int] = []
         self.tomato_ids: list[int] = []
         self.tomato_part_ids: list[int] = []
+        self.tomato_part_ids_by_body: dict[int, list[int]] = {}
+        self.tomato_stem_axis_by_body: dict[int, np.ndarray] = {}
+        self.tomato_branch_anchor_by_body: dict[int, np.ndarray] = {}
         self.vine_part_ids: list[int] = []
         self.target_stem_axis_world = np.array([0.0, 0.0, 1.0], dtype=float)
         self.target_branch_anchor_world: np.ndarray | None = None
@@ -97,6 +192,7 @@ class URApproachEnv:
             tuple[int, tuple[float, float, float], tuple[float, float, float, float]]
         ] = []
         self.ee_link_index = -1
+        self.arm_joint_names: list[str] = []
         self.arm_joint_indices: list[int] = []
         self.lower_limits: list[float] = []
         self.upper_limits: list[float] = []
@@ -122,7 +218,11 @@ class URApproachEnv:
                 cameraDistance=1.15,
                 cameraYaw=92,
                 cameraPitch=-12,
-                cameraTargetPosition=[0.65, -0.24, 0.36],
+                cameraTargetPosition=[
+                    DEFAULT_OBJECT_POS[0],
+                    DEFAULT_OBJECT_POS[1] + 0.01,
+                    DEFAULT_OBJECT_POS[2] + 0.02,
+                ],
             )
 
     def close(self) -> None:
@@ -159,7 +259,7 @@ class URApproachEnv:
         self,
         object_pos: Iterable[float],
         object_radius: float,
-        initial_joint_pose: Iterable[float] | None = None,
+        initial_joint_pose: Iterable[float] | Mapping[str, float] | None = None,
     ) -> None:
         p.resetSimulation()
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
@@ -169,6 +269,9 @@ class URApproachEnv:
         self.gripper_rotation_locked = False
         self.tomato_ids.clear()
         self.tomato_part_ids.clear()
+        self.tomato_part_ids_by_body.clear()
+        self.tomato_stem_axis_by_body.clear()
+        self.tomato_branch_anchor_by_body.clear()
         self.vine_part_ids.clear()
         self.target_stem_axis_world = np.array([0.0, 0.0, 1.0], dtype=float)
         self.target_branch_anchor_world = None
@@ -560,7 +663,759 @@ class URApproachEnv:
                 if self.gui:
                     time.sleep(self.time_step)
 
+    def approach_taught_joint_grasp(
+        self,
+        target_joint_pose: Iterable[float] | Mapping[str, float],
+        target_gripper_z_rotation: float,
+        steps: int = 160,
+        sim_steps_per_waypoint: int = 8,
+    ) -> dict[str, float]:
+        return self.move_to_joint_pose(
+            target_joint_pose=target_joint_pose,
+            target_gripper_z_rotation=target_gripper_z_rotation,
+            steps=steps,
+            sim_steps_per_waypoint=sim_steps_per_waypoint,
+        )
+
+    def current_arm_joint_pose(self) -> dict[str, float]:
+        return {
+            joint_name: float(p.getJointState(self.robot_id, joint_index)[0])
+            for joint_name, joint_index in zip(self.arm_joint_names, self.arm_joint_indices)
+        }
+
+    def move_to_joint_pose(
+        self,
+        target_joint_pose: Iterable[float] | Mapping[str, float],
+        target_gripper_z_rotation: float | None = None,
+        steps: int = 160,
+        sim_steps_per_waypoint: int = 8,
+    ) -> dict[str, float]:
+        start_joint_pose = np.array(
+            [p.getJointState(self.robot_id, joint_index)[0] for joint_index in self.arm_joint_indices],
+            dtype=float,
+        )
+        target_joint_values = np.array(self._arm_joint_values_from_pose(target_joint_pose), dtype=float)
+        start_gripper_z_rotation = float(self.gripper_z_rotation)
+        if target_gripper_z_rotation is None:
+            target_gripper_z_rotation = start_gripper_z_rotation
+        else:
+            target_gripper_z_rotation = float(target_gripper_z_rotation)
+        self.gripper_rotation_locked = True
+
+        steps = max(2, steps)
+        for i in range(steps):
+            t = i / (steps - 1)
+            smooth_t = t * t * (3.0 - 2.0 * t)
+            joint_values = (1.0 - smooth_t) * start_joint_pose + smooth_t * target_joint_values
+            self.gripper_z_rotation = (
+                (1.0 - smooth_t) * start_gripper_z_rotation + smooth_t * target_gripper_z_rotation
+            )
+            p.setJointMotorControlArray(
+                self.robot_id,
+                self.arm_joint_indices,
+                p.POSITION_CONTROL,
+                targetPositions=joint_values.tolist(),
+                forces=self.joint_forces,
+                positionGains=[0.10] * len(self.arm_joint_indices),
+                velocityGains=[1.0] * len(self.arm_joint_indices),
+            )
+
+            for _ in range(sim_steps_per_waypoint):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+        self.gripper_z_rotation = target_gripper_z_rotation
+        p.setJointMotorControlArray(
+            self.robot_id,
+            self.arm_joint_indices,
+            p.POSITION_CONTROL,
+            targetPositions=target_joint_values.tolist(),
+            forces=self.joint_forces,
+            positionGains=[0.10] * len(self.arm_joint_indices),
+            velocityGains=[1.0] * len(self.arm_joint_indices),
+        )
+        for _ in range(max(24, sim_steps_per_waypoint * 3)):
+            self._step_simulation()
+            if self.gui:
+                time.sleep(self.time_step)
+
+        current_joint_values = np.array(
+            [p.getJointState(self.robot_id, joint_index)[0] for joint_index in self.arm_joint_indices],
+            dtype=float,
+        )
+        return {
+            "joint_error_rad": float(np.linalg.norm(current_joint_values - target_joint_values)),
+            "max_joint_error_rad": float(np.max(np.abs(current_joint_values - target_joint_values))),
+            "gripper_z_error_rad": float(abs(self.gripper_z_rotation - target_gripper_z_rotation)),
+        }
+
+    def rotate_gripper_z(
+        self,
+        delta_angle: float,
+        steps: int = 60,
+        sim_steps_per_waypoint: int = 8,
+    ) -> dict[str, float]:
+        start_gripper_z_rotation = float(self.gripper_z_rotation)
+        target_gripper_z_rotation = start_gripper_z_rotation + float(delta_angle)
+        self.gripper_rotation_locked = True
+
+        steps = max(2, steps)
+        for i in range(steps):
+            t = i / (steps - 1)
+            smooth_t = t * t * (3.0 - 2.0 * t)
+            self.gripper_z_rotation = (
+                (1.0 - smooth_t) * start_gripper_z_rotation + smooth_t * target_gripper_z_rotation
+            )
+            for _ in range(sim_steps_per_waypoint):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+        self.gripper_z_rotation = target_gripper_z_rotation
+        for _ in range(max(12, sim_steps_per_waypoint * 2)):
+            self._step_simulation()
+            if self.gui:
+                time.sleep(self.time_step)
+
+        return {
+            "start_gripper_z_rotation_rad": start_gripper_z_rotation,
+            "target_gripper_z_rotation_rad": target_gripper_z_rotation,
+            "delta_gripper_z_rotation_rad": float(delta_angle),
+        }
+
+    def approach_grasp_frame_to_position(
+        self,
+        grasp_target_xyz: Iterable[float],
+        ee_orientation: tuple[float, float, float, float],
+        target_gripper_z_rotation: float,
+        object_radius: float,
+        tool_tip_target_xyz: Iterable[float] | None = None,
+        steps: int = 160,
+        sim_steps_per_waypoint: int = 8,
+    ) -> dict[str, object]:
+        if abs(float(self.gripper_z_rotation) - float(target_gripper_z_rotation)) > 1e-6:
+            self.rotate_gripper_z(
+                delta_angle=float(target_gripper_z_rotation) - float(self.gripper_z_rotation),
+                steps=max(12, steps // 8),
+                sim_steps_per_waypoint=sim_steps_per_waypoint,
+            )
+
+        grasp_target = np.array(tuple(grasp_target_xyz), dtype=float)
+        tool_tip_target = (
+            np.array(tuple(tool_tip_target_xyz), dtype=float)
+            if tool_tip_target_xyz is not None
+            else None
+        )
+        precision_threshold = min(object_radius * 0.08, 0.003)
+        stem_axis = np.array(self.target_stem_axis_world, dtype=float)
+        stem_axis /= np.linalg.norm(stem_axis)
+        start_ee_xyz, _ = self._ee_pose()
+        start_grasp_xyz, _ = self._gripper_grasp_pose()
+        route_targets = self._grasp_route_targets(
+            start_grasp_xyz=np.array(start_grasp_xyz, dtype=float),
+            grasp_target_xyz=grasp_target,
+            object_radius=object_radius,
+            stem_axis=stem_axis,
+        )
+
+        if self.gui:
+            debug_points = [np.array(start_grasp_xyz, dtype=float), *route_targets]
+            for route_start, route_end in zip(debug_points, debug_points[1:]):
+                p.addUserDebugLine(route_start.tolist(), route_end.tolist(), [0.2, 0.7, 1.0], 2.0, 0.6)
+
+        steps = max(2, steps)
+        base_segment_steps = max(2, steps // len(route_targets))
+        phase_targets: list[tuple[np.ndarray, int]] = []
+        for route_index, route_target in enumerate(route_targets):
+            segment_steps = base_segment_steps
+            if route_index == len(route_targets) - 1:
+                segment_steps = max(2, steps - base_segment_steps * (len(route_targets) - 1))
+            phase_targets.append((self._ee_position_for_grasp_target(route_target, ee_orientation), segment_steps))
+
+        segment_start = start_ee_xyz
+        for segment_target, segment_steps in phase_targets:
+            for i in range(segment_steps):
+                t = i / (segment_steps - 1)
+                smooth_t = t * t * (3.0 - 2.0 * t)
+                waypoint = (1.0 - smooth_t) * segment_start + smooth_t * segment_target
+                self._drive_ik(waypoint, ee_orientation)
+                for _ in range(sim_steps_per_waypoint):
+                    self._step_simulation()
+                    if self.gui:
+                        time.sleep(self.time_step)
+            segment_start = segment_target
+
+        final_target_xyz = (
+            self._ee_position_for_tool_tip_target(tool_tip_target, ee_orientation)
+            if tool_tip_target is not None
+            else phase_targets[-1][0]
+        )
+        for _ in range(max(64, sim_steps_per_waypoint * 8)):
+            self._drive_ik(final_target_xyz, ee_orientation)
+            self._step_simulation()
+            if self.gui:
+                time.sleep(self.time_step)
+
+        grasp_xyz, grasp_orn = self._gripper_grasp_pose()
+        tool_tip_xyz = self._tool_tip_position()
+        if (
+            tool_tip_target is not None
+            and float(np.linalg.norm(tool_tip_xyz - tool_tip_target)) > precision_threshold
+        ):
+            self._reset_to_ik_pose(final_target_xyz, ee_orientation)
+            for _ in range(max(12, sim_steps_per_waypoint * 2)):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+            grasp_xyz, grasp_orn = self._gripper_grasp_pose()
+            tool_tip_xyz = self._tool_tip_position()
+        refinement_error = (
+            float(np.linalg.norm(tool_tip_xyz - tool_tip_target))
+            if tool_tip_target is not None
+            else float(np.linalg.norm(np.array(grasp_xyz) - grasp_target))
+        )
+        position_only_refined = False
+        if refinement_error > precision_threshold:
+            position_only_refined = True
+            if tool_tip_target is not None:
+                self._servo_tool_tip_position(
+                    tool_tip_target_xyz=tool_tip_target,
+                    target_orientation=ee_orientation,
+                    steps=max(60, steps // 2),
+                    sim_steps_per_waypoint=sim_steps_per_waypoint,
+                )
+            else:
+                self._servo_grasp_frame_position(
+                    grasp_target_xyz=grasp_target,
+                    steps=max(60, steps // 2),
+                    sim_steps_per_waypoint=sim_steps_per_waypoint,
+                )
+            grasp_xyz, grasp_orn = self._gripper_grasp_pose()
+            tool_tip_xyz = self._tool_tip_position()
+
+        tool_tip_target_error = (
+            float(np.linalg.norm(tool_tip_xyz - tool_tip_target))
+            if tool_tip_target is not None
+            else 0.0
+        )
+
+        return {
+            "final_grasp_error_m": float(np.linalg.norm(np.array(grasp_xyz) - grasp_target)),
+            "grasp_position": tuple(float(v) for v in grasp_xyz),
+            "grasp_orientation": tuple(float(v) for v in grasp_orn),
+            "grasp_target_position": tuple(float(v) for v in grasp_target),
+            "tool_tip_position": tuple(float(v) for v in tool_tip_xyz),
+            "tool_tip_target_error_m": tool_tip_target_error,
+            "position_only_refined": position_only_refined,
+        }
+
+    def _servo_grasp_frame_position(
+        self,
+        grasp_target_xyz: np.ndarray,
+        steps: int = 80,
+        sim_steps_per_waypoint: int = 8,
+    ) -> None:
+        grasp_target = np.array(grasp_target_xyz, dtype=float)
+        steps = max(2, steps)
+        for _ in range(steps):
+            grasp_xyz, _ = self._gripper_grasp_pose()
+            correction = grasp_target - np.array(grasp_xyz, dtype=float)
+            if float(np.linalg.norm(correction)) <= 0.002:
+                break
+            ee_xyz, _ = self._ee_pose()
+            self._drive_ik(ee_xyz + correction, None)
+            for _ in range(sim_steps_per_waypoint):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+    def _servo_tool_tip_position(
+        self,
+        tool_tip_target_xyz: np.ndarray,
+        target_orientation: tuple[float, float, float, float] | None = None,
+        steps: int = 80,
+        sim_steps_per_waypoint: int = 8,
+    ) -> None:
+        tool_tip_target = np.array(tool_tip_target_xyz, dtype=float)
+        steps = max(2, steps)
+        for _ in range(steps):
+            tip_xyz = self._tool_tip_position()
+            correction = tool_tip_target - np.array(tip_xyz, dtype=float)
+            if float(np.linalg.norm(correction)) <= 0.002:
+                break
+            ee_xyz, _ = self._ee_pose()
+            self._drive_ik(ee_xyz + correction, target_orientation)
+            for _ in range(sim_steps_per_waypoint):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+        for _ in range(10):
+            tip_xyz = self._tool_tip_position()
+            correction = tool_tip_target - np.array(tip_xyz, dtype=float)
+            if float(np.linalg.norm(correction)) <= 0.0015:
+                break
+            ee_xyz, _ = self._ee_pose()
+            self._reset_to_ik_pose(ee_xyz + correction, target_orientation)
+            for _ in range(max(2, sim_steps_per_waypoint)):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+    def _gripper_inner_fingertip_local_positions(self) -> tuple[np.ndarray, np.ndarray]:
+        dims = self._gripper_dimensions()
+        half_opening = dims["opening"] * 0.5
+        cap_inner_half_width = dims["finger_thickness"] * 0.8
+        tip_z = dims["palm_depth"] + dims["finger_len"]
+        blue_tip_local = np.array([-half_opening + cap_inner_half_width, 0.0, tip_z], dtype=float)
+        orange_tip_local = np.array([half_opening - cap_inner_half_width, 0.0, tip_z], dtype=float)
+        return blue_tip_local, orange_tip_local
+
+    def _tomato_fingertip_contact_half_span(self, object_radius: float) -> float:
+        blue_tip_local, orange_tip_local = self._gripper_inner_fingertip_local_positions()
+        gripper_half_span = float((orange_tip_local[0] - blue_tip_local[0]) * 0.5)
+        return min(gripper_half_span, float(object_radius) * 1.06)
+
+    def _tomato_fingertip_contact_local_positions(self, object_radius: float) -> tuple[np.ndarray, np.ndarray]:
+        contact_half_span = self._tomato_fingertip_contact_half_span(object_radius)
+        blue_target_local = np.array([0.0, 0.0, contact_half_span], dtype=float)
+        orange_target_local = np.array([0.0, 0.0, -contact_half_span], dtype=float)
+        return blue_target_local, orange_target_local
+
+    def _fingertip_contact_metrics(
+        self,
+        tomato_pos: tuple[float, float, float],
+        tomato_orn: tuple[float, float, float, float],
+        object_radius: float,
+    ) -> dict[str, object]:
+        if self.gripper_id < 0:
+            return {
+                "blue_contact_error_m": float("inf"),
+                "orange_contact_error_m": float("inf"),
+                "max_contact_error_m": float("inf"),
+            }
+
+        gripper_pos, gripper_orn = p.getBasePositionAndOrientation(self.gripper_id)
+        gripper_rot = np.array(p.getMatrixFromQuaternion(gripper_orn), dtype=float).reshape(3, 3)
+        tomato_rot = np.array(p.getMatrixFromQuaternion(tomato_orn), dtype=float).reshape(3, 3)
+        tomato_xyz = np.array(tomato_pos, dtype=float)
+
+        blue_tip_local, orange_tip_local = self._gripper_inner_fingertip_local_positions()
+        blue_target_local, orange_target_local = self._tomato_fingertip_contact_local_positions(object_radius)
+
+        blue_tip_world = np.array(gripper_pos, dtype=float) + gripper_rot @ blue_tip_local
+        orange_tip_world = np.array(gripper_pos, dtype=float) + gripper_rot @ orange_tip_local
+        blue_target_world = tomato_xyz + tomato_rot @ blue_target_local
+        orange_target_world = tomato_xyz + tomato_rot @ orange_target_local
+
+        blue_tip_tomato_local = tomato_rot.T @ (blue_tip_world - tomato_xyz)
+        orange_tip_tomato_local = tomato_rot.T @ (orange_tip_world - tomato_xyz)
+        blue_error = float(np.linalg.norm(blue_tip_world - blue_target_world))
+        orange_error = float(np.linalg.norm(orange_tip_world - orange_target_world))
+        return {
+            "blue_contact_error_m": blue_error,
+            "orange_contact_error_m": orange_error,
+            "max_contact_error_m": max(blue_error, orange_error),
+            "blue_contact_local": tuple(float(v) for v in blue_tip_tomato_local),
+            "orange_contact_local": tuple(float(v) for v in orange_tip_tomato_local),
+            "blue_contact_target_local": tuple(float(v) for v in blue_target_local),
+            "orange_contact_target_local": tuple(float(v) for v in orange_target_local),
+        }
+
+    def _snap_active_tomato_to_gripper_contacts(
+        self,
+        tomato_pos: tuple[float, float, float],
+        tomato_orn: tuple[float, float, float, float],
+        object_radius: float,
+    ) -> dict[str, object]:
+        if self.object_id < 0 or self.gripper_id < 0:
+            return self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+
+        gripper_pos, gripper_orn = p.getBasePositionAndOrientation(self.gripper_id)
+        gripper_rot = np.array(p.getMatrixFromQuaternion(gripper_orn), dtype=float).reshape(3, 3)
+        tomato_rot = np.array(p.getMatrixFromQuaternion(tomato_orn), dtype=float).reshape(3, 3)
+        tomato_xyz = np.array(tomato_pos, dtype=float)
+
+        blue_tip_local, orange_tip_local = self._gripper_inner_fingertip_local_positions()
+        blue_target_local, orange_target_local = self._tomato_fingertip_contact_local_positions(object_radius)
+        blue_tip_world = np.array(gripper_pos, dtype=float) + gripper_rot @ blue_tip_local
+        orange_tip_world = np.array(gripper_pos, dtype=float) + gripper_rot @ orange_tip_local
+        tomato_from_blue = blue_tip_world - tomato_rot @ blue_target_local
+        tomato_from_orange = orange_tip_world - tomato_rot @ orange_target_local
+        snapped_tomato_pos = (tomato_from_blue + tomato_from_orange) * 0.5
+        tool_tip_world = self._tool_tip_position()
+        if float(tool_tip_world[2] - snapped_tomato_pos[2]) < 0.0:
+            return self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+
+        snap_delta = snapped_tomato_pos - tomato_xyz
+
+        if float(np.linalg.norm(snap_delta)) > object_radius * 0.65:
+            return self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+
+        p.resetBasePositionAndOrientation(self.object_id, snapped_tomato_pos.tolist(), tomato_orn)
+        for part_id in self.tomato_part_ids:
+            part_pos, part_orn = p.getBasePositionAndOrientation(part_id)
+            p.resetBasePositionAndOrientation(part_id, (np.array(part_pos, dtype=float) + snap_delta).tolist(), part_orn)
+
+        return self._fingertip_contact_metrics(
+            tuple(float(v) for v in snapped_tomato_pos),
+            tomato_orn,
+            object_radius,
+        )
+
+    def _gripper_orientation_with_blue_finger_to_calyx(
+        self,
+        z_axis_angle: float,
+        blue_finger_to_calyx: bool = True,
+    ) -> tuple[float, float, float, float]:
+        gripper_x_axis = np.array(
+            [0.0, 0.0, -1.0 if blue_finger_to_calyx else 1.0],
+            dtype=float,
+        )
+        z_axis = np.array([math.cos(z_axis_angle), math.sin(z_axis_angle), 0.0], dtype=float)
+        y_axis = np.cross(z_axis, gripper_x_axis)
+        y_axis /= np.linalg.norm(y_axis)
+        rotation = np.column_stack((gripper_x_axis, y_axis, z_axis))
+        return self._quaternion_from_rotation_matrix(rotation)
+
+    def _gripper_orientation_candidates_with_blue_finger_to_calyx(
+        self,
+        reference_rotation: np.ndarray,
+        tool_tip_x_sign: float | None = None,
+    ) -> list[tuple[float, float, float, float]]:
+        gripper_x_axis = np.array([0.0, 0.0, -1.0], dtype=float)
+        z_hint = np.array(reference_rotation[:, 2], dtype=float)
+        z_hint -= gripper_x_axis * float(np.dot(z_hint, gripper_x_axis))
+        reference_angle = 0.0
+        if np.linalg.norm(z_hint) > 1e-6:
+            reference_angle = math.atan2(float(z_hint[1]), float(z_hint[0]))
+
+        angles = [
+            reference_angle,
+            *[index * math.pi / 8.0 for index in range(-8, 8)],
+        ]
+        if tool_tip_x_sign is not None:
+            contact_angle = math.pi if float(tool_tip_x_sign) >= 0.0 else 0.0
+            angles = [
+                contact_angle,
+                reference_angle,
+                contact_angle - math.pi / 16.0,
+                contact_angle + math.pi / 16.0,
+                *[index * math.pi / 8.0 for index in range(-8, 8)],
+            ]
+        unique_angles: list[float] = []
+        for angle in angles:
+            normalized = math.atan2(math.sin(angle), math.cos(angle))
+            if all(abs(math.atan2(math.sin(normalized - existing), math.cos(normalized - existing))) > 1e-4 for existing in unique_angles):
+                unique_angles.append(normalized)
+        return [
+            self._gripper_orientation_with_blue_finger_to_calyx(angle, blue_finger_to_calyx=True)
+            for angle in unique_angles
+        ]
+
+    def _gripper_z_rotation_candidates(self, reference_rotation: float) -> list[float]:
+        return [float(reference_rotation)]
+
+    def _candidate_for_fingertip_contact_grasp(
+        self,
+        tomato_pos: tuple[float, float, float],
+        tomato_orn: tuple[float, float, float, float],
+        object_radius: float,
+        local_grasp_orientation: tuple[float, float, float, float],
+        target_gripper_z_rotation: float,
+    ) -> dict[str, object]:
+        base_to_grasp_local = np.array(self._gripper_grasp_local_position(), dtype=float)
+        local_grasp_rot = np.array(p.getMatrixFromQuaternion(local_grasp_orientation), dtype=float).reshape(3, 3)
+        blue_tip_local, orange_tip_local = self._gripper_inner_fingertip_local_positions()
+        blue_target_local, orange_target_local = self._tomato_fingertip_contact_local_positions(object_radius)
+        tool_tip_local_from_blue = blue_target_local - local_grasp_rot @ blue_tip_local
+        tool_tip_local_from_orange = orange_target_local - local_grasp_rot @ orange_tip_local
+        tool_tip_local = (tool_tip_local_from_blue + tool_tip_local_from_orange) * 0.5
+        local_grasp_position_array = tool_tip_local + local_grasp_rot @ base_to_grasp_local
+        local_grasp_position = tuple(float(v) for v in local_grasp_position_array)
+        grasp_target_xyz, grasp_target_orn = p.multiplyTransforms(
+            tomato_pos,
+            tomato_orn,
+            local_grasp_position,
+            local_grasp_orientation,
+        )
+        tool_tip_target_xyz, _ = p.multiplyTransforms(
+            tomato_pos,
+            tomato_orn,
+            tuple(float(v) for v in tool_tip_local),
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        target_tool_tip_above_center = float(tool_tip_target_xyz[2] - tomato_pos[2])
+        planned_blue_contact_local = tool_tip_local + local_grasp_rot @ blue_tip_local
+        planned_orange_contact_local = tool_tip_local + local_grasp_rot @ orange_tip_local
+        planned_blue_contact_error = float(np.linalg.norm(planned_blue_contact_local - blue_target_local))
+        planned_orange_contact_error = float(np.linalg.norm(planned_orange_contact_local - orange_target_local))
+        planned_max_contact_error = max(planned_blue_contact_error, planned_orange_contact_error)
+        gripper_z_orn = p.getQuaternionFromEuler([0.0, 0.0, float(target_gripper_z_rotation)])
+        _, inv_gripper_z_orn = p.invertTransform([0.0, 0.0, 0.0], gripper_z_orn)
+        _, target_ee_orientation = p.multiplyTransforms(
+            [0.0, 0.0, 0.0],
+            grasp_target_orn,
+            [0.0, 0.0, 0.0],
+            inv_gripper_z_orn,
+        )
+
+        saved_joint_states = [p.getJointState(self.robot_id, joint_index)[0] for joint_index in self.arm_joint_indices]
+        saved_gripper_z_rotation = float(self.gripper_z_rotation)
+        saved_gripper_rotation_locked = self.gripper_rotation_locked
+
+        self.gripper_z_rotation = float(target_gripper_z_rotation)
+        self.gripper_rotation_locked = True
+        ee_target_xyz = self._ee_position_for_grasp_target(np.array(grasp_target_xyz, dtype=float), target_ee_orientation)
+        joint_targets = p.calculateInverseKinematics(
+            bodyUniqueId=self.robot_id,
+            endEffectorLinkIndex=self.ee_link_index,
+            targetPosition=ee_target_xyz.tolist(),
+            targetOrientation=target_ee_orientation,
+            lowerLimits=self.lower_limits,
+            upperLimits=self.upper_limits,
+            jointRanges=self.joint_ranges,
+            restPoses=self.rest_poses,
+            jointDamping=[0.05] * len(self.arm_joint_indices),
+            maxNumIterations=100,
+            residualThreshold=1e-5,
+        )
+        for joint_index, joint_value in zip(self.arm_joint_indices, joint_targets[: len(self.arm_joint_indices)]):
+            p.resetJointState(self.robot_id, joint_index, float(joint_value))
+        self._sync_tool_visuals()
+
+        tool_tip_xyz = self._tool_tip_position()
+        _, grasp_orn = self._gripper_grasp_pose()
+        inv_tomato_pos, inv_tomato_orn = p.invertTransform(tomato_pos, tomato_orn)
+        tool_tip_local_position, _ = p.multiplyTransforms(
+            inv_tomato_pos,
+            inv_tomato_orn,
+            tool_tip_xyz.tolist(),
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        _, local_gripper_orn = p.multiplyTransforms(
+            [0.0, 0.0, 0.0],
+            inv_tomato_orn,
+            [0.0, 0.0, 0.0],
+            grasp_orn,
+        )
+        local_gripper_rot = np.array(p.getMatrixFromQuaternion(local_gripper_orn), dtype=float).reshape(3, 3)
+        blue_finger_calyx_alignment = float(np.dot(-local_gripper_rot[:, 0], np.array([0.0, 0.0, 1.0])))
+        tool_tip_target_error = float(np.linalg.norm(tool_tip_xyz - np.array(tool_tip_target_xyz, dtype=float)))
+        tool_tip_x_axis_offset = float(np.linalg.norm(np.array(tool_tip_local_position, dtype=float)[1:]))
+        tool_tip_above_center = float(tool_tip_xyz[2] - tomato_pos[2])
+        contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+        alignment_penalty = max(0.0, math.cos(math.radians(12.0)) - blue_finger_calyx_alignment)
+        below_center_penalty = (
+            max(0.0, -target_tool_tip_above_center) * 20.0
+            + max(0.0, -tool_tip_above_center) * 20.0
+        )
+        score = (
+            float(contact_metrics["max_contact_error_m"]) * 4.0
+            + planned_max_contact_error * 2.0
+            + tool_tip_x_axis_offset * 2.0
+            + tool_tip_target_error * 0.5
+            + alignment_penalty * 0.25
+            + below_center_penalty
+        )
+
+        for joint_index, joint_value in zip(self.arm_joint_indices, saved_joint_states):
+            p.resetJointState(self.robot_id, joint_index, float(joint_value))
+        self.gripper_z_rotation = saved_gripper_z_rotation
+        self.gripper_rotation_locked = saved_gripper_rotation_locked
+        self._sync_tool_visuals()
+
+        return {
+            "local_grasp_position": local_grasp_position,
+            "local_grasp_orientation": local_grasp_orientation,
+            "grasp_target_xyz": grasp_target_xyz,
+            "grasp_target_orn": grasp_target_orn,
+            "tool_tip_target_xyz": tool_tip_target_xyz,
+            "target_ee_orientation": target_ee_orientation,
+            "target_gripper_z_rotation": float(target_gripper_z_rotation),
+            "score": score,
+            "target_tool_tip_above_center_m": target_tool_tip_above_center,
+            "candidate_tool_tip_above_center_m": tool_tip_above_center,
+            "planned_blue_contact_error_m": planned_blue_contact_error,
+            "planned_orange_contact_error_m": planned_orange_contact_error,
+            "planned_max_contact_error_m": planned_max_contact_error,
+            "candidate_blue_contact_error_m": float(contact_metrics["blue_contact_error_m"]),
+            "candidate_orange_contact_error_m": float(contact_metrics["orange_contact_error_m"]),
+            "candidate_max_contact_error_m": float(contact_metrics["max_contact_error_m"]),
+        }
+
+    def harvest_all_tomatoes_from_taught_grasp(
+        self,
+        saved_grasp_position: Iterable[float],
+        saved_grasp_orientation: tuple[float, float, float, float],
+        target_gripper_z_rotation: float,
+        home_joint_pose: Mapping[str, float],
+        reference_joint_pose: Mapping[str, float] | None,
+        object_radius: float,
+        steps: int = 160,
+        sim_steps_per_waypoint: int = 8,
+        target_tolerance: float = 0.025,
+    ) -> dict[str, object]:
+        reference_tomato_id = self.object_id
+        reference_pos, reference_orn = p.getBasePositionAndOrientation(reference_tomato_id)
+        inv_reference_pos, inv_reference_orn = p.invertTransform(reference_pos, reference_orn)
+        local_grasp_position, local_grasp_orientation = p.multiplyTransforms(
+            inv_reference_pos,
+            inv_reference_orn,
+            tuple(float(v) for v in saved_grasp_position),
+            saved_grasp_orientation,
+        )
+        saved_local_grasp_rot = np.array(p.getMatrixFromQuaternion(local_grasp_orientation), dtype=float).reshape(3, 3)
+        grasp_to_tool_tip_local = -np.array(self._gripper_grasp_local_position(), dtype=float)
+        taught_tool_tip_local = np.array(local_grasp_position, dtype=float) + saved_local_grasp_rot @ grasp_to_tool_tip_local
+        tool_tip_x_sign = 1.0 if float(taught_tool_tip_local[0]) >= 0.0 else -1.0
+        local_grasp_orientation_candidates = self._gripper_orientation_candidates_with_blue_finger_to_calyx(
+            saved_local_grasp_rot,
+            tool_tip_x_sign=tool_tip_x_sign,
+        )
+        gripper_z_rotation_candidates = self._gripper_z_rotation_candidates(target_gripper_z_rotation)
+        saved_rest_poses = list(self.rest_poses)
+        if reference_joint_pose is not None:
+            self.rest_poses = [
+                float(reference_joint_pose.get(joint_name, rest_pose))
+                for joint_name, rest_pose in zip(self.arm_joint_names, saved_rest_poses)
+            ]
+
+        harvest_ids = list(dict.fromkeys(self.tomato_ids))
+        harvest_ids.sort(key=lambda tomato_id: p.getBasePositionAndOrientation(tomato_id)[0][2], reverse=True)
+        records: list[dict[str, object]] = []
+        harvested_count = 0
+
+        try:
+            for harvest_index, tomato_id in enumerate(harvest_ids, start=1):
+                self._set_active_tomato(tomato_id)
+                tomato_pos, tomato_orn = p.getBasePositionAndOrientation(tomato_id)
+                selected_candidate = min(
+                    (
+                        self._candidate_for_fingertip_contact_grasp(
+                            tomato_pos=tomato_pos,
+                            tomato_orn=tomato_orn,
+                            object_radius=object_radius,
+                            local_grasp_orientation=candidate_orientation,
+                            target_gripper_z_rotation=candidate_gripper_z_rotation,
+                        )
+                        for candidate_orientation in local_grasp_orientation_candidates
+                        for candidate_gripper_z_rotation in gripper_z_rotation_candidates
+                    ),
+                    key=lambda candidate: float(candidate["score"]),
+                )
+                approach_result = self.approach_grasp_frame_to_position(
+                    grasp_target_xyz=selected_candidate["grasp_target_xyz"],
+                    ee_orientation=selected_candidate["target_ee_orientation"],
+                    target_gripper_z_rotation=float(selected_candidate["target_gripper_z_rotation"]),
+                    object_radius=object_radius,
+                    tool_tip_target_xyz=selected_candidate["tool_tip_target_xyz"],
+                    steps=steps,
+                    sim_steps_per_waypoint=sim_steps_per_waypoint,
+                )
+                inv_tomato_pos, inv_tomato_orn = p.invertTransform(tomato_pos, tomato_orn)
+                tool_tip_local_position, _ = p.multiplyTransforms(
+                    inv_tomato_pos,
+                    inv_tomato_orn,
+                    approach_result["tool_tip_position"],
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+                tool_tip_local_position_array = np.array(tool_tip_local_position, dtype=float)
+                tool_tip_x_axis_offset = float(np.linalg.norm(tool_tip_local_position_array[1:]))
+                tool_tip_above_center = float(
+                    np.array(approach_result["tool_tip_position"], dtype=float)[2] - tomato_pos[2]
+                )
+                _, local_gripper_orn = p.multiplyTransforms(
+                    [0.0, 0.0, 0.0],
+                    inv_tomato_orn,
+                    [0.0, 0.0, 0.0],
+                    approach_result["grasp_orientation"],
+                )
+                local_gripper_rot = np.array(p.getMatrixFromQuaternion(local_gripper_orn), dtype=float).reshape(3, 3)
+                blue_finger_calyx_alignment = float(np.dot(-local_gripper_rot[:, 0], np.array([0.0, 0.0, 1.0])))
+                contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+                contact_tolerance = float(target_tolerance)
+                approach_success = (
+                    float(approach_result["tool_tip_target_error_m"]) <= target_tolerance
+                    and tool_tip_above_center >= 0.0
+                    and blue_finger_calyx_alignment >= math.cos(math.radians(12.0))
+                    and float(contact_metrics["max_contact_error_m"]) <= contact_tolerance
+                )
+                tomato_attached = False
+                tomato_detached = False
+                returned_to_start = False
+                if approach_success:
+                    contact_metrics = self._snap_active_tomato_to_gripper_contacts(
+                        tomato_pos,
+                        tomato_orn,
+                        object_radius,
+                    )
+                    snapped_tomato_pos, _ = p.getBasePositionAndOrientation(self.object_id)
+                    tool_tip_above_center = float(
+                        np.array(approach_result["tool_tip_position"], dtype=float)[2] - snapped_tomato_pos[2]
+                    )
+                    self._attach_grasped_object_to_gripper()
+                    tomato_attached = self.grasped_object_id >= 0
+                    self.rotate_gripper_z(
+                        delta_angle=math.radians(90.0),
+                        steps=max(20, steps // 3),
+                        sim_steps_per_waypoint=sim_steps_per_waypoint,
+                    )
+                    return_result = self.move_to_joint_pose(
+                        target_joint_pose=home_joint_pose,
+                        target_gripper_z_rotation=self.gripper_z_rotation,
+                        steps=steps,
+                        sim_steps_per_waypoint=sim_steps_per_waypoint,
+                    )
+                    returned_to_start = return_result["max_joint_error_rad"] <= 0.01
+                    tomato_detached = self.detach_grasped_object()
+                    if tomato_attached and tomato_detached and returned_to_start:
+                        harvested_count += 1
+                else:
+                    self.move_to_joint_pose(
+                        target_joint_pose=home_joint_pose,
+                        target_gripper_z_rotation=self.gripper_z_rotation,
+                        steps=steps,
+                        sim_steps_per_waypoint=sim_steps_per_waypoint,
+                    )
+
+                records.append(
+                    {
+                        "index": harvest_index,
+                        "tomato_id": tomato_id,
+                        "approach_success": approach_success,
+                        "tomato_attached": tomato_attached,
+                        "tomato_detached": tomato_detached,
+                        "returned_to_start": returned_to_start,
+                        "final_grasp_error_m": float(approach_result["final_grasp_error_m"]),
+                        "tool_tip_target_error_m": float(approach_result["tool_tip_target_error_m"]),
+                        "position_only_refined": bool(approach_result["position_only_refined"]),
+                        "tool_tip_x_axis_offset_m": tool_tip_x_axis_offset,
+                        "tool_tip_above_center_m": tool_tip_above_center,
+                        "candidate_tool_tip_above_center_m": float(
+                            selected_candidate["candidate_tool_tip_above_center_m"]
+                        ),
+                        "blue_finger_calyx_alignment": blue_finger_calyx_alignment,
+                        "finger_axis_calyx_alignment": max(0.0, blue_finger_calyx_alignment),
+                        "blue_contact_error_m": float(contact_metrics["blue_contact_error_m"]),
+                        "orange_contact_error_m": float(contact_metrics["orange_contact_error_m"]),
+                        "max_contact_error_m": float(contact_metrics["max_contact_error_m"]),
+                        "candidate_blue_contact_error_m": float(selected_candidate["candidate_blue_contact_error_m"]),
+                        "candidate_orange_contact_error_m": float(selected_candidate["candidate_orange_contact_error_m"]),
+                    }
+                )
+        finally:
+            self.rest_poses = saved_rest_poses
+
+        return {
+            "tomato_count": len(harvest_ids),
+            "harvested_count": harvested_count,
+            "records": records,
+        }
+
     def _cache_robot_joints(self) -> None:
+        self.arm_joint_names.clear()
         self.arm_joint_indices.clear()
         self.lower_limits.clear()
         self.upper_limits.clear()
@@ -582,6 +1437,7 @@ class URApproachEnv:
                 self.ee_link_index = joint_index
 
             if joint_type in (p.JOINT_REVOLUTE, p.JOINT_PRISMATIC):
+                self.arm_joint_names.append(joint_name)
                 self.arm_joint_indices.append(joint_index)
                 self.lower_limits.append(lower_limit)
                 self.upper_limits.append(upper_limit)
@@ -599,16 +1455,26 @@ class URApproachEnv:
         if not self.arm_joint_indices:
             raise ValueError(f"No movable joints found in {self.robot_urdf}.")
 
-    def _reset_arm_pose(self, initial_joint_pose: Iterable[float] | None) -> None:
+    def _arm_joint_values_from_pose(self, joint_pose: Iterable[float] | Mapping[str, float]) -> list[float]:
+        if isinstance(joint_pose, Mapping):
+            missing = [name for name in self.arm_joint_names if name not in joint_pose]
+            if missing:
+                raise ValueError(f"Joint pose is missing joints: {', '.join(missing)}")
+            initial = [float(joint_pose[name]) for name in self.arm_joint_names]
+        else:
+            initial = [float(value) for value in joint_pose]
+        if len(initial) != len(self.arm_joint_indices):
+            raise ValueError(
+                f"Joint pose length {len(initial)} does not match "
+                f"{len(self.arm_joint_indices)} movable joints."
+            )
+        return initial
+
+    def _reset_arm_pose(self, initial_joint_pose: Iterable[float] | Mapping[str, float] | None) -> None:
         if initial_joint_pose is None:
             initial = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0]
         else:
-            initial = list(initial_joint_pose)
-        if len(initial) != len(self.arm_joint_indices):
-            raise ValueError(
-                f"Initial joint pose length {len(initial)} does not match "
-                f"{len(self.arm_joint_indices)} movable joints."
-            )
+            initial = self._arm_joint_values_from_pose(initial_joint_pose)
 
         self.rest_poses = [float(v) for v in initial]
         for joint_index, joint_value in zip(self.arm_joint_indices, initial):
@@ -894,6 +1760,33 @@ class URApproachEnv:
         local_grasp_offset += gripper_z_rot @ np.array(self._gripper_grasp_local_position(), dtype=float)
         return np.array(grasp_target_xyz, dtype=float) - ee_rot @ local_grasp_offset
 
+    def _ee_position_for_tool_tip_target(
+        self,
+        tool_tip_target_xyz: np.ndarray,
+        ee_orientation: tuple[float, float, float, float],
+    ) -> np.ndarray:
+        ee_rot = np.array(p.getMatrixFromQuaternion(ee_orientation), dtype=float).reshape(3, 3)
+        return np.array(tool_tip_target_xyz, dtype=float) - ee_rot @ np.array(
+            [self.tool_length, 0.0, 0.0],
+            dtype=float,
+        )
+
+    def _set_active_tomato(self, tomato_id: int) -> None:
+        self.object_id = int(tomato_id)
+        self.tomato_part_ids = list(self.tomato_part_ids_by_body.get(self.object_id, []))
+        stem_axis = self.tomato_stem_axis_by_body.get(self.object_id)
+        self.target_stem_axis_world = (
+            np.array(stem_axis, dtype=float)
+            if stem_axis is not None
+            else np.array([0.0, 0.0, 1.0], dtype=float)
+        )
+        branch_anchor = self.tomato_branch_anchor_by_body.get(self.object_id)
+        self.target_branch_anchor_world = (
+            np.array(branch_anchor, dtype=float)
+            if branch_anchor is not None
+            else None
+        )
+
     def _attach_grasped_object_to_gripper(self) -> None:
         if self.object_id < 0 or self.gripper_id < 0:
             return
@@ -930,6 +1823,15 @@ class URApproachEnv:
                 )
             )
         self._sync_grasped_object()
+
+    def detach_grasped_object(self) -> bool:
+        if self.grasped_object_id < 0 or self.grasped_object_local_pose is None:
+            return False
+        self._sync_grasped_object()
+        self.grasped_object_id = -1
+        self.grasped_object_local_pose = None
+        self.grasped_tomato_part_local_poses.clear()
+        return True
 
     def _sync_grasped_object(self) -> None:
         if self.grasped_object_id < 0 or self.grasped_object_local_pose is None or self.gripper_id < 0:
@@ -982,6 +1884,38 @@ class URApproachEnv:
             positionGains=[0.08] * len(self.arm_joint_indices),
             velocityGains=[1.0] * len(self.arm_joint_indices),
         )
+
+    def _reset_to_ik_pose(
+        self,
+        target_position: np.ndarray,
+        target_orientation: tuple[float, ...] | None,
+    ) -> None:
+        kwargs = {
+            "bodyUniqueId": self.robot_id,
+            "endEffectorLinkIndex": self.ee_link_index,
+            "targetPosition": target_position.tolist(),
+            "lowerLimits": self.lower_limits,
+            "upperLimits": self.upper_limits,
+            "jointRanges": self.joint_ranges,
+            "restPoses": self.rest_poses,
+            "jointDamping": [0.05] * len(self.arm_joint_indices),
+            "maxNumIterations": 200,
+            "residualThreshold": 1e-6,
+        }
+        if target_orientation is not None:
+            kwargs["targetOrientation"] = target_orientation
+        joint_targets = p.calculateInverseKinematics(**kwargs)
+        joint_targets = joint_targets[: len(self.arm_joint_indices)]
+        for joint_index, joint_value in zip(self.arm_joint_indices, joint_targets):
+            p.resetJointState(self.robot_id, joint_index, float(joint_value))
+            p.setJointMotorControl2(
+                self.robot_id,
+                joint_index,
+                p.POSITION_CONTROL,
+                targetPosition=float(joint_value),
+                force=250.0,
+            )
+        self._sync_tool_visuals()
 
     def _ee_pose(self) -> tuple[np.ndarray, tuple[float, float, float, float]]:
         state = p.getLinkState(self.robot_id, self.ee_link_index, computeForwardKinematics=True)
@@ -1046,31 +1980,48 @@ class URApproachEnv:
         )
         return orientation, gripper_z_rotation
 
-    def _add_end_effector_tf(self, axis_len: float = 0.10) -> None:
+    def _add_end_effector_tf(self, axis_len: float = 0.12) -> None:
         if not self.gui:
             return
 
         axes = [
-            ([axis_len, 0.0, 0.0], [1.0, 0.0, 0.0], "ee X"),
-            ([0.0, axis_len, 0.0], [0.0, 0.8, 0.0], "ee Y"),
-            ([0.0, 0.0, axis_len], [0.0, 0.25, 1.0], "ee Z"),
+            ([axis_len, 0.0, 0.0], [1.0, 0.0, 0.0], "ee +X"),
+            ([0.0, axis_len, 0.0], [0.0, 0.8, 0.0], "ee +Y"),
+            ([0.0, 0.0, axis_len], [0.0, 0.25, 1.0], "ee +Z"),
         ]
         self.ee_tf_debug_ids.clear()
+        origin_tick = axis_len * 0.08
+        for start, end in (
+            ([-origin_tick, 0.0, 0.0], [origin_tick, 0.0, 0.0]),
+            ([0.0, -origin_tick, 0.0], [0.0, origin_tick, 0.0]),
+            ([0.0, 0.0, -origin_tick], [0.0, 0.0, origin_tick]),
+        ):
+            line_id = p.addUserDebugLine(
+                start,
+                end,
+                [1.0, 1.0, 1.0],
+                lineWidth=4.0,
+                lifeTime=0,
+                parentObjectUniqueId=self.robot_id,
+                parentLinkIndex=self.ee_link_index,
+            )
+            self.ee_tf_debug_ids.append(line_id)
+
         for end, color, label in axes:
             line_id = p.addUserDebugLine(
                 [0.0, 0.0, 0.0],
                 end,
                 color,
-                lineWidth=3.0,
+                lineWidth=5.0,
                 lifeTime=0,
                 parentObjectUniqueId=self.robot_id,
                 parentLinkIndex=self.ee_link_index,
             )
             text_id = p.addUserDebugText(
                 label,
-                np.array(end, dtype=float).tolist(),
+                (np.array(end, dtype=float) * 1.08).tolist(),
                 textColorRGB=color,
-                textSize=0.9,
+                textSize=1.0,
                 lifeTime=0,
                 parentObjectUniqueId=self.robot_id,
                 parentLinkIndex=self.ee_link_index,
@@ -1078,8 +2029,8 @@ class URApproachEnv:
             self.ee_tf_debug_ids.extend([line_id, text_id])
 
         label_id = p.addUserDebugText(
-            "ee_tf",
-            [0.0, 0.0, axis_len * 1.35],
+            "robot_ee_tf (tool0)",
+            [0.0, 0.0, axis_len * 1.45],
             textColorRGB=[0.0, 0.25, 1.0],
             textSize=0.9,
             lifeTime=0,
@@ -1240,6 +2191,8 @@ class URApproachEnv:
             baseOrientation=self._orientation_from_z_axis(stem_axis),
         )
         self.tomato_ids.append(tomato_id)
+        self.tomato_part_ids_by_body[tomato_id] = [mesh_id]
+        self.tomato_stem_axis_by_body[tomato_id] = stem_axis.copy()
         return tomato_id
 
     def _create_new_tomato_cluster(self, target_pos: tuple[float, float, float], object_radius: float) -> int:
@@ -1319,9 +2272,6 @@ class URApproachEnv:
         ]
         for spec in tomato_specs:
             is_target = bool(spec["target"])
-            # Keep the full cluster specs above, but show only the active target while tuning the grasp.
-            if not is_target:
-                continue
 
             tomato_pos = target_xyz + np.array(spec["offset"], dtype=float) * object_radius
             if is_target:
@@ -1329,8 +2279,6 @@ class URApproachEnv:
 
             node_z = float(tomato_pos[2] + object_radius * float(spec["node_raise"]))
             branch_start = self._point_on_segment_at_z(main_start, main_end, node_z)
-            if is_target:
-                self.target_branch_anchor_world = branch_start.copy()
             robot_direction_xy = robot_base_xy - tomato_pos[:2]
             robot_direction_norm = np.linalg.norm(robot_direction_xy)
             if robot_direction_norm < 1e-6:
@@ -1374,8 +2322,10 @@ class URApproachEnv:
                 track_for_grasp=is_target,
                 stem_axis_world=calyx_axis,
             )
+            self.tomato_branch_anchor_by_body[tomato_id] = branch_start.copy()
             if is_target:
                 target_id = tomato_id
+                self.target_branch_anchor_world = branch_start.copy()
 
         if target_id < 0:
             raise RuntimeError("Failed to create the target tomato in the new cluster.")
@@ -1438,8 +2388,6 @@ class URApproachEnv:
                 ],
                 dtype=float,
             )
-            if is_target:
-                self.target_branch_anchor_world = branch_start.copy()
             branch_end = tomato_pos + np.array([0.0, -side * object_radius * 0.32, object_radius * 1.05])
             branch_id = self._create_cylinder_between(
                 branch_start,
@@ -1456,8 +2404,10 @@ class URApproachEnv:
                 collision_enabled=is_target,
                 track_for_grasp=is_target,
             )
+            self.tomato_branch_anchor_by_body[tomato_id] = branch_start.copy()
             if is_target:
                 target_id = tomato_id
+                self.target_branch_anchor_world = branch_start.copy()
 
         if target_id < 0:
             raise RuntimeError("Failed to create the target tomato in the cluster.")
@@ -1487,12 +2437,14 @@ class URApproachEnv:
             baseOrientation=self._orientation_from_z_axis(stem_axis),
         )
         self.tomato_ids.append(tomato_id)
-        self._create_tomato_stem(
+        part_ids = self._create_tomato_stem(
             object_pos,
             object_radius,
             track_for_grasp=track_for_grasp,
             stem_axis_world=stem_axis,
         )
+        self.tomato_part_ids_by_body[tomato_id] = part_ids
+        self.tomato_stem_axis_by_body[tomato_id] = stem_axis.copy()
         if track_for_grasp:
             self.target_stem_axis_world = stem_axis
         return tomato_id
@@ -1503,10 +2455,11 @@ class URApproachEnv:
         object_radius: float,
         track_for_grasp: bool = True,
         stem_axis_world: Iterable[float] = (0.0, 0.0, 1.0),
-    ) -> None:
+    ) -> list[int]:
         object_xyz = np.array(object_pos, dtype=float)
         stem_axis = np.array(tuple(stem_axis_world), dtype=float)
         stem_axis /= np.linalg.norm(stem_axis)
+        part_ids: list[int] = []
         stem_len = object_radius * 0.26
         stem_radius = object_radius * 0.11
         leaf_count = 6
@@ -1529,6 +2482,7 @@ class URApproachEnv:
             baseOrientation=self._orientation_from_z_axis(stem_axis),
         )
         p.changeVisualShape(stem_id, -1, rgbaColor=[0.02, 0.66, 0.12, 1.0])
+        part_ids.append(stem_id)
         if track_for_grasp:
             self.tomato_part_ids.append(stem_id)
 
@@ -1560,8 +2514,10 @@ class URApproachEnv:
                 baseOrientation=leaf_orn,
             )
             p.changeVisualShape(leaf_id, -1, rgbaColor=[0.00, 0.52, 0.08, 1.0])
+            part_ids.append(leaf_id)
             if track_for_grasp:
                 self.tomato_part_ids.append(leaf_id)
+        return part_ids
 
     def _add_tomato_tfs(self, object_radius: float) -> None:
         if not self.gui:
@@ -1649,7 +2605,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gui", action="store_true", help="Open the PyBullet GUI.")
     parser.add_argument("--robot-urdf", type=Path, default=DEFAULT_ROBOT_URDF)
     parser.add_argument("--ee-link", default="tool0")
-    parser.add_argument("--object-pos", type=float, nargs=3, default=[0.65, -0.25, 0.34])
+    parser.add_argument("--object-pos", type=float, nargs=3, default=list(DEFAULT_OBJECT_POS))
     parser.add_argument("--object-radius", type=float, default=0.04)
     parser.add_argument(
         "--tomato-layout",
@@ -1713,6 +2669,28 @@ def parse_args() -> argparse.Namespace:
         help="JSON file where --teach-grasp saves poses when S is pressed.",
     )
     parser.add_argument(
+        "--use-moveit-grasp",
+        action="store_true",
+        help="Start from a pose saved by the RViz/MoveIt /save_taught_grasp service.",
+    )
+    parser.add_argument(
+        "--approach-moveit-grasp",
+        action="store_true",
+        help="Harvest every visible tomato using the saved RViz/MoveIt taught grasp as the reference pose.",
+    )
+    parser.add_argument(
+        "--moveit-grasp-path",
+        type=Path,
+        default=DEFAULT_MOVEIT_TAUGHT_GRASP,
+        help="JSON file written by the MoveIt taught grasp saver.",
+    )
+    parser.add_argument(
+        "--moveit-grasp-index",
+        type=int,
+        default=-1,
+        help="Index of the taught grasp record to load; -1 means the latest record.",
+    )
+    parser.add_argument(
         "--manual-gripper-rotation",
         action="store_true",
         help="Use --gripper-z-rot-deg or the GUI slider instead of auto-aligning the blue finger to the tomato stem.",
@@ -1736,6 +2714,22 @@ def main() -> None:
     args = parse_args()
     if args.teach_grasp and not args.gui:
         raise SystemExit("--teach-grasp requires --gui so the teaching sliders can be shown.")
+    if args.use_moveit_grasp and args.approach_moveit_grasp:
+        raise SystemExit("Use only one of --use-moveit-grasp or --approach-moveit-grasp.")
+
+    initial_joint_pose: Mapping[str, float] | None = None
+    moveit_target_joint_pose: Mapping[str, float] | None = None
+    moveit_target_gripper_z_rotation: float | None = None
+    loaded_moveit_grasp: dict[str, object] | None = None
+    gripper_z_rotation = math.radians(args.gripper_z_rot_deg)
+    if args.use_moveit_grasp or args.approach_moveit_grasp:
+        moveit_target_joint_pose, moveit_target_gripper_z_rotation, loaded_moveit_grasp = load_moveit_taught_grasp(
+            args.moveit_grasp_path,
+            args.moveit_grasp_index,
+        )
+        if args.use_moveit_grasp:
+            initial_joint_pose = moveit_target_joint_pose
+            gripper_z_rotation = moveit_target_gripper_z_rotation
 
     env = URApproachEnv(
         robot_urdf=args.robot_urdf,
@@ -1743,7 +2737,7 @@ def main() -> None:
         gui=args.gui,
         tool_length=args.tool_length,
         tool_radius=args.tool_radius,
-        gripper_z_rotation=math.radians(args.gripper_z_rot_deg),
+        gripper_z_rotation=gripper_z_rotation,
         animate_gripper=args.animate_gripper,
         gripper_anim_period=args.gripper_anim_period,
         align_blue_to_stem=not args.manual_gripper_rotation,
@@ -1751,7 +2745,42 @@ def main() -> None:
     )
     try:
         env.connect()
-        env.reset(args.object_pos, args.object_radius)
+        env.reset(args.object_pos, args.object_radius, initial_joint_pose=initial_joint_pose)
+        moveit_start_joint_pose = env.current_arm_joint_pose() if args.approach_moveit_grasp else None
+        saved_grasp_xyz: np.ndarray | None = None
+        saved_grasp_orn: tuple[float, float, float, float] | None = None
+        if loaded_moveit_grasp is not None:
+            print(f"loaded_moveit_grasp_path: {Path(args.moveit_grasp_path).expanduser().resolve()}")
+            print(f"loaded_moveit_grasp_index: {args.moveit_grasp_index}")
+            saved_pose = loaded_moveit_grasp.get("ee_pose")
+            if isinstance(saved_pose, Mapping):
+                saved_position = saved_pose.get("position")
+                if isinstance(saved_position, Mapping):
+                    saved_grasp_xyz = np.array(
+                        [
+                            _number_from_mapping(saved_position, "x", "ee_pose.position"),
+                            _number_from_mapping(saved_position, "y", "ee_pose.position"),
+                            _number_from_mapping(saved_position, "z", "ee_pose.position"),
+                        ],
+                        dtype=float,
+                    )
+                    saved_grasp_xyz, saved_grasp_offset = relocate_saved_grasp_position(
+                        saved_grasp_xyz,
+                        args.object_pos,
+                        loaded_moveit_grasp,
+                    )
+                    print(f"relocated_moveit_grasp_offset_m: {np.round(saved_grasp_offset, 4).tolist()}")
+                    current_grasp_xyz, _ = env._gripper_grasp_pose()
+                    initial_moveit_position_error = np.linalg.norm(np.array(current_grasp_xyz) - saved_grasp_xyz)
+                    print(f"initial_moveit_grasp_position_error_m: {initial_moveit_position_error:.4f}")
+                saved_orientation = saved_pose.get("orientation_xyzw")
+                if isinstance(saved_orientation, Mapping):
+                    saved_grasp_orn = (
+                        _number_from_mapping(saved_orientation, "x", "ee_pose.orientation_xyzw"),
+                        _number_from_mapping(saved_orientation, "y", "ee_pose.orientation_xyzw"),
+                        _number_from_mapping(saved_orientation, "z", "ee_pose.orientation_xyzw"),
+                        _number_from_mapping(saved_orientation, "w", "ee_pose.orientation_xyzw"),
+                    )
         if args.teach_grasp:
             print(f"tomato_layout: {args.tomato_layout}")
             print("motion_mode: teach_grasp")
@@ -1766,7 +2795,49 @@ def main() -> None:
             return
 
         should_grasp = args.auto_grasp or (args.carry_demo and not args.approach_only)
-        if args.approach_only:
+        if args.approach_moveit_grasp:
+            if moveit_target_joint_pose is None or moveit_target_gripper_z_rotation is None:
+                raise RuntimeError("--approach-moveit-grasp requires a loaded MoveIt taught grasp.")
+            if saved_grasp_xyz is None or saved_grasp_orn is None:
+                raise RuntimeError("--approach-moveit-grasp requires saved ee_pose position and orientation.")
+            if moveit_start_joint_pose is None:
+                raise RuntimeError("--approach-moveit-grasp could not capture the start joint pose.")
+            motion_mode = "moveit_grasp_approach"
+            result = env.harvest_all_tomatoes_from_taught_grasp(
+                saved_grasp_position=saved_grasp_xyz,
+                saved_grasp_orientation=saved_grasp_orn,
+                target_gripper_z_rotation=moveit_target_gripper_z_rotation,
+                home_joint_pose=moveit_start_joint_pose,
+                reference_joint_pose=moveit_target_joint_pose,
+                object_radius=args.object_radius,
+                steps=args.steps,
+                sim_steps_per_waypoint=args.sim_steps_per_waypoint,
+                target_tolerance=args.target_tolerance,
+            )
+            print(f"tomatoes_visible: {len(env.tomato_ids)}")
+            print(f"tomato_count: {result['tomato_count']}")
+            print(f"harvested_count: {result['harvested_count']}")
+            for record in result["records"]:
+                if not isinstance(record, Mapping):
+                    continue
+                print(
+                    "harvest_result: "
+                    f"index={record['index']} "
+                    f"approach_success={record['approach_success']} "
+                    f"attached={record['tomato_attached']} "
+                    f"detached={record['tomato_detached']} "
+                    f"returned={record['returned_to_start']} "
+                    f"refined={record['position_only_refined']} "
+                    f"tool_tip_x_axis_offset_m={float(record['tool_tip_x_axis_offset_m']):.4f} "
+                    f"tool_tip_above_center_m={float(record['tool_tip_above_center_m']):.4f} "
+                    f"tool_tip_error_m={float(record['tool_tip_target_error_m']):.4f} "
+                    f"finger_axis_calyx_alignment={float(record['finger_axis_calyx_alignment']):.3f} "
+                    f"blue_calyx_sign={float(record['blue_finger_calyx_alignment']):.3f} "
+                    f"blue_contact_error_m={float(record['blue_contact_error_m']):.4f} "
+                    f"orange_contact_error_m={float(record['orange_contact_error_m']):.4f} "
+                    f"error_m={float(record['final_grasp_error_m']):.4f}"
+                )
+        elif args.approach_only:
             motion_mode = "approach_only"
             result = env.approach_object(
                 object_pos=args.object_pos,
