@@ -42,6 +42,15 @@ MOVEIT_ARM_JOINT_NAMES = (
     "wrist_3_joint",
 )
 MOVEIT_GRIPPER_Z_JOINT_NAME = "tool_gripper_z_joint"
+DEFAULT_START_JOINT_POSE = {
+    "shoulder_pan_joint": -0.611081869037287,
+    "shoulder_lift_joint": -2.9146803619877013,
+    "elbow_joint": 1.7661041699683886,
+    "wrist_1_joint": -0.3642672906208078,
+    "wrist_2_joint": -1.611200134453888,
+    "wrist_3_joint": -1.7661508843326283,
+}
+DEFAULT_START_GRIPPER_Z_ROTATION = 0.3386906718390226
 
 
 @dataclass
@@ -155,6 +164,10 @@ class URApproachEnv:
         gripper_anim_period: float = 2.0,
         align_blue_to_stem: bool = True,
         tomato_layout: str = "new",
+        tool_robot_collision_check: bool = True,
+        tool_robot_collision_distance_threshold: float = -0.002,
+        ground_collision_check: bool = True,
+        ground_collision_distance_threshold: float = -0.002,
     ) -> None:
         self.robot_urdf = Path(robot_urdf).expanduser().resolve()
         self.ee_link_name = ee_link_name
@@ -204,6 +217,15 @@ class URApproachEnv:
         self.rest_poses: list[float] = []
         self.joint_forces: list[float] = []
         self.ee_tf_debug_ids: list[int] = []
+        self.robot_link_names_by_index: dict[int, str] = {-1: "base"}
+        self.robot_parent_link_by_index: dict[int, int] = {}
+        self.tool_collision_ignored_robot_links: set[int] = set()
+        self.ground_collision_ignored_robot_links: set[int] = {-1}
+        self.tool_robot_collision_check_enabled = tool_robot_collision_check
+        self.tool_robot_collision_distance_threshold = tool_robot_collision_distance_threshold
+        self.ground_collision_check_enabled = ground_collision_check
+        self.ground_collision_distance_threshold = ground_collision_distance_threshold
+        self.motion_collision: dict[str, object] | None = None
 
     def connect(self) -> None:
         mode = p.GUI if self.gui else p.DIRECT
@@ -284,6 +306,7 @@ class URApproachEnv:
         self.grasped_object_id = -1
         self.grasped_object_local_pose = None
         self.grasped_tomato_part_local_poses.clear()
+        self.motion_collision = None
         self.plane_id = p.loadURDF("plane.urdf")
 
         self.table_id = -1
@@ -674,7 +697,7 @@ class URApproachEnv:
         target_gripper_z_rotation: float,
         steps: int = 160,
         sim_steps_per_waypoint: int = 8,
-    ) -> dict[str, float]:
+    ) -> dict[str, object]:
         return self.move_to_joint_pose(
             target_joint_pose=target_joint_pose,
             target_gripper_z_rotation=target_gripper_z_rotation,
@@ -694,7 +717,8 @@ class URApproachEnv:
         target_gripper_z_rotation: float | None = None,
         steps: int = 160,
         sim_steps_per_waypoint: int = 8,
-    ) -> dict[str, float]:
+    ) -> dict[str, object]:
+        self._reset_motion_collision_state()
         start_joint_pose = np.array(
             [p.getJointState(self.robot_id, joint_index)[0] for joint_index in self.arm_joint_indices],
             dtype=float,
@@ -729,21 +753,28 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
 
-        self.gripper_z_rotation = target_gripper_z_rotation
-        p.setJointMotorControlArray(
-            self.robot_id,
-            self.arm_joint_indices,
-            p.POSITION_CONTROL,
-            targetPositions=target_joint_values.tolist(),
-            forces=self.joint_forces,
-            positionGains=[0.10] * len(self.arm_joint_indices),
-            velocityGains=[1.0] * len(self.arm_joint_indices),
-        )
-        for _ in range(max(24, sim_steps_per_waypoint * 3)):
-            self._step_simulation()
-            if self.gui:
-                time.sleep(self.time_step)
+        if self.motion_collision is None:
+            self.gripper_z_rotation = target_gripper_z_rotation
+            p.setJointMotorControlArray(
+                self.robot_id,
+                self.arm_joint_indices,
+                p.POSITION_CONTROL,
+                targetPositions=target_joint_values.tolist(),
+                forces=self.joint_forces,
+                positionGains=[0.10] * len(self.arm_joint_indices),
+                velocityGains=[1.0] * len(self.arm_joint_indices),
+            )
+            for _ in range(max(24, sim_steps_per_waypoint * 3)):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
 
         current_joint_values = np.array(
             [p.getJointState(self.robot_id, joint_index)[0] for joint_index in self.arm_joint_indices],
@@ -753,6 +784,7 @@ class URApproachEnv:
             "joint_error_rad": float(np.linalg.norm(current_joint_values - target_joint_values)),
             "max_joint_error_rad": float(np.max(np.abs(current_joint_values - target_joint_values))),
             "gripper_z_error_rad": float(abs(self.gripper_z_rotation - target_gripper_z_rotation)),
+            **self._motion_collision_result(),
         }
 
     def rotate_gripper_z(
@@ -760,7 +792,8 @@ class URApproachEnv:
         delta_angle: float,
         steps: int = 60,
         sim_steps_per_waypoint: int = 8,
-    ) -> dict[str, float]:
+    ) -> dict[str, object]:
+        self._reset_motion_collision_state()
         start_gripper_z_rotation = float(self.gripper_z_rotation)
         target_gripper_z_rotation = start_gripper_z_rotation + float(delta_angle)
         self.gripper_rotation_locked = True
@@ -776,18 +809,51 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
 
-        self.gripper_z_rotation = target_gripper_z_rotation
-        for _ in range(max(12, sim_steps_per_waypoint * 2)):
-            self._step_simulation()
-            if self.gui:
-                time.sleep(self.time_step)
+        if self.motion_collision is None:
+            self.gripper_z_rotation = target_gripper_z_rotation
+            for _ in range(max(12, sim_steps_per_waypoint * 2)):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
 
         return {
             "start_gripper_z_rotation_rad": start_gripper_z_rotation,
             "target_gripper_z_rotation_rad": target_gripper_z_rotation,
             "delta_gripper_z_rotation_rad": float(delta_angle),
+            **self._motion_collision_result(),
         }
+
+    def _recover_to_joint_pose_ignoring_tool_collision(
+        self,
+        target_joint_pose: Iterable[float] | Mapping[str, float],
+        target_gripper_z_rotation: float | None = None,
+        steps: int = 60,
+        sim_steps_per_waypoint: int = 4,
+    ) -> bool:
+        tool_robot_collision_check_enabled = self.tool_robot_collision_check_enabled
+        ground_collision_check_enabled = self.ground_collision_check_enabled
+        self.tool_robot_collision_check_enabled = False
+        self.ground_collision_check_enabled = False
+        try:
+            self._reset_motion_collision_state()
+            result = self.move_to_joint_pose(
+                target_joint_pose=target_joint_pose,
+                target_gripper_z_rotation=target_gripper_z_rotation,
+                steps=steps,
+                sim_steps_per_waypoint=sim_steps_per_waypoint,
+            )
+            return float(result["max_joint_error_rad"]) <= 0.03
+        finally:
+            self.tool_robot_collision_check_enabled = tool_robot_collision_check_enabled
+            self.ground_collision_check_enabled = ground_collision_check_enabled
+            self._reset_motion_collision_state()
 
     def approach_grasp_frame_to_position(
         self,
@@ -800,12 +866,37 @@ class URApproachEnv:
         sim_steps_per_waypoint: int = 8,
     ) -> dict[str, object]:
         if abs(float(self.gripper_z_rotation) - float(target_gripper_z_rotation)) > 1e-6:
-            self.rotate_gripper_z(
+            rotation_result = self.rotate_gripper_z(
                 delta_angle=float(target_gripper_z_rotation) - float(self.gripper_z_rotation),
                 steps=max(12, steps // 8),
                 sim_steps_per_waypoint=sim_steps_per_waypoint,
             )
+            if rotation_result["collision_detected"]:
+                grasp_xyz, grasp_orn = self._gripper_grasp_pose()
+                tool_tip_xyz = self._tool_tip_position()
+                grasp_target = np.array(tuple(grasp_target_xyz), dtype=float)
+                tool_tip_target = (
+                    np.array(tuple(tool_tip_target_xyz), dtype=float)
+                    if tool_tip_target_xyz is not None
+                    else None
+                )
+                return {
+                    "final_grasp_error_m": float(np.linalg.norm(np.array(grasp_xyz) - grasp_target)),
+                    "grasp_position": tuple(float(v) for v in grasp_xyz),
+                    "grasp_orientation": tuple(float(v) for v in grasp_orn),
+                    "grasp_target_position": tuple(float(v) for v in grasp_target),
+                    "tool_tip_position": tuple(float(v) for v in tool_tip_xyz),
+                    "tool_tip_target_error_m": (
+                        float(np.linalg.norm(tool_tip_xyz - tool_tip_target))
+                        if tool_tip_target is not None
+                        else 0.0
+                    ),
+                    "position_only_refined": False,
+                    "collision_detected": True,
+                    "collision": rotation_result["collision"],
+                }
 
+        self._reset_motion_collision_state()
         grasp_target = np.array(tuple(grasp_target_xyz), dtype=float)
         tool_tip_target = (
             np.array(tuple(tool_tip_target_xyz), dtype=float)
@@ -849,6 +940,12 @@ class URApproachEnv:
                     self._step_simulation()
                     if self.gui:
                         time.sleep(self.time_step)
+                    if self.motion_collision is not None:
+                        break
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
             segment_start = segment_target
 
         final_target_xyz = (
@@ -856,16 +953,20 @@ class URApproachEnv:
             if tool_tip_target is not None
             else phase_targets[-1][0]
         )
-        for _ in range(max(64, sim_steps_per_waypoint * 8)):
-            self._drive_ik(final_target_xyz, ee_orientation)
-            self._step_simulation()
-            if self.gui:
-                time.sleep(self.time_step)
+        if self.motion_collision is None:
+            for _ in range(max(64, sim_steps_per_waypoint * 8)):
+                self._drive_ik(final_target_xyz, ee_orientation)
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
 
         grasp_xyz, grasp_orn = self._gripper_grasp_pose()
         tool_tip_xyz = self._tool_tip_position()
         if (
-            tool_tip_target is not None
+            self.motion_collision is None
+            and tool_tip_target is not None
             and float(np.linalg.norm(tool_tip_xyz - tool_tip_target)) > precision_threshold
         ):
             self._reset_to_ik_pose(final_target_xyz, ee_orientation)
@@ -873,6 +974,8 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
             grasp_xyz, grasp_orn = self._gripper_grasp_pose()
             tool_tip_xyz = self._tool_tip_position()
         refinement_error = (
@@ -881,7 +984,7 @@ class URApproachEnv:
             else float(np.linalg.norm(np.array(grasp_xyz) - grasp_target))
         )
         position_only_refined = False
-        if refinement_error > precision_threshold:
+        if self.motion_collision is None and refinement_error > precision_threshold:
             position_only_refined = True
             if tool_tip_target is not None:
                 self._servo_tool_tip_position(
@@ -913,6 +1016,7 @@ class URApproachEnv:
             "tool_tip_position": tuple(float(v) for v in tool_tip_xyz),
             "tool_tip_target_error_m": tool_tip_target_error,
             "position_only_refined": position_only_refined,
+            **self._motion_collision_result(),
         }
 
     def _servo_grasp_frame_position(
@@ -934,6 +1038,10 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
 
     def _servo_tool_tip_position(
         self,
@@ -955,8 +1063,14 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
 
         for _ in range(10):
+            if self.motion_collision is not None:
+                break
             tip_xyz = self._tool_tip_position()
             correction = tool_tip_target - np.array(tip_xyz, dtype=float)
             if float(np.linalg.norm(correction)) <= 0.0015:
@@ -967,6 +1081,8 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
 
     def _gripper_inner_fingertip_local_positions(self) -> tuple[np.ndarray, np.ndarray]:
         dims = self._gripper_dimensions()
@@ -1212,11 +1328,13 @@ class URApproachEnv:
         tool_tip_x_axis_offset = float(np.linalg.norm(np.array(tool_tip_local_position, dtype=float)[1:]))
         tool_tip_above_center = float(tool_tip_xyz[2] - tomato_pos[2])
         contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+        candidate_collision = self._find_motion_collision()
         alignment_penalty = max(0.0, math.cos(math.radians(12.0)) - blue_finger_calyx_alignment)
         below_center_penalty = (
             max(0.0, -target_tool_tip_above_center) * 20.0
             + max(0.0, -tool_tip_above_center) * 20.0
         )
+        collision_penalty = 1000.0 if candidate_collision is not None else 0.0
         score = (
             float(contact_metrics["max_contact_error_m"]) * 4.0
             + planned_max_contact_error * 2.0
@@ -1224,6 +1342,7 @@ class URApproachEnv:
             + tool_tip_target_error * 0.5
             + alignment_penalty * 0.25
             + below_center_penalty
+            + collision_penalty
         )
 
         for joint_index, joint_value in zip(self.arm_joint_indices, saved_joint_states):
@@ -1249,6 +1368,7 @@ class URApproachEnv:
             "candidate_blue_contact_error_m": float(contact_metrics["blue_contact_error_m"]),
             "candidate_orange_contact_error_m": float(contact_metrics["orange_contact_error_m"]),
             "candidate_max_contact_error_m": float(contact_metrics["max_contact_error_m"]),
+            "candidate_collision": candidate_collision is not None,
         }
 
     def harvest_all_tomatoes_from_taught_grasp(
@@ -1343,8 +1463,11 @@ class URApproachEnv:
                 contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
                 x_axis_alignment_tolerance = min(float(target_tolerance), object_radius * 0.15)
                 contact_tolerance = float(target_tolerance)
+                motion_collision = approach_result["collision"] if approach_result["collision_detected"] else None
+                motion_collision_phase = "approach" if motion_collision is not None else "none"
                 approach_success = (
-                    float(approach_result["tool_tip_target_error_m"]) <= target_tolerance
+                    motion_collision is None
+                    and float(approach_result["tool_tip_target_error_m"]) <= target_tolerance
                     and tool_tip_x_axis_offset <= x_axis_alignment_tolerance
                     and tool_tip_above_center >= 0.0
                     and blue_finger_calyx_alignment >= math.cos(math.radians(12.0))
@@ -1355,11 +1478,12 @@ class URApproachEnv:
                 returned_to_start = False
                 placed_at_base = False
                 drop_error = float("inf")
-                drop_position = self._base_side_drop_position(harvest_index, object_radius)
+                drop_position = self._rear_floor_drop_position(harvest_index, object_radius)
                 stem_side = "unknown"
                 stem_side_score = 0.0
                 harvest_rotation_delta = 0.0
                 tight_gripper_opening = float(self.gripper_opening)
+                recovered_after_collision = False
                 if approach_success:
                     contact_metrics = self._snap_active_tomato_to_gripper_contacts(
                         tomato_pos,
@@ -1386,19 +1510,26 @@ class URApproachEnv:
                     harvest_rotation_delta, stem_side, stem_side_score = self._gripper_rotation_for_stem_side(
                         tomato_pos
                     )
-                    self.rotate_gripper_z(
+                    rotation_result = self.rotate_gripper_z(
                         delta_angle=harvest_rotation_delta,
                         steps=max(20, steps // 3),
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
                     )
-                    place_result = self.move_grasped_object_to_position(
-                        target_object_position=drop_position,
-                        object_radius=object_radius,
-                        steps=steps,
-                        sim_steps_per_waypoint=sim_steps_per_waypoint,
-                    )
-                    placed_at_base = bool(place_result["placed"])
-                    drop_error = float(place_result["object_position_error_m"])
+                    if rotation_result["collision_detected"]:
+                        motion_collision = rotation_result["collision"]
+                        motion_collision_phase = "harvest_rotation"
+                    if motion_collision is None:
+                        place_result = self.move_grasped_object_to_position(
+                            target_object_position=drop_position,
+                            object_radius=object_radius,
+                            steps=steps,
+                            sim_steps_per_waypoint=sim_steps_per_waypoint,
+                        )
+                        placed_at_base = bool(place_result["placed"])
+                        drop_error = float(place_result["object_position_error_m"])
+                        if place_result["collision_detected"]:
+                            motion_collision = place_result["collision"]
+                            motion_collision_phase = "place_at_drop"
                     tomato_detached = self.detach_grasped_object()
                     if tomato_detached:
                         self._animate_gripper_opening(
@@ -1412,16 +1543,49 @@ class URApproachEnv:
                         steps=steps,
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
                     )
-                    returned_to_start = return_result["max_joint_error_rad"] <= 0.01
-                    if tomato_attached and tomato_detached and placed_at_base and returned_to_start:
+                    if return_result["collision_detected"] and motion_collision is None:
+                        motion_collision = return_result["collision"]
+                        motion_collision_phase = "return_home"
+                    returned_to_start = (
+                        not return_result["collision_detected"]
+                        and float(return_result["max_joint_error_rad"]) <= 0.01
+                    )
+                    if motion_collision is not None and not returned_to_start:
+                        recovered_after_collision = self._recover_to_joint_pose_ignoring_tool_collision(
+                            target_joint_pose=home_joint_pose,
+                            target_gripper_z_rotation=self.gripper_z_rotation,
+                            steps=max(20, steps // 3),
+                            sim_steps_per_waypoint=max(1, sim_steps_per_waypoint // 2),
+                        )
+                    if (
+                        tomato_attached
+                        and tomato_detached
+                        and placed_at_base
+                        and returned_to_start
+                        and motion_collision is None
+                    ):
                         harvested_count += 1
                 else:
-                    self.move_to_joint_pose(
+                    return_result = self.move_to_joint_pose(
                         target_joint_pose=home_joint_pose,
                         target_gripper_z_rotation=self.gripper_z_rotation,
                         steps=steps,
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
                     )
+                    if return_result["collision_detected"] and motion_collision is None:
+                        motion_collision = return_result["collision"]
+                        motion_collision_phase = "return_home"
+                    returned_to_start = (
+                        not return_result["collision_detected"]
+                        and float(return_result["max_joint_error_rad"]) <= 0.01
+                    )
+                    if motion_collision is not None and not returned_to_start:
+                        recovered_after_collision = self._recover_to_joint_pose_ignoring_tool_collision(
+                            target_joint_pose=home_joint_pose,
+                            target_gripper_z_rotation=self.gripper_z_rotation,
+                            steps=max(20, steps // 3),
+                            sim_steps_per_waypoint=max(1, sim_steps_per_waypoint // 2),
+                        )
 
                 records.append(
                     {
@@ -1432,11 +1596,16 @@ class URApproachEnv:
                         "tomato_detached": tomato_detached,
                         "placed_at_base": placed_at_base,
                         "drop_error_m": drop_error,
+                        "drop_zone": "rear_floor",
                         "drop_position": tuple(float(v) for v in drop_position),
                         "returned_to_start": returned_to_start,
                         "final_grasp_error_m": float(approach_result["final_grasp_error_m"]),
                         "tool_tip_target_error_m": float(approach_result["tool_tip_target_error_m"]),
                         "position_only_refined": bool(approach_result["position_only_refined"]),
+                        "motion_collision": motion_collision is not None,
+                        "motion_collision_phase": motion_collision_phase,
+                        "motion_collision_detail": motion_collision,
+                        "recovered_after_collision": recovered_after_collision,
                         "tool_tip_x_axis_offset_m": tool_tip_x_axis_offset,
                         "tool_tip_above_center_m": tool_tip_above_center,
                         "candidate_tool_tip_above_center_m": float(
@@ -1454,6 +1623,7 @@ class URApproachEnv:
                         "max_contact_error_m": float(contact_metrics["max_contact_error_m"]),
                         "candidate_blue_contact_error_m": float(selected_candidate["candidate_blue_contact_error_m"]),
                         "candidate_orange_contact_error_m": float(selected_candidate["candidate_orange_contact_error_m"]),
+                        "candidate_collision": bool(selected_candidate["candidate_collision"]),
                     }
                 )
         finally:
@@ -1473,6 +1643,8 @@ class URApproachEnv:
         self.joint_ranges.clear()
         self.rest_poses.clear()
         self.joint_forces.clear()
+        self.robot_link_names_by_index = {-1: "base"}
+        self.robot_parent_link_by_index.clear()
         self.ee_link_index = -1
 
         for joint_index in range(p.getNumJoints(self.robot_id)):
@@ -1483,6 +1655,9 @@ class URApproachEnv:
             upper_limit = float(info[9])
             max_force = float(info[10]) if info[10] > 0 else 200.0
             child_link_name = info[12].decode("utf-8")
+            parent_link_index = int(info[16])
+            self.robot_link_names_by_index[joint_index] = child_link_name
+            self.robot_parent_link_by_index[joint_index] = parent_link_index
 
             if child_link_name == self.ee_link_name:
                 self.ee_link_index = joint_index
@@ -1505,6 +1680,25 @@ class URApproachEnv:
             raise ValueError(f"End effector link '{self.ee_link_name}' was not found in {self.robot_urdf}.")
         if not self.arm_joint_indices:
             raise ValueError(f"No movable joints found in {self.robot_urdf}.")
+        self.tool_collision_ignored_robot_links = self._attached_tool_ignored_robot_links()
+        self.ground_collision_ignored_robot_links = self._ground_collision_ignored_robot_links()
+
+    def _attached_tool_ignored_robot_links(self) -> set[int]:
+        ignored: set[int] = set()
+        link_index = self.ee_link_index
+        for _ in range(3):
+            if link_index < 0:
+                break
+            ignored.add(link_index)
+            link_index = self.robot_parent_link_by_index.get(link_index, -1)
+        return ignored
+
+    def _ground_collision_ignored_robot_links(self) -> set[int]:
+        ignored = {-1}
+        for link_index, link_name in self.robot_link_names_by_index.items():
+            if link_name.startswith("base"):
+                ignored.add(link_index)
+        return ignored
 
     def _arm_joint_values_from_pose(self, joint_pose: Iterable[float] | Mapping[str, float]) -> list[float]:
         if isinstance(joint_pose, Mapping):
@@ -1523,7 +1717,7 @@ class URApproachEnv:
 
     def _reset_arm_pose(self, initial_joint_pose: Iterable[float] | Mapping[str, float] | None) -> None:
         if initial_joint_pose is None:
-            initial = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0]
+            initial = self._arm_joint_values_from_pose(DEFAULT_START_JOINT_POSE)
         else:
             initial = self._arm_joint_values_from_pose(initial_joint_pose)
 
@@ -1584,11 +1778,28 @@ class URApproachEnv:
             childFrameOrientation=[0.0, 0.0, 0.0, 1.0],
         )
         p.changeConstraint(self.tool_constraint_id, maxForce=500.0)
-        for link_index in [-1, *range(p.getNumJoints(self.robot_id))]:
-            p.setCollisionFilterPair(self.robot_id, self.tool_id, link_index, -1, 0)
+        self._disable_robot_tool_physics_collisions(self.tool_id)
         for scene_id in (self.plane_id, self.table_id):
             if scene_id >= 0:
                 p.setCollisionFilterPair(self.tool_id, scene_id, -1, -1, 0)
+
+    def _body_link_indices(self, body_id: int) -> list[int]:
+        if body_id < 0:
+            return []
+        return [-1, *range(p.getNumJoints(body_id))]
+
+    def _disable_robot_tool_physics_collisions(self, body_id: int) -> None:
+        if self.robot_id < 0 or body_id < 0:
+            return
+        for robot_link_index in self._body_link_indices(self.robot_id):
+            for body_link_index in self._body_link_indices(body_id):
+                p.setCollisionFilterPair(
+                    self.robot_id,
+                    body_id,
+                    robot_link_index,
+                    body_link_index,
+                    0,
+                )
 
     def _attach_tip_gripper(self) -> None:
         if self.tool_length <= 0:
@@ -1596,6 +1807,7 @@ class URApproachEnv:
 
         pivot_pos, pivot_orn = self._gripper_world_pose()
         self.gripper_id = self._create_gripper_body(pivot_pos, pivot_orn)
+        self._disable_robot_tool_physics_collisions(self.gripper_id)
         if self.gui:
             self.gripper_z_slider_id = p.addUserDebugParameter(
                 "gripper rod-Z rot deg",
@@ -1623,32 +1835,20 @@ class URApproachEnv:
             [0.0, 0.75, 1.0, 1.0],
             [1.0, 0.80, 0.0, 1.0],
         ]
+        shape_half_extents = [
+            [opening * 0.62, 0.014, palm_depth * 0.5],
+            [finger_thickness * 0.5, 0.006, finger_len * 0.5],
+            [finger_thickness * 0.5, 0.006, finger_len * 0.5],
+            [finger_thickness * 0.8, 0.007, 0.005],
+            [finger_thickness * 0.8, 0.007, 0.005],
+        ]
         visual_shapes = [
-            p.createVisualShape(
-                p.GEOM_BOX,
-                halfExtents=[opening * 0.62, 0.014, palm_depth * 0.5],
-                rgbaColor=colors[0],
-            ),
-            p.createVisualShape(
-                p.GEOM_BOX,
-                halfExtents=[finger_thickness * 0.5, 0.006, finger_len * 0.5],
-                rgbaColor=colors[1],
-            ),
-            p.createVisualShape(
-                p.GEOM_BOX,
-                halfExtents=[finger_thickness * 0.5, 0.006, finger_len * 0.5],
-                rgbaColor=colors[2],
-            ),
-            p.createVisualShape(
-                p.GEOM_BOX,
-                halfExtents=[finger_thickness * 0.8, 0.007, 0.005],
-                rgbaColor=colors[3],
-            ),
-            p.createVisualShape(
-                p.GEOM_BOX,
-                halfExtents=[finger_thickness * 0.8, 0.007, 0.005],
-                rgbaColor=colors[4],
-            ),
+            p.createVisualShape(p.GEOM_BOX, halfExtents=half_extents, rgbaColor=color)
+            for half_extents, color in zip(shape_half_extents, colors)
+        ]
+        collision_shapes = [
+            p.createCollisionShape(p.GEOM_BOX, halfExtents=half_extents)
+            for half_extents in shape_half_extents
         ]
         link_positions = [
             [0.0, 0.0, palm_depth * 0.5],
@@ -1664,7 +1864,7 @@ class URApproachEnv:
             basePosition=base_position,
             baseOrientation=base_orientation,
             linkMasses=[0.0] * len(visual_shapes),
-            linkCollisionShapeIndices=[-1] * len(visual_shapes),
+            linkCollisionShapeIndices=collision_shapes,
             linkVisualShapeIndices=visual_shapes,
             linkPositions=link_positions,
             linkOrientations=[[0.0, 0.0, 0.0, 1.0]] * len(visual_shapes),
@@ -1707,6 +1907,7 @@ class URApproachEnv:
         self._clear_gripper_debug_items()
         p.removeBody(self.gripper_id)
         self.gripper_id = self._create_gripper_body(pivot_pos, pivot_orn)
+        self._disable_robot_tool_physics_collisions(self.gripper_id)
         if self.gui:
             self._add_gripper_grasp_tf()
 
@@ -1805,6 +2006,202 @@ class URApproachEnv:
         self.sim_time += self.time_step
         self._sync_tool_visuals()
         self._sync_grasped_object()
+        self._record_tool_robot_collision_if_needed()
+
+    def _reset_motion_collision_state(self) -> None:
+        self.motion_collision = None
+
+    def _motion_collision_result(self) -> dict[str, object]:
+        collision = self.motion_collision
+        return {
+            "collision_detected": collision is not None,
+            "collision": dict(collision) if collision is not None else None,
+        }
+
+    def _closest_motion_collision(
+        self,
+        collisions: Iterable[dict[str, object] | None],
+    ) -> dict[str, object] | None:
+        candidates = [collision for collision in collisions if collision is not None]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda collision: float(collision["distance_m"]))
+
+    def _tool_collision_bodies(self) -> list[tuple[str, int]]:
+        bodies: list[tuple[str, int]] = []
+        if self.tool_id >= 0:
+            bodies.append(("rod", self.tool_id))
+        if self.gripper_id >= 0:
+            bodies.append(("gripper", self.gripper_id))
+        return bodies
+
+    def _motion_collision_bodies(self) -> list[tuple[str, int]]:
+        bodies: list[tuple[str, int]] = []
+        if self.robot_id >= 0:
+            bodies.append(("robot", self.robot_id))
+        bodies.extend(self._tool_collision_bodies())
+        return bodies
+
+    def _tool_link_label(self, body_label: str, link_index: int) -> str:
+        if body_label == "rod":
+            return "rod"
+        if body_label == "robot":
+            return self.robot_link_names_by_index.get(link_index, f"robot_link_{link_index}")
+        gripper_link_names = {
+            -1: "gripper_base",
+            0: "palm",
+            1: "blue_finger",
+            2: "orange_finger",
+            3: "blue_tip",
+            4: "orange_tip",
+        }
+        return gripper_link_names.get(link_index, f"{body_label}_link_{link_index}")
+
+    def _scene_label(self, scene_id: int) -> str:
+        if scene_id == self.plane_id:
+            return "ground"
+        if scene_id == self.table_id:
+            return "table"
+        return f"scene_body_{scene_id}"
+
+    def _find_motion_collision(self) -> dict[str, object] | None:
+        return self._closest_motion_collision(
+            (
+                self._find_tool_robot_collision(),
+                self._find_ground_collision(),
+            )
+        )
+
+    def _find_tool_robot_collision(self) -> dict[str, object] | None:
+        if not self.tool_robot_collision_check_enabled or self.robot_id < 0:
+            return None
+
+        query_distance = max(0.0, float(self.tool_robot_collision_distance_threshold))
+        closest_collision: dict[str, object] | None = None
+        closest_distance = float("inf")
+        robot_links = [
+            link_index
+            for link_index in self._body_link_indices(self.robot_id)
+            if link_index not in self.tool_collision_ignored_robot_links
+        ]
+        for body_label, body_id in self._tool_collision_bodies():
+            for robot_link_index in robot_links:
+                for body_link_index in self._body_link_indices(body_id):
+                    points = p.getClosestPoints(
+                        self.robot_id,
+                        body_id,
+                        distance=query_distance,
+                        linkIndexA=robot_link_index,
+                        linkIndexB=body_link_index,
+                    )
+                    if not points:
+                        continue
+                    closest_point = min(points, key=lambda point: float(point[8]))
+                    distance = float(closest_point[8])
+                    if distance > self.tool_robot_collision_distance_threshold:
+                        continue
+                    if distance >= closest_distance:
+                        continue
+                    closest_distance = distance
+                    closest_collision = {
+                        "collision_type": "tool_robot",
+                        "body": body_label,
+                        "body_link_index": int(body_link_index),
+                        "body_link": self._tool_link_label(body_label, body_link_index),
+                        "obstacle": "robot",
+                        "obstacle_link_index": int(robot_link_index),
+                        "obstacle_link": self.robot_link_names_by_index.get(
+                            robot_link_index,
+                            f"link_{robot_link_index}",
+                        ),
+                        "tool_body": body_label,
+                        "tool_link_index": int(body_link_index),
+                        "tool_link": self._tool_link_label(body_label, body_link_index),
+                        "robot_link_index": int(robot_link_index),
+                        "robot_link": self.robot_link_names_by_index.get(
+                            robot_link_index,
+                            f"link_{robot_link_index}",
+                        ),
+                        "distance_m": distance,
+                        "position_on_robot": tuple(float(v) for v in closest_point[5]),
+                        "position_on_tool": tuple(float(v) for v in closest_point[6]),
+                    }
+        return closest_collision
+
+    def _find_ground_collision(self) -> dict[str, object] | None:
+        if not self.ground_collision_check_enabled:
+            return None
+
+        scene_body_ids = [body_id for body_id in (self.plane_id, self.table_id) if body_id >= 0]
+        if not scene_body_ids:
+            return None
+
+        query_distance = max(0.0, float(self.ground_collision_distance_threshold))
+        closest_collision: dict[str, object] | None = None
+        closest_distance = float("inf")
+        for body_label, body_id in self._motion_collision_bodies():
+            body_link_indices = self._body_link_indices(body_id)
+            if body_label == "robot":
+                body_link_indices = [
+                    link_index
+                    for link_index in body_link_indices
+                    if link_index not in self.ground_collision_ignored_robot_links
+                ]
+            for scene_id in scene_body_ids:
+                scene_label = self._scene_label(scene_id)
+                for body_link_index in body_link_indices:
+                    points = p.getClosestPoints(
+                        body_id,
+                        scene_id,
+                        distance=query_distance,
+                        linkIndexA=body_link_index,
+                        linkIndexB=-1,
+                    )
+                    if not points:
+                        continue
+                    closest_point = min(points, key=lambda point: float(point[8]))
+                    distance = float(closest_point[8])
+                    if distance > self.ground_collision_distance_threshold:
+                        continue
+                    if distance >= closest_distance:
+                        continue
+                    closest_distance = distance
+                    body_link = self._tool_link_label(body_label, body_link_index)
+                    closest_collision = {
+                        "collision_type": "ground",
+                        "body": body_label,
+                        "body_link_index": int(body_link_index),
+                        "body_link": body_link,
+                        "obstacle": scene_label,
+                        "obstacle_link_index": -1,
+                        "obstacle_link": scene_label,
+                        "tool_body": body_label,
+                        "tool_link_index": int(body_link_index),
+                        "tool_link": body_link,
+                        "robot_link_index": -1,
+                        "robot_link": scene_label,
+                        "distance_m": distance,
+                        "position_on_robot": tuple(float(v) for v in closest_point[5]),
+                        "position_on_tool": tuple(float(v) for v in closest_point[6]),
+                    }
+        return closest_collision
+
+    def _record_tool_robot_collision_if_needed(self) -> None:
+        if self.motion_collision is not None:
+            return
+        collision = self._find_motion_collision()
+        if collision is None:
+            return
+        self.motion_collision = collision
+        if self.gui:
+            position = collision.get("position_on_robot", (0.0, 0.0, 0.0))
+            p.addUserDebugText(
+                f"{collision.get('collision_type', 'collision')} collision",
+                position,
+                textColorRGB=[1.0, 0.0, 0.0],
+                textSize=1.1,
+                lifeTime=1.0,
+            )
 
     def _animated_gripper_z_rotation(self) -> float:
         phase = (self.sim_time % self.gripper_anim_period) / self.gripper_anim_period
@@ -1909,15 +2306,36 @@ class URApproachEnv:
             return math.radians(90.0), "left", side_score
         return math.radians(-90.0), "right", side_score
 
-    def _base_side_drop_position(self, harvest_index: int, object_radius: float) -> np.ndarray:
-        spacing = max(float(object_radius) * 2.45, 0.085)
+    def _rear_floor_drop_position(self, harvest_index: int, object_radius: float) -> np.ndarray:
+        tomato_positions = [
+            np.array(p.getBasePositionAndOrientation(tomato_id)[0], dtype=float)
+            for tomato_id in self.tomato_ids
+        ]
+        if tomato_positions:
+            tomato_center_xy = np.mean([tomato_pos[:2] for tomato_pos in tomato_positions], axis=0)
+        else:
+            tomato_center_xy = np.array(DEFAULT_OBJECT_POS[:2], dtype=float)
+
+        front_norm = np.linalg.norm(tomato_center_xy)
+        if front_norm < 1e-6:
+            front_dir = np.array([1.0, 0.0], dtype=float)
+        else:
+            front_dir = tomato_center_xy / front_norm
+        rear_dir = -front_dir
+        lateral_dir = np.array([-rear_dir[1], rear_dir[0]], dtype=float)
+
+        spacing = max(float(object_radius) * 2.35, 0.08)
         row = (max(1, harvest_index) - 1) // 4
         col = (max(1, harvest_index) - 1) % 4
+        rear_distance = max(float(object_radius) * 6.7, 0.24)
+        row_offset = row * spacing
+        col_offset = (col - 1.5) * spacing
+        drop_xy = rear_dir * (rear_distance + row_offset) + lateral_dir * col_offset
         return np.array(
             [
-                0.18 + col * spacing,
-                0.22 + row * spacing,
-                float(object_radius) * 1.08,
+                float(drop_xy[0]),
+                float(drop_xy[1]),
+                float(object_radius) * 1.04,
             ],
             dtype=float,
         )
@@ -1929,21 +2347,25 @@ class URApproachEnv:
         steps: int = 120,
         sim_steps_per_waypoint: int = 8,
     ) -> dict[str, object]:
+        self._reset_motion_collision_state()
         if self.grasped_object_id < 0 or self.grasped_object_local_pose is None:
             return {
                 "placed": False,
                 "object_position_error_m": float("inf"),
                 "target_object_position": tuple(float(v) for v in target_object_position),
+                **self._motion_collision_result(),
             }
 
         target_xyz = np.array(tuple(target_object_position), dtype=float)
         start_object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
         _, ee_orn = self._ee_pose()
         lift_z = max(float(start_object_xyz[2]), float(target_xyz[2])) + max(float(object_radius) * 5.0, 0.18)
+        release_hover_xyz = target_xyz.copy()
+        release_hover_xyz[2] = max(float(target_xyz[2] + object_radius * 3.2), 0.13)
         route_targets = [
             np.array([start_object_xyz[0], start_object_xyz[1], lift_z], dtype=float),
             np.array([target_xyz[0], target_xyz[1], lift_z], dtype=float),
-            target_xyz.copy(),
+            release_hover_xyz,
         ]
 
         segment_steps = max(2, steps // len(route_targets))
@@ -1959,10 +2381,18 @@ class URApproachEnv:
                     self._step_simulation()
                     if self.gui:
                         time.sleep(self.time_step)
+                    if self.motion_collision is not None:
+                        break
+                if self.motion_collision is not None:
+                    break
+            if self.motion_collision is not None:
+                break
 
         for _ in range(16):
+            if self.motion_collision is not None:
+                break
             object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
-            correction = target_xyz - object_xyz
+            correction = release_hover_xyz - object_xyz
             if float(np.linalg.norm(correction)) <= 0.002:
                 break
             ee_xyz, _ = self._ee_pose()
@@ -1971,15 +2401,65 @@ class URApproachEnv:
                 self._step_simulation()
                 if self.gui:
                     time.sleep(self.time_step)
+                if self.motion_collision is not None:
+                    break
+
+        if self.motion_collision is None:
+            self._set_grasped_object_world_position(target_xyz)
 
         final_object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
         error = float(np.linalg.norm(final_object_xyz - target_xyz))
         return {
-            "placed": error <= max(float(object_radius) * 0.40, 0.015),
+            "placed": self.motion_collision is None and error <= max(float(object_radius) * 0.40, 0.015),
             "object_position_error_m": error,
             "target_object_position": tuple(float(v) for v in target_xyz),
             "object_position": tuple(float(v) for v in final_object_xyz),
+            **self._motion_collision_result(),
         }
+
+    def _set_grasped_object_world_position(self, target_object_position: np.ndarray) -> None:
+        if self.grasped_object_id < 0 or self.grasped_object_local_pose is None or self.gripper_id < 0:
+            return
+
+        target_xyz = np.array(target_object_position, dtype=float)
+        object_pos, object_orn = p.getBasePositionAndOrientation(self.grasped_object_id)
+        delta = target_xyz - np.array(object_pos, dtype=float)
+        p.resetBasePositionAndOrientation(self.grasped_object_id, target_xyz.tolist(), object_orn)
+
+        for part_id, _, _ in self.grasped_tomato_part_local_poses:
+            part_pos, part_orn = p.getBasePositionAndOrientation(part_id)
+            p.resetBasePositionAndOrientation(part_id, (np.array(part_pos, dtype=float) + delta).tolist(), part_orn)
+
+        gripper_pos, gripper_orn = p.getBasePositionAndOrientation(self.gripper_id)
+        inv_gripper_pos, inv_gripper_orn = p.invertTransform(gripper_pos, gripper_orn)
+        local_pos, local_orn = p.multiplyTransforms(
+            inv_gripper_pos,
+            inv_gripper_orn,
+            target_xyz.tolist(),
+            object_orn,
+        )
+        self.grasped_object_local_pose = (
+            tuple(float(v) for v in local_pos),
+            tuple(float(v) for v in local_orn),
+        )
+
+        updated_part_poses = []
+        for part_id, _, _ in self.grasped_tomato_part_local_poses:
+            part_pos, part_orn = p.getBasePositionAndOrientation(part_id)
+            local_part_pos, local_part_orn = p.multiplyTransforms(
+                inv_gripper_pos,
+                inv_gripper_orn,
+                part_pos,
+                part_orn,
+            )
+            updated_part_poses.append(
+                (
+                    part_id,
+                    tuple(float(v) for v in local_part_pos),
+                    tuple(float(v) for v in local_part_orn),
+                )
+            )
+        self.grasped_tomato_part_local_poses = updated_part_poses
 
     def _attach_grasped_object_to_gripper(self) -> None:
         if self.object_id < 0 or self.gripper_id < 0:
@@ -2813,7 +3293,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gripper-z-rot-deg",
         type=float,
-        default=0.0,
+        default=math.degrees(DEFAULT_START_GRIPPER_Z_ROTATION),
         help="Initial gripper rotation around the rod local Z axis at the stick tip.",
     )
     parser.add_argument(
@@ -2890,6 +3370,28 @@ def parse_args() -> argparse.Namespace:
         help="Use --gripper-z-rot-deg or the GUI slider instead of auto-aligning the blue finger to the tomato stem.",
     )
     parser.add_argument(
+        "--disable-tool-robot-collision-check",
+        action="store_true",
+        help="Do not fail motions when the added rod/gripper penetrates robot links.",
+    )
+    parser.add_argument(
+        "--tool-robot-collision-threshold",
+        type=float,
+        default=-0.002,
+        help="Penetration depth threshold in meters for rod/gripper vs robot collision failure.",
+    )
+    parser.add_argument(
+        "--disable-ground-collision-check",
+        action="store_true",
+        help="Do not fail motions when robot, rod, or gripper penetrates the ground plane.",
+    )
+    parser.add_argument(
+        "--ground-collision-threshold",
+        type=float,
+        default=-0.002,
+        help="Ground penetration depth threshold in meters for motion failure.",
+    )
+    parser.add_argument(
         "--carry-demo",
         action="store_true",
         help="After a successful grasp, move the end effector a little so the attached tomato follows.",
@@ -2936,6 +3438,10 @@ def main() -> None:
         gripper_anim_period=args.gripper_anim_period,
         align_blue_to_stem=not args.manual_gripper_rotation,
         tomato_layout=args.tomato_layout,
+        tool_robot_collision_check=not args.disable_tool_robot_collision_check,
+        tool_robot_collision_distance_threshold=args.tool_robot_collision_threshold,
+        ground_collision_check=not args.disable_ground_collision_check,
+        ground_collision_distance_threshold=args.ground_collision_threshold,
     )
     try:
         env.connect()
@@ -3014,16 +3520,39 @@ def main() -> None:
             for record in result["records"]:
                 if not isinstance(record, Mapping):
                     continue
+                collision_detail = record.get("motion_collision_detail")
+                collision_tool = "none"
+                collision_robot_link = "none"
+                collision_distance = float("nan")
+                collision_type = "none"
+                if isinstance(collision_detail, Mapping):
+                    collision_type = str(collision_detail.get("collision_type", "unknown"))
+                    collision_tool = str(
+                        collision_detail.get("body_link", collision_detail.get("tool_link", "unknown"))
+                    )
+                    collision_robot_link = str(
+                        collision_detail.get("obstacle_link", collision_detail.get("robot_link", "unknown"))
+                    )
+                    collision_distance = float(collision_detail.get("distance_m", float("nan")))
                 print(
                     "harvest_result: "
                     f"index={record['index']} "
                     f"approach_success={record['approach_success']} "
                     f"attached={record['tomato_attached']} "
                     f"detached={record['tomato_detached']} "
-                    f"placed_at_base={record['placed_at_base']} "
+                    f"placed_at_drop={record['placed_at_base']} "
+                    f"drop_zone={record['drop_zone']} "
                     f"drop_error_m={float(record['drop_error_m']):.4f} "
                     f"returned={record['returned_to_start']} "
                     f"refined={record['position_only_refined']} "
+                    f"collision={record['motion_collision']} "
+                    f"collision_type={collision_type} "
+                    f"collision_phase={record['motion_collision_phase']} "
+                    f"collision_tool={collision_tool} "
+                    f"collision_robot_link={collision_robot_link} "
+                    f"collision_distance_m={collision_distance:.4f} "
+                    f"recovered_after_collision={record['recovered_after_collision']} "
+                    f"candidate_collision={record['candidate_collision']} "
                     f"tool_tip_x_axis_offset_m={float(record['tool_tip_x_axis_offset_m']):.4f} "
                     f"tool_tip_above_center_m={float(record['tool_tip_above_center_m']):.4f} "
                     f"stem_side={record['stem_side']} "
@@ -3094,6 +3623,10 @@ def main() -> None:
         print(f"auto_grasp: {should_grasp}")
         print(f"align_blue_to_stem: {env.align_blue_to_stem and should_grasp and not args.animate_gripper}")
         print(f"animate_gripper: {args.animate_gripper}")
+        print(f"tool_robot_collision_check: {env.tool_robot_collision_check_enabled}")
+        print(f"tool_robot_collision_threshold_m: {env.tool_robot_collision_distance_threshold:.4f}")
+        print(f"ground_collision_check: {env.ground_collision_check_enabled}")
+        print(f"ground_collision_threshold_m: {env.ground_collision_distance_threshold:.4f}")
         if args.gui:
             print("GUI is open. Press Ctrl+C in this terminal to exit.")
             while True:

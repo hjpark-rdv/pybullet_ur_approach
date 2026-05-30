@@ -47,6 +47,10 @@ python ur_approach_env.py --gui --object-pos 0.455 -0.175 0.34
 - `--moveit-grasp-path path`: MoveIt 티칭 JSON 경로, 기본값 `taught_grasps_moveit.json`
 - `--moveit-grasp-index n`: 불러올 MoveIt 티칭 record 번호, 기본값 `-1`은 마지막 저장값
 - `--manual-gripper-rotation`: grasp 때 파란 집게 자동 정렬을 끄고 `--gripper-z-rot-deg`나 GUI 슬라이더 값을 사용
+- `--disable-tool-robot-collision-check`: 막대기/그리퍼가 로봇 링크를 관통해도 모션 실패로 처리하지 않음
+- `--tool-robot-collision-threshold m`: 막대기/그리퍼와 로봇 링크의 관통 허용 깊이, 기본값 `-0.002`
+- `--disable-ground-collision-check`: 로봇/막대기/그리퍼가 바닥을 관통해도 모션 실패로 처리하지 않음
+- `--ground-collision-threshold m`: 바닥 관통 허용 깊이, 기본값 `-0.002`
 - `--carry-demo`: grasp 성공 후 end effector를 조금 움직여 토마토가 같이 따라오는지 확인
 - `--carry-delta dx dy dz`: `--carry-demo`에서 사용할 end effector 이동량, 기본값 `0 0 0.10`
 - `--robot-urdf path`: 다른 UR/그리퍼 URDF로 교체할 때 사용
@@ -59,7 +63,7 @@ UR5 URDF와 로봇 mesh는 ROS-Industrial `universal_robot`의 `ur_description`�
 
 테스트 물체는 기본적으로 절차적으로 만든 세로 송이 방울토마토 배치(`--tomato-layout new`)를 사용합니다. `Tomato3D_obj_1_textured/base.obj`는 배치와 각도 참고용으로 둔 asset이며 기본 실행에서는 불러오지 않습니다. `--tomato-layout mesh`는 mesh를 직접 확인할 때만 쓰는 디버그 옵션이고, `--tomato-layout old`는 이전의 규칙적인 좌우 8개 토마토 배치입니다. `--object-pos`는 그중 그리퍼가 잡을 대상 토마토의 중심 위치로 사용됩니다.
 
-기본 end effector에는 `tool0`의 +X 방향으로 15cm 막대기가 붙습니다. 기본 동작은 로봇을 움직이지 않고 초기 장면을 보여주는 것입니다. `--auto-grasp`를 붙이면 막대기 끝 집게 사이의 `grasp_tf`를 대상 토마토 중심에서 local +X 방향으로 살짝 이동한 지점에 맞춥니다. `--approach-only`에서는 접근 테스트의 오차와 clearance를 `tool0` 원점이 아니라 막대기 끝 기준으로 계산합니다.
+기본 end effector에는 `tool0`의 +X 방향으로 15cm 막대기가 붙습니다. 기본 시작 자세는 MoveIt에서 티칭한 home pose를 사용합니다. 기본 동작은 로봇을 움직이지 않고 초기 장면을 보여주는 것입니다. `--auto-grasp`를 붙이면 막대기 끝 집게 사이의 `grasp_tf`를 대상 토마토 중심에서 local +X 방향으로 살짝 이동한 지점에 맞춥니다. `--approach-only`에서는 접근 테스트의 오차와 clearance를 `tool0` 원점이 아니라 막대기 끝 기준으로 계산합니다.
 
 GUI 실행 시 로봇 end effector에는 `ee_tf`, 각 토마토에는 `tomato_*_tf`가 표시됩니다. 축 색상은 X=빨강, Y=초록, Z=파랑이고, 토마토의 +Z는 꼭지/calyx 방향입니다.
 
@@ -136,7 +140,7 @@ cd /root/pybullet_ur_approach
 python ur_approach_env.py --gui --use-moveit-grasp
 ```
 
-다른 시작 자세에서 출발해서 저장한 best grasp 자세를 기준으로 전체 토마토를 수확하는 모션을 보려면 아래처럼 실행합니다. 각 토마토마다 막대기 끝 지점이 `tomato_tf +X` 축 위에 오도록 grasp target을 보정하고, 집게 한쪽이 꼭지 `tomato_tf +Z` 쪽, 다른 한쪽이 반대쪽을 잡도록 집게 축을 맞춥니다. 접근에 성공하면 토마토를 그리퍼에 붙이고, gripper Z 회전축을 `+90`도 돌린 뒤, 토마토를 든 상태로 처음 시작 joint pose까지 돌아와 그리퍼와 분리합니다.
+다른 시작 자세에서 출발해서 저장한 best grasp 자세를 기준으로 전체 토마토를 수확하는 모션을 보려면 아래처럼 실행합니다. 각 토마토마다 막대기 끝 지점이 `tomato_tf +X` 축 위에 오도록 grasp target을 보정하고, 집게 한쪽이 꼭지 `tomato_tf +Z` 쪽, 다른 한쪽이 반대쪽을 잡도록 집게 축을 맞춥니다. 접근에 성공하면 토마토를 그리퍼에 붙이고, gripper Z 회전축을 줄기 방향에 맞춰 돌린 뒤, 로봇 뒤쪽 바닥에 토마토를 내려놓고 처음 시작 joint pose로 돌아옵니다.
 
 ```bash
 cd /root/pybullet_ur_approach
