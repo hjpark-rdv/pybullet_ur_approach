@@ -2,13 +2,13 @@ import math
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import Point, TransformStamped
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
-from tomato_moveit_teach.geometry import orientation_from_z_axis, target_stem_axis
+from tomato_moveit_teach.geometry import orientation_from_z_axis, quaternion_from_matrix, target_stem_axis
 
 
 class TomatoSceneNode(Node):
@@ -18,18 +18,21 @@ class TomatoSceneNode(Node):
         self.declare_parameter("tomato_frame", "tomato_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
+        self.declare_parameter("tomato_z_spin_deg", -40.0)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)
         self.object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_radius = float(self.get_parameter("object_radius").value)
+        self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.stem_axis = target_stem_axis(self.object_position)
 
         self.tf_broadcaster = TransformBroadcaster(self)
         self.marker_pub = self.create_publisher(MarkerArray, "tomato_markers", 10)
         self.timer = self.create_timer(0.05, self.publish_scene)
         self.get_logger().info(
-            f"Publishing {self.tomato_frame} at {self.object_position.tolist()} in {self.base_frame}"
+            f"Publishing {self.tomato_frame} at {self.object_position.tolist()} in {self.base_frame}, "
+            f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}"
         )
 
     def publish_scene(self) -> None:
@@ -41,7 +44,8 @@ class TomatoSceneNode(Node):
         transform.transform.translation.x = float(self.object_position[0])
         transform.transform.translation.y = float(self.object_position[1])
         transform.transform.translation.z = float(self.object_position[2])
-        qx, qy, qz, qw = orientation_from_z_axis(self.stem_axis)
+        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._tomato_frame_axes()
+        qx, qy, qz, qw = quaternion_from_matrix(np.column_stack((tomato_x_axis, tomato_y_axis, tomato_z_axis)))
         transform.transform.rotation.x = qx
         transform.transform.rotation.y = qy
         transform.transform.rotation.z = qz
@@ -64,6 +68,9 @@ class TomatoSceneNode(Node):
         )
         marker_id += 1
 
+        markers.markers.append(self._tomato_positive_x_ring_marker(marker_id, stamp))
+        marker_id += 1
+
         main_start = self.object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
@@ -77,7 +84,7 @@ class TomatoSceneNode(Node):
 
         node_z = float(self.object_position[2] + self.object_radius * 1.25)
         branch_start = self._point_on_segment_at_z(main_start, main_end, node_z)
-        calyx_tip = self.object_position + self.stem_axis * (self.object_radius * 1.26)
+        calyx_tip = self.object_position + self.stem_axis * (self.object_radius * 1.26 + 0.01)
         markers.markers.append(
             self._cylinder_marker(
                 marker_id,
@@ -91,7 +98,7 @@ class TomatoSceneNode(Node):
         marker_id += 1
 
         stem_start = self.object_position + self.stem_axis * self.object_radius
-        stem_end = self.object_position + self.stem_axis * (self.object_radius * 1.26)
+        stem_end = calyx_tip
         markers.markers.append(
             self._cylinder_marker(
                 marker_id,
@@ -128,6 +135,34 @@ class TomatoSceneNode(Node):
         marker.color.r, marker.color.g, marker.color.b, marker.color.a = color
         return marker
 
+    def _tomato_positive_x_ring_marker(self, marker_id, stamp) -> Marker:
+        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._tomato_frame_axes()
+        center = self.object_position + tomato_x_axis * self.object_radius * 1.018
+        ring_radius = self.object_radius * 0.18
+
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = "tomato_positive_x_surface"
+        marker.id = marker_id
+        marker.type = Marker.LINE_STRIP
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = self.object_radius * 0.045
+        marker.color.r = 0.42
+        marker.color.g = 0.02
+        marker.color.b = 0.95
+        marker.color.a = 1.0
+
+        segment_count = 40
+        for index in range(segment_count + 1):
+            angle = 2.0 * math.pi * index / segment_count
+            point = center + ring_radius * (
+                math.cos(angle) * tomato_y_axis + math.sin(angle) * tomato_z_axis
+            )
+            marker.points.append(Point(x=float(point[0]), y=float(point[1]), z=float(point[2])))
+        return marker
+
     def _cylinder_marker(self, marker_id, stamp, ns, start, end, radius, color=None) -> Marker:
         if color is None:
             color = [0.24, 0.40, 0.18, 1.0]
@@ -157,13 +192,7 @@ class TomatoSceneNode(Node):
         return marker
 
     def _leaf_marker(self, marker_id, stamp, leaf_index) -> Marker:
-        axis = self.stem_axis
-        x_hint = np.array([1.0, 0.0, 0.0])
-        if abs(float(np.dot(axis, x_hint))) > 0.95:
-            x_hint = np.array([0.0, 1.0, 0.0])
-        basis_y = np.cross(axis, x_hint)
-        basis_y /= np.linalg.norm(basis_y)
-        basis_x = np.cross(basis_y, axis)
+        basis_x, basis_y, axis = self._tomato_frame_axes()
         angle = 2.0 * math.pi * leaf_index / 6.0
         radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
         center = self.object_position + axis * (self.object_radius * 1.04) + radial * (self.object_radius * 0.24)
@@ -200,6 +229,27 @@ class TomatoSceneNode(Node):
             return (start + end) * 0.5
         t = float(np.clip((z_value - start[2]) / z_delta, 0.0, 1.0))
         return (1.0 - t) * start + t * end
+
+    def _tomato_frame_axes(self):
+        tomato_z_axis = np.array(self.stem_axis, dtype=float)
+        tomato_z_axis /= np.linalg.norm(tomato_z_axis)
+        x_hint = np.array([1.0, 0.0, 0.0])
+        if abs(float(np.dot(tomato_z_axis, x_hint))) > 0.95:
+            x_hint = np.array([0.0, 1.0, 0.0])
+        tomato_y_axis = np.cross(tomato_z_axis, x_hint)
+        tomato_y_axis /= np.linalg.norm(tomato_y_axis)
+        tomato_x_axis = np.cross(tomato_y_axis, tomato_z_axis)
+        tomato_x_axis /= np.linalg.norm(tomato_x_axis)
+        spin_rad = math.radians(self.tomato_z_spin_deg)
+        c = math.cos(spin_rad)
+        s = math.sin(spin_rad)
+        spun_x_axis = c * tomato_x_axis + s * tomato_y_axis
+        spun_y_axis = -s * tomato_x_axis + c * tomato_y_axis
+        spun_x_axis /= np.linalg.norm(spun_x_axis)
+        spun_y_axis /= np.linalg.norm(spun_y_axis)
+        tomato_x_axis = spun_x_axis
+        tomato_y_axis = spun_y_axis
+        return tomato_x_axis, tomato_y_axis, tomato_z_axis
 
 
 def main() -> None:
