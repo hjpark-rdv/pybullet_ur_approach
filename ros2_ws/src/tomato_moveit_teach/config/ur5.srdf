@@ -47,6 +47,8 @@
   <disable_collisions link1="wrist_3_link" link2="flange" reason="Adjacent"/>
   <disable_collisions link1="flange" link2="tool0" reason="Adjacent"/>
   <disable_collisions link1="tool0" link2="tool_rod_link" reason="Adjacent"/>
+  <disable_collisions link1="tool0" link2="tool_gripper_spin_link" reason="Adjacent"/>
+  <disable_collisions link1="tool_gripper_spin_link" link2="tool_gripper_link" reason="Adjacent"/>
   <disable_collisions link1="tool0" link2="tool_gripper_link" reason="Adjacent"/>
   <disable_collisions link1="tool_rod_link" link2="tool_gripper_link" reason="Tool assembly"/>
 </robot>

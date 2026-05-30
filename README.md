@@ -101,6 +101,8 @@ cd /root/pybullet_ur_approach/ros2_ws
 
 RViz에는 UR5, 토마토 TF, 토마토 마커, MoveIt MotionPlanning 패널, 그리고 노란 `TeachGraspMarker` 6DoF 마커가 표시됩니다. UR5 `tool0`에는 PyBullet과 같은 15cm 노란 막대기, 파란/주황 집게, 집게 사이 `grasp_tf`가 붙어 있습니다. `tool_gripper_z_joint`가 막대기 끝 기준 집게 회전각이고, `gripper_z_rot_deg` launch argument는 그 joint의 초기값입니다.
 
+MoveIt teach launch는 기본적으로 `output_path`의 `taught_grasps_moveit.json` 마지막 record를 읽어서 RViz 시작 자세를 `robot_joint_positions_rad`와 `gripper_joint_positions_rad` 값으로 맞춥니다. 다른 record를 쓰려면 `moveit_grasp_index:=0`처럼 넘기고, JSON 자세를 쓰지 않으려면 `load_initial_joints_from_json:=false`를 넘기면 됩니다.
+
 MoveIt의 `Plan & Execute`는 실제 로봇이 아니라 `/fake_ur5_controller/follow_joint_trajectory` 액션 서버로 전달됩니다. 이 fake controller가 `/joint_states`를 갱신하므로 RViz 안에서 UR5와 툴이 움직입니다.
 
 마커를 원하는 grasp 자세로 옮긴 뒤 다른 터미널에서 아래 서비스를 호출하면 `tomato_tf` 기준 pose가 `taught_grasps_moveit.json`에 저장됩니다.
@@ -155,7 +157,7 @@ python ur_approach_env.py --gui --approach-moveit-grasp
 
 ## 강화학습
 
-현재 RL 래퍼는 저장된 MoveIt best grasp 주변에서 `grasp_tf` 위치 offset 3개와 `tool_gripper_z_joint` offset 1개를 학습합니다. 기존 수확 루틴을 그대로 실행해서 성공 수확, 드롭 성공, 복귀 성공은 보상으로 주고, 로봇/바닥/보호 작물 충돌은 강한 penalty로 줍니다.
+현재 RL 래퍼는 저장된 MoveIt best grasp 주변에서 `grasp_tf` 위치 offset 3개와 `tool_gripper_z_joint` offset 1개를 학습합니다. 기존 수확 루틴을 그대로 실행해서 성공 수확, 토마토 제거, home pose 복귀는 보상으로 주고, 로봇/바닥/보호 작물 충돌은 강한 penalty로 줍니다. 그동안 추가한 조건인 막대기 끝과 토마토 X축 정렬, 막대기 끝의 토마토 중심 위쪽 유지, 파란 집게와 꼭지 방향 정렬, 양쪽 집게 접촉 오차도 별도 reward 항목으로 기록됩니다.
 
 먼저 한 번만 smoke test를 돌려 보상 항목을 확인합니다.
 
@@ -169,6 +171,98 @@ python train_rl_grasp.py --smoke-test
 ```bash
 python train_rl_grasp.py --timesteps 256
 ```
+
+토마토 위치와 크기를 조금 흔들면서 학습하려면 jitter 옵션을 같이 줍니다.
+
+```bash
+python train_rl_grasp.py --timesteps 1024 --object-pos-jitter 0.02 0.02 0.01 --object-radius-jitter 0.004
+```
+
+CPU 코어를 여러 개 쓰려면 PyBullet 환경을 subprocess로 병렬 실행합니다. 예를 들어 20개 환경을 동시에 돌리려면 아래처럼 실행합니다.
+
+```bash
+python train_rl_grasp.py --num-envs 20 --timesteps 2000 --n-steps 1 --batch-size 20
+```
+
+여러 보상 조건식을 후보군으로 만들어 학습/평가를 반복하려면 `reward_conditions/`에 조건식 프로파일을 추가하고 아래 runner를 사용합니다. 조건식 파일은 `20260530_precision_grasp.py`처럼 날짜와 대표 키워드가 들어간 Python 파일이고, 각 파일에는 `PROFILE` dict로 보상 가중치, 학습 환경 override, PPO override를 적습니다.
+
+```bash
+python run_condition_candidates.py \
+  --num-envs 20 \
+  --timesteps 5000 \
+  --n-steps 1 \
+  --batch-size 20 \
+  --eval-episodes 3
+```
+
+기본 `--grasp-base-mode moveit`은 `taught_grasps_moveit.json`의 마지막 `grasp_tf` pose를 후보 생성 힌트로 사용합니다. JSON 자세를 쓰지 않고 토마토 X축, 꼭지 방향, 집게 접촉점, 충돌 조건만으로 후보를 만들려면 `--grasp-base-mode condition`을 사용하거나 `reward_conditions/20260530_condition_geometry.py` 프로파일을 돌립니다.
+
+```bash
+python run_condition_candidates.py \
+  --condition-glob '*condition_geometry*.py' \
+  --num-envs 20 \
+  --timesteps 5000 \
+  --n-steps 1 \
+  --batch-size 20
+```
+
+반복 라운드를 늘리거나 목표 reward에 도달하면 멈추게 할 수도 있습니다.
+
+```bash
+python run_condition_candidates.py \
+  --rounds 5 \
+  --stop-reward 250 \
+  --num-envs 20 \
+  --timesteps 10000 \
+  --n-steps 1 \
+  --batch-size 20
+```
+
+각 후보의 결과는 `condition_results/YYYYMMDD_HHMMSS_r01_조건식키_테스트결과.txt`로 저장되고, 전체 순위는 `condition_results/YYYYMMDD_HHMMSS_summary.txt`에 저장됩니다. 학습된 모델은 `models/condition_candidates/`에 같은 stem의 `.zip` 파일로 저장됩니다.
+
+장시간 학습 중에는 기본적으로 1000 timesteps마다 진행 로그가 찍힙니다. 더 자주 보고 싶으면 `--progress-interval 100`처럼 줄이고, Stable-Baselines3의 원래 학습 표까지 보고 싶으면 `--verbose 1`을 같이 붙입니다.
+
+```bash
+python run_condition_candidates.py \
+  --num-envs 20 \
+  --timesteps 10000 \
+  --progress-interval 500 \
+  --verbose 1
+```
+
+reward가 개선되지 않는 조건식을 빠르게 버리고 다음 후보로 넘어가려면 early stop 옵션을 켭니다. 아래 예시는 1000 step 이후부터 500 step마다 검사해서, 최근 reward가 1500 step 동안 충분히 좋아지지 않고 `harvested < 3` 또는 `collisions > 5`이면 해당 후보 학습을 중단합니다.
+
+```bash
+python run_condition_candidates.py \
+  --num-envs 40 \
+  --timesteps 10000 \
+  --progress-interval 100 \
+  --early-stop-check-interval 500 \
+  --early-stop-min-steps 1000 \
+  --early-stop-patience 1500 \
+  --early-stop-min-harvested 3 \
+  --early-stop-max-collisions 5
+```
+
+조건식 파일 자체도 자동으로 계속 만들면서 탐색하려면 `auto_condition_search.py`를 사용합니다. 이 스크립트는 이전 결과의 `raw_json`을 읽어서 충돌이 많으면 충돌 penalty, 줄기 회피 경유점 높이/clearance, 후보 충돌 점수식을 조정하고, 접촉 또는 X축 오차가 크면 fingertip 접촉 점수, 토마토 X축 정렬 점수, 성공 판정 tolerance를 바꾼 새 조건식 파일을 `reward_conditions/YYYYMMDD_HHMMSS_auto_*.py`로 생성한 뒤 곧바로 학습/평가합니다.
+
+```bash
+python auto_condition_search.py \
+  --max-generations 0 \
+  --candidates-per-generation 3 \
+  --num-envs 40 \
+  --timesteps 10000 \
+  --n-steps 1 \
+  --batch-size 40 \
+  --progress-interval 100 \
+  --early-stop-check-interval 500 \
+  --early-stop-min-steps 1000 \
+  --early-stop-patience 1500 \
+  --early-stop-min-harvested 3 \
+  --early-stop-max-collisions 5
+```
+
+`--max-generations 0`은 목표에 도달하거나 `Ctrl+C`로 멈출 때까지 계속 반복한다는 뜻입니다. 목표 기준은 기본적으로 `reward >= 1200`, `harvested >= 7`, `collisions <= 1`입니다. 자동 탐색 로그는 `condition_results/YYYYMMDD_HHMMSS_auto_condition_search.txt`에 남습니다.
 
 학습된 모델을 한 번 평가하려면 저장된 모델 경로를 넘깁니다.
 

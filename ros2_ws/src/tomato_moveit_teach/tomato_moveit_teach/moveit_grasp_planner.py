@@ -28,8 +28,8 @@ FINGERTIP_Z = PALM_DEPTH + FINGER_LEN
 
 
 class MoveItGraspPlanner(Node):
-    def __init__(self) -> None:
-        super().__init__("moveit_grasp_planner")
+    def __init__(self, node_name: str = "moveit_grasp_planner") -> None:
+        super().__init__(node_name)
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("move_group_action", "/move_action")
         self.declare_parameter("group_name", "ur5_harvest")

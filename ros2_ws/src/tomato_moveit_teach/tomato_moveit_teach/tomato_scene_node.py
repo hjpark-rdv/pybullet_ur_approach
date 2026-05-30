@@ -8,6 +8,7 @@ from moveit_msgs.srv import ApplyPlanningScene
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from shape_msgs.msg import SolidPrimitive
+from std_srvs.srv import Trigger
 from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -22,7 +23,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
         self.declare_parameter("tomato_z_spin_deg", -40.0)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
+        self.declare_parameter("show_target_tomato_only", False)
+        self.declare_parameter("show_other_tomatoes", True)
         self.declare_parameter("publish_planning_scene", True)
+        self.declare_parameter("include_other_tomato_collision", True)
         self.declare_parameter("include_target_tomato_collision", False)
         self.declare_parameter("include_target_branch_collision", False)
         self.declare_parameter("include_ground_collision", True)
@@ -32,18 +37,28 @@ class TomatoSceneNode(Node):
         self.object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
+        self.left_tomato_z_spin_offset_deg = float(self.get_parameter("left_tomato_z_spin_offset_deg").value)
+        self.show_target_tomato_only = bool(self.get_parameter("show_target_tomato_only").value)
+        self.show_other_tomatoes = bool(self.get_parameter("show_other_tomatoes").value)
         self.publish_planning_scene = bool(self.get_parameter("publish_planning_scene").value)
+        self.include_other_tomato_collision = bool(self.get_parameter("include_other_tomato_collision").value)
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
         self.stem_axis = target_stem_axis(self.object_position)
         self.main_start, self.main_end, self.branch_start, self.calyx_tip = self._vine_points()
+        self.tomato_entries = self._tomato_layout_entries()
         self._planning_scene_applied = False
+        self.target_harvested = False
+        self._target_collision_removal_applied = not (
+            self.include_target_tomato_collision or self.include_target_branch_collision
+        )
 
         self.tf_broadcaster = TransformBroadcaster(self)
         self.marker_pub = self.create_publisher(MarkerArray, "tomato_markers", 10)
         self.planning_scene_pub = self.create_publisher(PlanningScene, "planning_scene", 10)
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
+        self.remove_target_service = self.create_service(Trigger, "remove_target_tomato", self.remove_target_tomato)
         self.timer = self.create_timer(0.05, self.publish_scene)
         self.scene_timer = self.create_timer(1.0, self.publish_planning_scene_diff)
         self.get_logger().info(
@@ -68,6 +83,17 @@ class TomatoSceneNode(Node):
         transform.transform.rotation.w = qw
         self.tf_broadcaster.sendTransform(transform)
         self.marker_pub.publish(self._markers(now))
+
+    def remove_target_tomato(self, _request, response):
+        self.target_harvested = True
+        self._planning_scene_applied = False
+        self._target_collision_removal_applied = not (
+            self.include_target_tomato_collision or self.include_target_branch_collision
+        )
+        self.get_logger().info("Target tomato harvested: hiding tomato markers and removing target collision objects.")
+        response.success = True
+        response.message = "Target tomato markers hidden."
+        return response
 
     def publish_planning_scene_diff(self) -> None:
         if not self.publish_planning_scene:
@@ -95,20 +121,30 @@ class TomatoSceneNode(Node):
         self._planning_scene_applied = bool(response.success)
         if self._planning_scene_applied:
             names = ", ".join(obj.id for obj in self._collision_objects())
+            if self.target_harvested:
+                self._target_collision_removal_applied = True
             self.get_logger().info(f"Applied MoveIt collision objects: {names}")
 
     def _collision_objects(self) -> list[CollisionObject]:
-        objects = [
-            self._cylinder_collision_object(
-                "main_vine",
-                self.main_start,
-                self.main_end,
-                self.object_radius * 0.15,
+        objects = []
+        if not self.show_target_tomato_only:
+            objects.append(
+                self._cylinder_collision_object(
+                    "main_vine",
+                    self.main_start,
+                    self.main_end,
+                    self.object_radius * 0.15,
+                )
             )
-        ]
-        if self.include_target_tomato_collision:
+        if self.target_harvested:
+            if not self._target_collision_removal_applied:
+                if self.include_target_tomato_collision:
+                    objects.append(self._remove_collision_object("target_tomato"))
+                if self.include_target_branch_collision:
+                    objects.append(self._remove_collision_object("target_branch"))
+        elif self.include_target_tomato_collision:
             objects.append(self._sphere_collision_object("target_tomato", self.object_position, self.object_radius))
-        if self.include_target_branch_collision:
+        if self.include_target_branch_collision and not self.target_harvested and not self.show_target_tomato_only:
             objects.append(
                 self._cylinder_collision_object(
                     "target_branch",
@@ -117,8 +153,25 @@ class TomatoSceneNode(Node):
                     self.object_radius * 0.06,
                 )
             )
+        if self.include_other_tomato_collision and not self.show_target_tomato_only:
+            objects.extend(self._other_tomato_collision_objects())
         if self.include_ground_collision:
             objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.019], [1.6, 1.6, 0.030]))
+        return objects
+
+    def _other_tomato_collision_objects(self) -> list[CollisionObject]:
+        objects = []
+        for entry in self.tomato_entries:
+            if bool(entry["target"]):
+                continue
+            object_id = f"other_tomato_{int(entry['index'])}"
+            objects.append(
+                self._sphere_collision_object(
+                    object_id,
+                    entry["position"],
+                    self.object_radius,
+                )
+            )
         return objects
 
     def _sphere_collision_object(self, object_id: str, position, radius: float) -> CollisionObject:
@@ -131,6 +184,13 @@ class TomatoSceneNode(Node):
         obj.primitives.append(primitive)
         obj.primitive_poses.append(self._pose(position))
         obj.operation = CollisionObject.ADD
+        return obj
+
+    def _remove_collision_object(self, object_id: str) -> CollisionObject:
+        obj = CollisionObject()
+        obj.header.frame_id = self.base_frame
+        obj.id = object_id
+        obj.operation = CollisionObject.REMOVE
         return obj
 
     def _box_collision_object(self, object_id: str, position, size) -> CollisionObject:
@@ -176,58 +236,132 @@ class TomatoSceneNode(Node):
 
     def _markers(self, stamp) -> MarkerArray:
         markers = MarkerArray()
-        marker_id = 0
+        if self.show_target_tomato_only:
+            self._append_target_only_markers(markers, stamp)
+            return markers
+
         markers.markers.append(
-            self._sphere_marker(
-                marker_id,
-                stamp,
-                "target_tomato",
-                self.object_position,
-                self.object_radius,
-                [0.92, 0.05, 0.035, 1.0],
+            self._cylinder_marker(2, stamp, "main_vine", self.main_start, self.main_end, self.object_radius * 0.15)
+        )
+
+        if self.target_harvested:
+            for ns, marker_ids in (
+                ("target_tomato", [0]),
+                ("tomato_positive_x_surface", [1]),
+                ("target_branch", [3]),
+                ("target_calyx_stem", [4]),
+                ("target_calyx_leaf", list(range(5, 11))),
+            ):
+                for delete_id in marker_ids:
+                    markers.markers.append(self._delete_marker(delete_id, stamp, ns))
+        else:
+            marker_id = 0
+            markers.markers.append(
+                self._sphere_marker(
+                    marker_id,
+                    stamp,
+                    "target_tomato",
+                    self.object_position,
+                    self.object_radius,
+                    [0.92, 0.05, 0.035, 1.0],
+                )
             )
-        )
-        marker_id += 1
-
-        markers.markers.append(self._tomato_positive_x_ring_marker(marker_id, stamp))
-        marker_id += 1
-
-        markers.markers.append(
-            self._cylinder_marker(marker_id, stamp, "main_vine", self.main_start, self.main_end, self.object_radius * 0.15)
-        )
-        marker_id += 1
-
-        markers.markers.append(
-            self._cylinder_marker(
-                marker_id,
-                stamp,
-                "target_branch",
-                self.branch_start,
-                self.calyx_tip,
-                self.object_radius * 0.06,
-            )
-        )
-        marker_id += 1
-
-        stem_start = self.object_position + self.stem_axis * self.object_radius
-        stem_end = self.calyx_tip
-        markers.markers.append(
-            self._cylinder_marker(
-                marker_id,
-                stamp,
-                "target_calyx_stem",
-                stem_start,
-                stem_end,
-                self.object_radius * 0.11,
-                [0.02, 0.66, 0.12, 1.0],
-            )
-        )
-        marker_id += 1
-
-        for leaf_index in range(6):
-            markers.markers.append(self._leaf_marker(marker_id, stamp, leaf_index))
             marker_id += 1
+
+            markers.markers.append(self._tomato_positive_x_ring_marker(marker_id, stamp))
+            marker_id += 1
+
+            marker_id += 1
+
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id,
+                    stamp,
+                    "target_branch",
+                    self.branch_start,
+                    self.calyx_tip,
+                    self.object_radius * 0.06,
+                )
+            )
+            marker_id += 1
+
+            stem_start = self.object_position + self.stem_axis * self.object_radius
+            stem_end = self.calyx_tip
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id,
+                    stamp,
+                    "target_calyx_stem",
+                    stem_start,
+                    stem_end,
+                    self.object_radius * 0.11,
+                    [0.02, 0.66, 0.12, 1.0],
+                )
+            )
+            marker_id += 1
+
+            for leaf_index in range(6):
+                markers.markers.append(self._leaf_marker(marker_id, stamp, leaf_index))
+                marker_id += 1
+
+        if self.show_other_tomatoes:
+            self._append_other_tomato_markers(markers, stamp)
         return markers
+
+    def _append_target_only_markers(self, markers: MarkerArray, stamp) -> None:
+        if self.target_harvested:
+            markers.markers.append(self._delete_marker(0, stamp, "target_tomato"))
+        else:
+            markers.markers.append(
+                self._sphere_marker(
+                    0,
+                    stamp,
+                    "target_tomato",
+                    self.object_position,
+                    self.object_radius,
+                    [0.92, 0.05, 0.035, 1.0],
+                )
+            )
+
+        delete_specs = (
+            ("main_vine", [2]),
+            ("tomato_positive_x_surface", [1]),
+            ("target_branch", [3]),
+            ("target_calyx_stem", [4]),
+            ("target_calyx_leaf", list(range(5, 11))),
+            ("other_tomato", [entry["index"] for entry in self.tomato_entries if not bool(entry["target"])]),
+            (
+                "other_branch",
+                [
+                    branch_id
+                    for entry in self.tomato_entries
+                    if not bool(entry["target"])
+                    for branch_id in (int(entry["index"]) * 2, int(entry["index"]) * 2 + 1)
+                ],
+            ),
+            ("other_calyx_stem", [entry["index"] for entry in self.tomato_entries if not bool(entry["target"])]),
+            (
+                "other_calyx_leaf",
+                [
+                    int(entry["index"]) * 10 + leaf_index
+                    for entry in self.tomato_entries
+                    if not bool(entry["target"])
+                    for leaf_index in range(6)
+                ],
+            ),
+        )
+        for ns, marker_ids in delete_specs:
+            for marker_id in marker_ids:
+                markers.markers.append(self._delete_marker(int(marker_id), stamp, ns))
+
+    def _delete_marker(self, marker_id, stamp, ns) -> Marker:
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = ns
+        marker.id = marker_id
+        marker.action = Marker.DELETE
+        return marker
 
     def _vine_points(self):
         main_start = self.object_position + np.array(
@@ -240,6 +374,121 @@ class TomatoSceneNode(Node):
         branch_start = self._point_on_segment_at_z(main_start, main_end, node_z)
         calyx_tip = self.object_position + self.stem_axis * (self.object_radius * 1.26 + 0.01)
         return main_start, main_end, branch_start, calyx_tip
+
+    def _tomato_layout_entries(self):
+        tomato_specs = [
+            {"offset": [0.20, -0.35, 5.35], "stem_segment_len": 1.20, "target": False},
+            {"offset": [0.45, 2.85, 4.25], "stem_segment_len": 1.30, "target": False},
+            {"offset": [-0.15, -0.60, 2.95], "stem_segment_len": 1.20, "target": False},
+            {"offset": [0.25, 2.55, 1.60], "stem_segment_len": 1.35, "target": False},
+            {"offset": [0.0, 0.0, 0.0], "stem_segment_len": 1.35, "target": True},
+            {"offset": [0.55, 2.80, -1.35], "stem_segment_len": 1.30, "target": False},
+            {"offset": [-0.30, -0.45, -2.80], "stem_segment_len": 1.15, "target": False},
+            {"offset": [0.25, 1.75, -4.70], "stem_segment_len": 1.10, "target": False},
+        ]
+        entries = []
+        for index, spec in enumerate(tomato_specs):
+            tomato_pos = self.object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            if bool(spec["target"]):
+                tomato_pos = self.object_position.copy()
+            branch_start = self._branch_start_for_down_angle(self.main_start, self.main_end, tomato_pos, 45.0)
+            stem_axis = target_stem_axis(tomato_pos)
+            calyx_tip = tomato_pos + stem_axis * (self.object_radius * 1.26 + 0.01)
+            branch_vector = calyx_tip - branch_start
+            branch_distance = float(np.linalg.norm(branch_vector))
+            if branch_distance < 1e-6:
+                branch_direction = stem_axis
+            else:
+                branch_direction = branch_vector / branch_distance
+            straight_stem_length = min(
+                self.object_radius * float(spec["stem_segment_len"]),
+                max(branch_distance, 0.0) * 0.65,
+            )
+            branch_elbow = calyx_tip - branch_direction * straight_stem_length
+            z_spin_deg = self.tomato_z_spin_deg
+            if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
+                z_spin_deg += self.left_tomato_z_spin_offset_deg
+            entries.append(
+                {
+                    "index": index,
+                    "target": bool(spec["target"]),
+                    "position": tomato_pos,
+                    "branch_start": branch_start,
+                    "branch_elbow": branch_elbow,
+                    "calyx_tip": calyx_tip,
+                    "stem_axis": stem_axis,
+                    "z_spin_deg": z_spin_deg,
+                }
+            )
+        return entries
+
+    def _append_other_tomato_markers(self, markers: MarkerArray, stamp) -> None:
+        for entry in self.tomato_entries:
+            if bool(entry["target"]):
+                continue
+            marker_id = int(entry["index"])
+            tomato_pos = np.array(entry["position"], dtype=float)
+            stem_axis = np.array(entry["stem_axis"], dtype=float)
+            z_spin_deg = float(entry["z_spin_deg"])
+            branch_start = np.array(entry["branch_start"], dtype=float)
+            branch_elbow = np.array(entry["branch_elbow"], dtype=float)
+            calyx_tip = np.array(entry["calyx_tip"], dtype=float)
+
+            markers.markers.append(
+                self._sphere_marker(
+                    marker_id,
+                    stamp,
+                    "other_tomato",
+                    tomato_pos,
+                    self.object_radius,
+                    [0.92, 0.05, 0.035, 1.0],
+                )
+            )
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id * 2,
+                    stamp,
+                    "other_branch",
+                    branch_start,
+                    branch_elbow,
+                    self.object_radius * 0.06,
+                    [0.25, 0.42, 0.20, 1.0],
+                )
+            )
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id * 2 + 1,
+                    stamp,
+                    "other_branch",
+                    branch_elbow,
+                    calyx_tip,
+                    self.object_radius * 0.06,
+                    [0.25, 0.42, 0.20, 1.0],
+                )
+            )
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id,
+                    stamp,
+                    "other_calyx_stem",
+                    tomato_pos + stem_axis * self.object_radius,
+                    calyx_tip,
+                    self.object_radius * 0.11,
+                    [0.02, 0.66, 0.12, 1.0],
+                )
+            )
+            for leaf_index in range(6):
+                markers.markers.append(
+                    self._leaf_marker_for(
+                        marker_id * 10 + leaf_index,
+                        stamp,
+                        "other_calyx_leaf",
+                        leaf_index,
+                        tomato_pos,
+                        stem_axis,
+                        z_spin_deg,
+                    )
+                )
 
     def _sphere_marker(self, marker_id, stamp, ns, pos, radius, color) -> Marker:
         marker = Marker()
@@ -316,15 +565,26 @@ class TomatoSceneNode(Node):
         return marker
 
     def _leaf_marker(self, marker_id, stamp, leaf_index) -> Marker:
-        basis_x, basis_y, axis = self._tomato_frame_axes()
+        return self._leaf_marker_for(
+            marker_id,
+            stamp,
+            "target_calyx_leaf",
+            leaf_index,
+            self.object_position,
+            self.stem_axis,
+            self.tomato_z_spin_deg,
+        )
+
+    def _leaf_marker_for(self, marker_id, stamp, ns, leaf_index, object_position, stem_axis, z_spin_deg) -> Marker:
+        basis_x, basis_y, axis = self._tomato_frame_axes_for(stem_axis, z_spin_deg)
+        object_position = np.array(object_position, dtype=float)
         angle = 2.0 * math.pi * leaf_index / 6.0
         radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
-        center = self.object_position + axis * (self.object_radius * 1.04) + radial * (self.object_radius * 0.24)
-
+        center = object_position + axis * (self.object_radius * 1.04) + radial * (self.object_radius * 0.24)
         marker = Marker()
         marker.header.frame_id = self.base_frame
         marker.header.stamp = stamp
-        marker.ns = "target_calyx_leaf"
+        marker.ns = ns
         marker.id = marker_id
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
@@ -354,8 +614,51 @@ class TomatoSceneNode(Node):
         t = float(np.clip((z_value - start[2]) / z_delta, 0.0, 1.0))
         return (1.0 - t) * start + t * end
 
+    def _branch_start_for_down_angle(self, main_start, main_end, tomato_pos, down_angle_deg):
+        start = np.array(main_start, dtype=float)
+        end = np.array(main_end, dtype=float)
+        tomato_pos = np.array(tomato_pos, dtype=float)
+        z_min = float(min(start[2], end[2]))
+        z_max = float(max(start[2], end[2]))
+        slope = math.tan(math.radians(float(down_angle_deg)))
+
+        def residual(z_value: float) -> float:
+            point = self._point_on_segment_at_z(start, end, z_value)
+            horizontal_distance = float(np.linalg.norm(point[:2] - tomato_pos[:2]))
+            return float(point[2] - tomato_pos[2] - horizontal_distance * slope)
+
+        low = max(z_min, float(tomato_pos[2]))
+        high = z_max
+        if residual(low) >= 0.0:
+            return self._point_on_segment_at_z(start, end, low)
+        if residual(high) <= 0.0:
+            return self._point_on_segment_at_z(start, end, high)
+        for _ in range(32):
+            mid = (low + high) * 0.5
+            if residual(mid) < 0.0:
+                low = mid
+            else:
+                high = mid
+        return self._point_on_segment_at_z(start, end, (low + high) * 0.5)
+
+    def _is_left_of_vine_from_robot(self, branch_anchor, tomato_pos) -> bool:
+        anchor_xy = np.array(branch_anchor[:2], dtype=float)
+        tomato_xy = np.array(tomato_pos[:2], dtype=float)
+        view_forward = anchor_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            view_forward = tomato_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            return False
+        view_forward /= np.linalg.norm(view_forward)
+        robot_left = np.array([-view_forward[1], view_forward[0]], dtype=float)
+        tomato_side = tomato_xy - anchor_xy
+        return float(np.dot(tomato_side, robot_left)) > 0.0
+
     def _tomato_frame_axes(self):
-        tomato_z_axis = np.array(self.stem_axis, dtype=float)
+        return self._tomato_frame_axes_for(self.stem_axis, self.tomato_z_spin_deg)
+
+    def _tomato_frame_axes_for(self, stem_axis, z_spin_deg):
+        tomato_z_axis = np.array(stem_axis, dtype=float)
         tomato_z_axis /= np.linalg.norm(tomato_z_axis)
         x_hint = np.array([1.0, 0.0, 0.0])
         if abs(float(np.dot(tomato_z_axis, x_hint))) > 0.95:
@@ -364,7 +667,7 @@ class TomatoSceneNode(Node):
         tomato_y_axis /= np.linalg.norm(tomato_y_axis)
         tomato_x_axis = np.cross(tomato_y_axis, tomato_z_axis)
         tomato_x_axis /= np.linalg.norm(tomato_x_axis)
-        spin_rad = math.radians(self.tomato_z_spin_deg)
+        spin_rad = math.radians(float(z_spin_deg))
         c = math.cos(spin_rad)
         s = math.sin(spin_rad)
         spun_x_axis = c * tomato_x_axis + s * tomato_y_axis

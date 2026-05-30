@@ -19,24 +19,42 @@ def load_robot_description(
     repo_root: Path,
     tool_length: float,
     tool_radius: float,
+    tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
+    gripper_x_roll_deg: float,
 ) -> str:
     urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
     urdf = urdf_path.read_text(encoding="utf-8")
     mesh_root = (repo_root / "assets" / "ur5" / "meshes").resolve()
     urdf = urdf.replace('filename="../meshes/', f'filename="file://{mesh_root}/')
-    return append_tool_gripper(urdf, tool_length, tool_radius, tool_tilt_y_deg)
+    return append_tool_gripper(
+        urdf,
+        tool_length,
+        tool_radius,
+        tool_tilt_x_deg,
+        tool_tilt_y_deg,
+        gripper_x_roll_deg,
+    )
 
 
-def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float, tool_tilt_y_deg: float) -> str:
+def append_tool_gripper(
+    urdf: str,
+    tool_length: float,
+    tool_radius: float,
+    tool_tilt_x_deg: float,
+    tool_tilt_y_deg: float,
+    gripper_x_roll_deg: float,
+) -> str:
     finger_len = 0.075
     opening = 0.095
     finger_thickness = 0.007
     palm_depth = 0.012
     grasp_z = palm_depth + finger_len * 0.62
-    tool_tilt_y_rad = tool_tilt_y_deg * 3.141592653589793 / 180.0
-    tool_tip_x = tool_length * math.cos(tool_tilt_y_rad)
-    tool_tip_z = -tool_length * math.sin(tool_tilt_y_rad)
+    tool_tilt_x_rad = float(tool_tilt_x_deg) * 3.141592653589793 / 180.0
+    tool_tilt_y_rad = float(tool_tilt_y_deg) * 3.141592653589793 / 180.0
+    gripper_x_roll_rad = float(gripper_x_roll_deg) * 3.141592653589793 / 180.0
+    tool_tip_x = float(tool_length) * math.cos(tool_tilt_y_rad)
+    tool_tip_z = -float(tool_length) * math.sin(tool_tilt_y_rad)
 
     tool_xml = f"""
   <material name="tool_yellow">
@@ -76,14 +94,23 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float, tool_
   <joint name="tool0_to_tool_rod" type="fixed">
     <parent link="tool0"/>
     <child link="tool_rod_link"/>
-    <origin xyz="0 0 0" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="0 0 0" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
   </joint>
 
   <link name="tool_tip_link"/>
   <joint name="tool0_to_tool_tip" type="fixed">
     <parent link="tool0"/>
     <child link="tool_tip_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+  </joint>
+
+  <link name="tool_gripper_spin_link"/>
+  <joint name="tool_gripper_z_joint" type="revolute">
+    <parent link="tool0"/>
+    <child link="tool_gripper_spin_link"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <axis xyz="0 0 1"/>
+    <limit effort="5.0" lower="-3.14159265359" upper="3.14159265359" velocity="3.14159265359"/>
   </joint>
 
   <link name="tool_gripper_link">
@@ -153,12 +180,10 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float, tool_
       </geometry>
     </collision>
   </link>
-  <joint name="tool_gripper_z_joint" type="revolute">
-    <parent link="tool0"/>
+  <joint name="tool_gripper_spin_to_tool_gripper" type="fixed">
+    <parent link="tool_gripper_spin_link"/>
     <child link="tool_gripper_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
-    <axis xyz="0 0 1"/>
-    <limit effort="5.0" lower="-3.14159265359" upper="3.14159265359" velocity="3.14159265359"/>
+    <origin xyz="0 0 0" rpy="{gripper_x_roll_rad:.12f} 0 0"/>
   </joint>
 
   <link name="grasp_tf"/>
@@ -187,9 +212,16 @@ def launch_setup(context, *args, **kwargs):
     output_path = str(Path(LaunchConfiguration("output_path").perform(context)).expanduser().resolve())
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
+    tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
     tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
+    gripper_x_roll_deg = float(LaunchConfiguration("gripper_x_roll_deg").perform(context))
     gripper_z_rot = float(LaunchConfiguration("gripper_z_rot_deg").perform(context)) * 3.141592653589793 / 180.0
     include_ground_collision = LaunchConfiguration("include_ground_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    show_target_tomato_only = LaunchConfiguration("show_target_tomato_only").perform(context).lower() in {
         "1",
         "true",
         "yes",
@@ -210,7 +242,9 @@ def launch_setup(context, *args, **kwargs):
             repo_root,
             tool_length,
             tool_radius,
+            tool_tilt_x_deg,
             tool_tilt_y_deg,
+            gripper_x_roll_deg,
         )
     }
     robot_description_semantic = {
@@ -285,6 +319,9 @@ def launch_setup(context, *args, **kwargs):
                     "object_position": object_position,
                     "object_radius": object_radius,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
+                    "show_target_tomato_only": show_target_tomato_only,
+                    "show_other_tomatoes": not show_target_tomato_only,
+                    "include_other_tomato_collision": not show_target_tomato_only,
                     "include_ground_collision": include_ground_collision,
                 }
             ],
@@ -351,9 +388,12 @@ def generate_launch_description():
             DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
+            DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
             DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
+            DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
+            DeclareLaunchArgument("show_target_tomato_only", default_value="false"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),
         ]

@@ -22,6 +22,8 @@ setup(
         "scripts/home_joint_state_publisher",
         "scripts/planned_joint_saver",
         "scripts/moveit_grasp_planner",
+        "scripts/moveit_harvest_sequence",
+        "scripts/moveit_right_tomato_pose_test",
     ],
     zip_safe=True,
     maintainer="tomato_moveit_teach",
