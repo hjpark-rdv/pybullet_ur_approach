@@ -51,6 +51,8 @@ python ur_approach_env.py --gui --object-pos 0.455 -0.175 0.34
 - `--tool-robot-collision-threshold m`: 막대기/그리퍼와 로봇 링크의 관통 허용 깊이, 기본값 `-0.002`
 - `--disable-ground-collision-check`: 로봇/막대기/그리퍼가 바닥을 관통해도 모션 실패로 처리하지 않음
 - `--ground-collision-threshold m`: 바닥 관통 허용 깊이, 기본값 `-0.002`
+- `--disable-crop-collision-check`: 아직 수확하지 않은 다른 토마토나 중앙 줄기를 건드려도 모션 실패로 처리하지 않음
+- `--crop-collision-threshold m`: 보호 작물 관통 허용 깊이, 기본값 `-0.001`
 - `--carry-demo`: grasp 성공 후 end effector를 조금 움직여 토마토가 같이 따라오는지 확인
 - `--carry-delta dx dy dz`: `--carry-demo`에서 사용할 end effector 이동량, 기본값 `0 0 0.10`
 - `--robot-urdf path`: 다른 UR/그리퍼 URDF로 교체할 때 사용
@@ -140,11 +142,38 @@ cd /root/pybullet_ur_approach
 python ur_approach_env.py --gui --use-moveit-grasp
 ```
 
-다른 시작 자세에서 출발해서 저장한 best grasp 자세를 기준으로 전체 토마토를 수확하는 모션을 보려면 아래처럼 실행합니다. 각 토마토마다 막대기 끝 지점이 `tomato_tf +X` 축 위에 오도록 grasp target을 보정하고, 집게 한쪽이 꼭지 `tomato_tf +Z` 쪽, 다른 한쪽이 반대쪽을 잡도록 집게 축을 맞춥니다. 접근에 성공하면 토마토를 그리퍼에 붙이고, gripper Z 회전축을 줄기 방향에 맞춰 돌린 뒤, 로봇 뒤쪽 바닥에 토마토를 내려놓고 처음 시작 joint pose로 돌아옵니다.
+다른 시작 자세에서 출발해서 저장한 best grasp 자세를 기준으로 전체 토마토를 수확하는 모션을 보려면 아래처럼 실행합니다. 각 토마토마다 막대기 끝 지점이 `tomato_tf +X` 축 위에 오도록 grasp target을 보정하고, 집게 한쪽이 꼭지 `tomato_tf +Z` 쪽, 다른 한쪽이 반대쪽을 잡도록 집게 축을 맞춥니다. 접근에 성공하면 토마토를 그리퍼에 붙이고, gripper Z 회전축을 줄기 방향에 맞춰 돌린 뒤, 토마토를 잡은 상태로 처음 시작 joint pose로 돌아와 토마토를 scene에서 제거합니다.
 
 ```bash
 cd /root/pybullet_ur_approach
 python ur_approach_env.py --gui --approach-moveit-grasp
+```
+
+이 수확 모션은 막대기/그리퍼/로봇 링크가 로봇 몸체, 바닥, 중앙 줄기, 아직 수확하지 않은 다른 토마토를 관통하면 실패로 기록합니다. 토마토 꼭지와 토마토로 이어지는 작은 가지는 grasp 대상이므로 접촉을 허용합니다.
+
+토마토를 잡은 뒤 gripper Z축으로 비틀어 수확하는 회전 구간에서는 다른 토마토, 중앙 줄기, 작은 가지 접촉을 실패로 보지 않습니다. 접근과 home pose 복귀 구간에서는 보호 작물 충돌 검사를 다시 적용합니다.
+
+## 강화학습
+
+현재 RL 래퍼는 저장된 MoveIt best grasp 주변에서 `grasp_tf` 위치 offset 3개와 `tool_gripper_z_joint` offset 1개를 학습합니다. 기존 수확 루틴을 그대로 실행해서 성공 수확, 드롭 성공, 복귀 성공은 보상으로 주고, 로봇/바닥/보호 작물 충돌은 강한 penalty로 줍니다.
+
+먼저 한 번만 smoke test를 돌려 보상 항목을 확인합니다.
+
+```bash
+cd /root/pybullet_ur_approach
+python train_rl_grasp.py --smoke-test
+```
+
+짧게 PPO 학습을 시작하려면 아래처럼 실행합니다.
+
+```bash
+python train_rl_grasp.py --timesteps 256
+```
+
+학습된 모델을 한 번 평가하려면 저장된 모델 경로를 넘깁니다.
+
+```bash
+python train_rl_grasp.py --eval-model models/tomato_grasp_ppo.zip
 ```
 
 grasp가 성공하면 토마토 본체와 초록색 꼭지/잎 visual이 그리퍼에 붙은 상태로 기록됩니다. 이후 로봇을 이동시키면 토마토도 같은 상대 자세를 유지하며 따라옵니다. GUI에서 바로 확인하려면 `python ur_approach_env.py --gui --carry-demo`를 실행하세요. `--carry-demo`는 내부적으로 grasp 동작을 먼저 수행합니다.

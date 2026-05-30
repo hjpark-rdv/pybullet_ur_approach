@@ -168,6 +168,8 @@ class URApproachEnv:
         tool_robot_collision_distance_threshold: float = -0.002,
         ground_collision_check: bool = True,
         ground_collision_distance_threshold: float = -0.002,
+        crop_collision_check: bool = True,
+        crop_collision_distance_threshold: float = -0.001,
     ) -> None:
         self.robot_urdf = Path(robot_urdf).expanduser().resolve()
         self.ee_link_name = ee_link_name
@@ -200,6 +202,8 @@ class URApproachEnv:
         self.tomato_stem_axis_by_body: dict[int, np.ndarray] = {}
         self.tomato_branch_anchor_by_body: dict[int, np.ndarray] = {}
         self.vine_part_ids: list[int] = []
+        self.protected_stem_ids: set[int] = set()
+        self.harvested_tomato_ids: set[int] = set()
         self.target_stem_axis_world = np.array([0.0, 0.0, 1.0], dtype=float)
         self.target_branch_anchor_world: np.ndarray | None = None
         self.target_vine_top_z = 0.0
@@ -225,6 +229,8 @@ class URApproachEnv:
         self.tool_robot_collision_distance_threshold = tool_robot_collision_distance_threshold
         self.ground_collision_check_enabled = ground_collision_check
         self.ground_collision_distance_threshold = ground_collision_distance_threshold
+        self.crop_collision_check_enabled = crop_collision_check
+        self.crop_collision_distance_threshold = crop_collision_distance_threshold
         self.motion_collision: dict[str, object] | None = None
 
     def connect(self) -> None:
@@ -300,6 +306,8 @@ class URApproachEnv:
         self.tomato_stem_axis_by_body.clear()
         self.tomato_branch_anchor_by_body.clear()
         self.vine_part_ids.clear()
+        self.protected_stem_ids.clear()
+        self.harvested_tomato_ids.clear()
         self.target_stem_axis_world = np.array([0.0, 0.0, 1.0], dtype=float)
         self.target_branch_anchor_world = None
         self.target_vine_top_z = 0.0
@@ -792,43 +800,51 @@ class URApproachEnv:
         delta_angle: float,
         steps: int = 60,
         sim_steps_per_waypoint: int = 8,
+        ignore_crop_collision: bool = False,
     ) -> dict[str, object]:
+        crop_collision_check_enabled = self.crop_collision_check_enabled
+        if ignore_crop_collision:
+            self.crop_collision_check_enabled = False
         self._reset_motion_collision_state()
-        start_gripper_z_rotation = float(self.gripper_z_rotation)
-        target_gripper_z_rotation = start_gripper_z_rotation + float(delta_angle)
-        self.gripper_rotation_locked = True
+        try:
+            start_gripper_z_rotation = float(self.gripper_z_rotation)
+            target_gripper_z_rotation = start_gripper_z_rotation + float(delta_angle)
+            self.gripper_rotation_locked = True
 
-        steps = max(2, steps)
-        for i in range(steps):
-            t = i / (steps - 1)
-            smooth_t = t * t * (3.0 - 2.0 * t)
-            self.gripper_z_rotation = (
-                (1.0 - smooth_t) * start_gripper_z_rotation + smooth_t * target_gripper_z_rotation
-            )
-            for _ in range(sim_steps_per_waypoint):
-                self._step_simulation()
-                if self.gui:
-                    time.sleep(self.time_step)
-                if self.motion_collision is not None:
-                    break
-            if self.motion_collision is not None:
-                break
-
-        if self.motion_collision is None:
-            self.gripper_z_rotation = target_gripper_z_rotation
-            for _ in range(max(12, sim_steps_per_waypoint * 2)):
-                self._step_simulation()
-                if self.gui:
-                    time.sleep(self.time_step)
+            steps = max(2, steps)
+            for i in range(steps):
+                t = i / (steps - 1)
+                smooth_t = t * t * (3.0 - 2.0 * t)
+                self.gripper_z_rotation = (
+                    (1.0 - smooth_t) * start_gripper_z_rotation + smooth_t * target_gripper_z_rotation
+                )
+                for _ in range(sim_steps_per_waypoint):
+                    self._step_simulation()
+                    if self.gui:
+                        time.sleep(self.time_step)
+                    if self.motion_collision is not None:
+                        break
                 if self.motion_collision is not None:
                     break
 
-        return {
-            "start_gripper_z_rotation_rad": start_gripper_z_rotation,
-            "target_gripper_z_rotation_rad": target_gripper_z_rotation,
-            "delta_gripper_z_rotation_rad": float(delta_angle),
-            **self._motion_collision_result(),
-        }
+            if self.motion_collision is None:
+                self.gripper_z_rotation = target_gripper_z_rotation
+                for _ in range(max(12, sim_steps_per_waypoint * 2)):
+                    self._step_simulation()
+                    if self.gui:
+                        time.sleep(self.time_step)
+                    if self.motion_collision is not None:
+                        break
+
+            return {
+                "start_gripper_z_rotation_rad": start_gripper_z_rotation,
+                "target_gripper_z_rotation_rad": target_gripper_z_rotation,
+                "delta_gripper_z_rotation_rad": float(delta_angle),
+                "crop_collision_ignored": bool(ignore_crop_collision),
+                **self._motion_collision_result(),
+            }
+        finally:
+            self.crop_collision_check_enabled = crop_collision_check_enabled
 
     def _recover_to_joint_pose_ignoring_tool_collision(
         self,
@@ -839,8 +855,10 @@ class URApproachEnv:
     ) -> bool:
         tool_robot_collision_check_enabled = self.tool_robot_collision_check_enabled
         ground_collision_check_enabled = self.ground_collision_check_enabled
+        crop_collision_check_enabled = self.crop_collision_check_enabled
         self.tool_robot_collision_check_enabled = False
         self.ground_collision_check_enabled = False
+        self.crop_collision_check_enabled = False
         try:
             self._reset_motion_collision_state()
             result = self.move_to_joint_pose(
@@ -853,6 +871,7 @@ class URApproachEnv:
         finally:
             self.tool_robot_collision_check_enabled = tool_robot_collision_check_enabled
             self.ground_collision_check_enabled = ground_collision_check_enabled
+            self.crop_collision_check_enabled = crop_collision_check_enabled
             self._reset_motion_collision_state()
 
     def approach_grasp_frame_to_position(
@@ -1478,12 +1497,14 @@ class URApproachEnv:
                 returned_to_start = False
                 placed_at_base = False
                 drop_error = float("inf")
-                drop_position = self._rear_floor_drop_position(harvest_index, object_radius)
+                drop_position = np.array([float("nan"), float("nan"), float("nan")], dtype=float)
+                drop_zone = "none"
                 stem_side = "unknown"
                 stem_side_score = 0.0
                 harvest_rotation_delta = 0.0
                 tight_gripper_opening = float(self.gripper_opening)
                 recovered_after_collision = False
+                tomato_removed_after_harvest = False
                 if approach_success:
                     contact_metrics = self._snap_active_tomato_to_gripper_contacts(
                         tomato_pos,
@@ -1514,22 +1535,30 @@ class URApproachEnv:
                         delta_angle=harvest_rotation_delta,
                         steps=max(20, steps // 3),
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
+                        ignore_crop_collision=True,
                     )
                     if rotation_result["collision_detected"]:
                         motion_collision = rotation_result["collision"]
                         motion_collision_phase = "harvest_rotation"
                     if motion_collision is None:
-                        place_result = self.move_grasped_object_to_position(
-                            target_object_position=drop_position,
-                            object_radius=object_radius,
+                        return_result = self.move_to_joint_pose(
+                            target_joint_pose=home_joint_pose,
+                            target_gripper_z_rotation=self.gripper_z_rotation,
                             steps=steps,
                             sim_steps_per_waypoint=sim_steps_per_waypoint,
                         )
-                        placed_at_base = bool(place_result["placed"])
-                        drop_error = float(place_result["object_position_error_m"])
-                        if place_result["collision_detected"]:
-                            motion_collision = place_result["collision"]
-                            motion_collision_phase = "place_at_drop"
+                        if self.object_id >= 0:
+                            drop_position = np.array(p.getBasePositionAndOrientation(self.object_id)[0], dtype=float)
+                        drop_zone = "home_pose"
+                        if return_result["collision_detected"]:
+                            motion_collision = return_result["collision"]
+                            motion_collision_phase = "return_home_with_tomato"
+                        returned_to_start = (
+                            not return_result["collision_detected"]
+                            and float(return_result["max_joint_error_rad"]) <= 0.01
+                        )
+                        placed_at_base = returned_to_start
+                        drop_error = 0.0 if returned_to_start else float("inf")
                     tomato_detached = self.detach_grasped_object()
                     if tomato_detached:
                         self._animate_gripper_opening(
@@ -1537,19 +1566,9 @@ class URApproachEnv:
                             steps=4,
                             sim_steps_per_waypoint=1,
                         )
-                    return_result = self.move_to_joint_pose(
-                        target_joint_pose=home_joint_pose,
-                        target_gripper_z_rotation=self.gripper_z_rotation,
-                        steps=steps,
-                        sim_steps_per_waypoint=sim_steps_per_waypoint,
-                    )
-                    if return_result["collision_detected"] and motion_collision is None:
-                        motion_collision = return_result["collision"]
-                        motion_collision_phase = "return_home"
-                    returned_to_start = (
-                        not return_result["collision_detected"]
-                        and float(return_result["max_joint_error_rad"]) <= 0.01
-                    )
+                        if tomato_attached:
+                            self.harvested_tomato_ids.add(tomato_id)
+                            tomato_removed_after_harvest = self._remove_harvested_tomato(tomato_id)
                     if motion_collision is not None and not returned_to_start:
                         recovered_after_collision = self._recover_to_joint_pose_ignoring_tool_collision(
                             target_joint_pose=home_joint_pose,
@@ -1594,9 +1613,10 @@ class URApproachEnv:
                         "approach_success": approach_success,
                         "tomato_attached": tomato_attached,
                         "tomato_detached": tomato_detached,
+                        "tomato_removed_after_harvest": tomato_removed_after_harvest,
                         "placed_at_base": placed_at_base,
                         "drop_error_m": drop_error,
-                        "drop_zone": "rear_floor",
+                        "drop_zone": drop_zone,
                         "drop_position": tuple(float(v) for v in drop_position),
                         "returned_to_start": returned_to_start,
                         "final_grasp_error_m": float(approach_result["final_grasp_error_m"]),
@@ -2064,13 +2084,80 @@ class URApproachEnv:
             return "table"
         return f"scene_body_{scene_id}"
 
+    def _protected_crop_bodies(self) -> list[tuple[str, int]]:
+        protected_bodies: list[tuple[str, int]] = []
+        for tomato_id in dict.fromkeys(self.tomato_ids):
+            if tomato_id == self.object_id or tomato_id in self.harvested_tomato_ids:
+                continue
+            protected_bodies.append(("other_tomato", tomato_id))
+        for stem_id in sorted(self.protected_stem_ids):
+            protected_bodies.append(("main_stem", stem_id))
+        return protected_bodies
+
     def _find_motion_collision(self) -> dict[str, object] | None:
         return self._closest_motion_collision(
             (
                 self._find_tool_robot_collision(),
                 self._find_ground_collision(),
+                self._find_protected_crop_collision(),
             )
         )
+
+    def _find_protected_crop_collision(self) -> dict[str, object] | None:
+        if not self.crop_collision_check_enabled:
+            return None
+
+        protected_bodies = self._protected_crop_bodies()
+        if not protected_bodies:
+            return None
+
+        query_distance = max(0.0, float(self.crop_collision_distance_threshold))
+        closest_collision: dict[str, object] | None = None
+        closest_distance = float("inf")
+        for body_label, body_id in self._motion_collision_bodies():
+            for body_link_index in self._body_link_indices(body_id):
+                for crop_label, crop_body_id in protected_bodies:
+                    if body_id == crop_body_id:
+                        continue
+                    points = p.getClosestPoints(
+                        body_id,
+                        crop_body_id,
+                        distance=query_distance,
+                        linkIndexA=body_link_index,
+                        linkIndexB=-1,
+                    )
+                    if not points:
+                        continue
+                    closest_point = min(points, key=lambda point: float(point[8]))
+                    distance = float(closest_point[8])
+                    if distance > self.crop_collision_distance_threshold:
+                        continue
+                    if distance >= closest_distance:
+                        continue
+
+                    body_link = self._tool_link_label(body_label, body_link_index)
+                    closest_distance = distance
+                    closest_collision = {
+                        "collision_type": "crop",
+                        "body": body_label,
+                        "body_link_index": int(body_link_index),
+                        "body_link": body_link,
+                        "obstacle": crop_label,
+                        "obstacle_body_id": int(crop_body_id),
+                        "obstacle_link_index": -1,
+                        "obstacle_link": crop_label,
+                        "crop_body_id": int(crop_body_id),
+                        "crop_body_type": crop_label,
+                        "tool_body": body_label,
+                        "tool_link_index": int(body_link_index),
+                        "tool_link": body_link,
+                        "robot_link_index": int(body_link_index) if body_label == "robot" else -1,
+                        "robot_link": body_link if body_label == "robot" else crop_label,
+                        "distance_m": distance,
+                        "position_on_robot": tuple(float(v) for v in closest_point[5]),
+                        "position_on_tool": tuple(float(v) for v in closest_point[6]),
+                    }
+        return closest_collision
 
     def _find_tool_robot_collision(self) -> dict[str, object] | None:
         if not self.tool_robot_collision_check_enabled or self.robot_id < 0:
@@ -2507,6 +2594,32 @@ class URApproachEnv:
         self.grasped_tomato_part_local_poses.clear()
         return True
 
+    def _remove_harvested_tomato(self, tomato_id: int) -> bool:
+        tomato_id = int(tomato_id)
+        part_ids = list(self.tomato_part_ids_by_body.pop(tomato_id, []))
+        removed_any = False
+
+        if self.grasped_object_id == tomato_id:
+            self.grasped_object_id = -1
+            self.grasped_object_local_pose = None
+            self.grasped_tomato_part_local_poses.clear()
+
+        for body_id in [*part_ids, tomato_id]:
+            try:
+                p.removeBody(body_id)
+                removed_any = True
+            except p.error:
+                pass
+
+        self.tomato_ids = [body_id for body_id in self.tomato_ids if body_id != tomato_id]
+        self.tomato_part_ids = [body_id for body_id in self.tomato_part_ids if body_id not in part_ids]
+        self.tomato_stem_axis_by_body.pop(tomato_id, None)
+        self.tomato_branch_anchor_by_body.pop(tomato_id, None)
+        if self.object_id == tomato_id:
+            self.object_id = -1
+            self.tomato_part_ids = []
+        return removed_any
+
     def _sync_grasped_object(self) -> None:
         if self.grasped_object_id < 0 or self.grasped_object_local_pose is None or self.gripper_id < 0:
             return
@@ -2764,6 +2877,7 @@ class URApproachEnv:
         end: Iterable[float],
         radius: float,
         color: list[float],
+        collision_enabled: bool = False,
     ) -> int:
         start_xyz = np.array(tuple(start), dtype=float)
         end_xyz = np.array(tuple(end), dtype=float)
@@ -2778,9 +2892,18 @@ class URApproachEnv:
             length=length,
             rgbaColor=color,
         )
+        collision = (
+            p.createCollisionShape(
+                p.GEOM_CYLINDER,
+                radius=radius,
+                height=length,
+            )
+            if collision_enabled
+            else -1
+        )
         return p.createMultiBody(
             baseMass=0.0,
-            baseCollisionShapeIndex=-1,
+            baseCollisionShapeIndex=collision,
             baseVisualShapeIndex=visual,
             basePosition=((start_xyz + end_xyz) * 0.5).tolist(),
             baseOrientation=self._orientation_from_z_axis(axis),
@@ -2881,9 +3004,11 @@ class URApproachEnv:
             main_end,
             radius=object_radius * 0.15,
             color=[0.24, 0.40, 0.18, 1.0],
+            collision_enabled=True,
         )
         if main_stem_id >= 0:
             self.vine_part_ids.append(main_stem_id)
+            self.protected_stem_ids.add(main_stem_id)
 
         target_id = -1
         tomato_specs = [
@@ -2992,7 +3117,7 @@ class URApproachEnv:
             tomato_id = self._create_single_tomato(
                 tuple(float(v) for v in tomato_pos),
                 object_radius,
-                collision_enabled=is_target,
+                collision_enabled=True,
                 track_for_grasp=is_target,
                 stem_axis_world=calyx_axis,
             )
@@ -3036,9 +3161,11 @@ class URApproachEnv:
             main_end,
             radius=object_radius * 0.16,
             color=[0.16, 0.62, 0.08, 1.0],
+            collision_enabled=True,
         )
         if main_stem_id >= 0:
             self.vine_part_ids.append(main_stem_id)
+            self.protected_stem_ids.add(main_stem_id)
 
         target_id = -1
         for row_index, (z, side, x_offset) in enumerate(rows):
@@ -3075,7 +3202,7 @@ class URApproachEnv:
             tomato_id = self._create_single_tomato(
                 tuple(float(v) for v in tomato_pos),
                 object_radius,
-                collision_enabled=is_target,
+                collision_enabled=True,
                 track_for_grasp=is_target,
             )
             self.tomato_branch_anchor_by_body[tomato_id] = branch_start.copy()
@@ -3392,6 +3519,17 @@ def parse_args() -> argparse.Namespace:
         help="Ground penetration depth threshold in meters for motion failure.",
     )
     parser.add_argument(
+        "--disable-crop-collision-check",
+        action="store_true",
+        help="Do not fail motions when robot, rod, or gripper touches unharvested non-target tomatoes or the main vine.",
+    )
+    parser.add_argument(
+        "--crop-collision-threshold",
+        type=float,
+        default=-0.001,
+        help="Penetration depth threshold in meters for protected crop collision failure.",
+    )
+    parser.add_argument(
         "--carry-demo",
         action="store_true",
         help="After a successful grasp, move the end effector a little so the attached tomato follows.",
@@ -3442,6 +3580,8 @@ def main() -> None:
         tool_robot_collision_distance_threshold=args.tool_robot_collision_threshold,
         ground_collision_check=not args.disable_ground_collision_check,
         ground_collision_distance_threshold=args.ground_collision_threshold,
+        crop_collision_check=not args.disable_crop_collision_check,
+        crop_collision_distance_threshold=args.crop_collision_threshold,
     )
     try:
         env.connect()
@@ -3540,7 +3680,8 @@ def main() -> None:
                     f"approach_success={record['approach_success']} "
                     f"attached={record['tomato_attached']} "
                     f"detached={record['tomato_detached']} "
-                    f"placed_at_drop={record['placed_at_base']} "
+                    f"removed={record['tomato_removed_after_harvest']} "
+                    f"placed_at_home={record['placed_at_base']} "
                     f"drop_zone={record['drop_zone']} "
                     f"drop_error_m={float(record['drop_error_m']):.4f} "
                     f"returned={record['returned_to_start']} "
@@ -3627,6 +3768,8 @@ def main() -> None:
         print(f"tool_robot_collision_threshold_m: {env.tool_robot_collision_distance_threshold:.4f}")
         print(f"ground_collision_check: {env.ground_collision_check_enabled}")
         print(f"ground_collision_threshold_m: {env.ground_collision_distance_threshold:.4f}")
+        print(f"crop_collision_check: {env.crop_collision_check_enabled}")
+        print(f"crop_collision_threshold_m: {env.crop_collision_distance_threshold:.4f}")
         if args.gui:
             print("GUI is open. Press Ctrl+C in this terminal to exit.")
             while True:
