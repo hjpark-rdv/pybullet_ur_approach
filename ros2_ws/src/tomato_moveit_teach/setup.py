@@ -21,6 +21,7 @@ setup(
         "scripts/grasp_pose_saver",
         "scripts/home_joint_state_publisher",
         "scripts/planned_joint_saver",
+        "scripts/moveit_grasp_planner",
     ],
     zip_safe=True,
     maintainer="tomato_moveit_teach",

@@ -3,5 +3,6 @@ object_radius: 0.036
 tomato_z_spin_deg: -40.0
 base_frame: base_link
 tomato_frame: tomato_tf
-tool_frame: tool0
+tool_frame: tool_tip_link
+tool_tilt_y_deg: -45.0
 output_path: /root/pybullet_ur_approach/taught_grasps_moveit.json

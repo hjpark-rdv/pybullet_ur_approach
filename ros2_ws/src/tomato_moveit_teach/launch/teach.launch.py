@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import yaml
@@ -18,20 +19,24 @@ def load_robot_description(
     repo_root: Path,
     tool_length: float,
     tool_radius: float,
+    tool_tilt_y_deg: float,
 ) -> str:
     urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
     urdf = urdf_path.read_text(encoding="utf-8")
     mesh_root = (repo_root / "assets" / "ur5" / "meshes").resolve()
     urdf = urdf.replace('filename="../meshes/', f'filename="file://{mesh_root}/')
-    return append_tool_gripper(urdf, tool_length, tool_radius)
+    return append_tool_gripper(urdf, tool_length, tool_radius, tool_tilt_y_deg)
 
 
-def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> str:
+def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float, tool_tilt_y_deg: float) -> str:
     finger_len = 0.075
     opening = 0.095
     finger_thickness = 0.007
     palm_depth = 0.012
     grasp_z = palm_depth + finger_len * 0.62
+    tool_tilt_y_rad = tool_tilt_y_deg * 3.141592653589793 / 180.0
+    tool_tip_x = tool_length * math.cos(tool_tilt_y_rad)
+    tool_tip_z = -tool_length * math.sin(tool_tilt_y_rad)
 
     tool_xml = f"""
   <material name="tool_yellow">
@@ -61,11 +66,24 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="tool_yellow"/>
     </visual>
+    <collision>
+      <origin xyz="{tool_length * 0.5:.6f} 0 0" rpy="0 1.57079632679 0"/>
+      <geometry>
+        <cylinder radius="{tool_radius:.6f}" length="{tool_length:.6f}"/>
+      </geometry>
+    </collision>
   </link>
   <joint name="tool0_to_tool_rod" type="fixed">
     <parent link="tool0"/>
     <child link="tool_rod_link"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 0" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
+  </joint>
+
+  <link name="tool_tip_link"/>
+  <joint name="tool0_to_tool_tip" type="fixed">
+    <parent link="tool0"/>
+    <child link="tool_tip_link"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
   </joint>
 
   <link name="tool_gripper_link">
@@ -76,6 +94,12 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="gripper_dark"/>
     </visual>
+    <collision>
+      <origin xyz="0 0 {palm_depth * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{opening * 1.24:.6f} 0.028000 {palm_depth:.6f}"/>
+      </geometry>
+    </collision>
     <visual>
       <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
       <geometry>
@@ -83,6 +107,12 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="gripper_blue"/>
     </visual>
+    <collision>
+      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
+      </geometry>
+    </collision>
     <visual>
       <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
       <geometry>
@@ -90,6 +120,12 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="gripper_orange"/>
     </visual>
+    <collision>
+      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
+      </geometry>
+    </collision>
     <visual>
       <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
       <geometry>
@@ -97,6 +133,12 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="gripper_blue_tip"/>
     </visual>
+    <collision>
+      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
+      </geometry>
+    </collision>
     <visual>
       <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
       <geometry>
@@ -104,11 +146,17 @@ def append_tool_gripper(urdf: str, tool_length: float, tool_radius: float) -> st
       </geometry>
       <material name="gripper_orange_tip"/>
     </visual>
+    <collision>
+      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
+      </geometry>
+    </collision>
   </link>
   <joint name="tool_gripper_z_joint" type="revolute">
     <parent link="tool0"/>
     <child link="tool_gripper_link"/>
-    <origin xyz="{tool_length:.6f} 0 0" rpy="0 0 0"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="0 {tool_tilt_y_rad:.12f} 0"/>
     <axis xyz="0 0 1"/>
     <limit effort="5.0" lower="-3.14159265359" upper="3.14159265359" velocity="3.14159265359"/>
   </joint>
@@ -139,7 +187,13 @@ def launch_setup(context, *args, **kwargs):
     output_path = str(Path(LaunchConfiguration("output_path").perform(context)).expanduser().resolve())
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
+    tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
     gripper_z_rot = float(LaunchConfiguration("gripper_z_rot_deg").perform(context)) * 3.141592653589793 / 180.0
+    include_ground_collision = LaunchConfiguration("include_ground_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     joint_names = [
         "shoulder_pan_joint",
         "shoulder_lift_joint",
@@ -156,6 +210,7 @@ def launch_setup(context, *args, **kwargs):
             repo_root,
             tool_length,
             tool_radius,
+            tool_tilt_y_deg,
         )
     }
     robot_description_semantic = {
@@ -230,6 +285,7 @@ def launch_setup(context, *args, **kwargs):
                     "object_position": object_position,
                     "object_radius": object_radius,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
+                    "include_ground_collision": include_ground_collision,
                 }
             ],
             output="screen",
@@ -295,7 +351,9 @@ def generate_launch_description():
             DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
+            DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
+            DeclareLaunchArgument("include_ground_collision", default_value="true"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),
         ]
