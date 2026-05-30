@@ -29,7 +29,7 @@ python ur_approach_env.py --gui --object-pos 0.455 -0.175 0.34
 ```
 
 - `--object-pos x y z`: 물체 중심 위치
-- `--object-radius r`: 물체 반지름
+- `--object-radius r`: 물체 반지름, 기본값 `0.036`
 - `--tomato-layout new|old|mesh`: 방울토마토 배치 방식, 기본값 `new`
 - `--clearance d`: `--approach-only` 모드에서 막대기 끝이 물체 표면 앞에서 멈출 거리
 - `--tool-length m`: end effector `tool0`에 붙는 막대기 길이, 기본값 `0.15`

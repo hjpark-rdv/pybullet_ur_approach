@@ -1,5 +1,5 @@
 object_position: [0.455, -0.175, 0.34]
-object_radius: 0.04
+object_radius: 0.036
 base_frame: base_link
 tomato_frame: tomato_tf
 tool_frame: tool0

@@ -17,7 +17,7 @@ class TomatoSceneNode(Node):
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("tomato_frame", "tomato_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
-        self.declare_parameter("object_radius", 0.04)
+        self.declare_parameter("object_radius", 0.036)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)

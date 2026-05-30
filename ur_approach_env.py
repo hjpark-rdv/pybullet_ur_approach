@@ -31,6 +31,8 @@ DEFAULT_OBJECT_POS = (
     LEGACY_DEFAULT_OBJECT_POS[1] * DEFAULT_OBJECT_DISTANCE_SCALE,
     LEGACY_DEFAULT_OBJECT_POS[2],
 )
+DEFAULT_OBJECT_RADIUS = 0.036
+DEFAULT_GRIPPER_OPENING = 0.095
 MOVEIT_ARM_JOINT_NAMES = (
     "shoulder_pan_joint",
     "shoulder_lift_joint",
@@ -175,6 +177,8 @@ class URApproachEnv:
         self.tool_id = -1
         self.tool_constraint_id = -1
         self.gripper_id = -1
+        self.default_gripper_opening = DEFAULT_GRIPPER_OPENING
+        self.gripper_opening = DEFAULT_GRIPPER_OPENING
         self.gripper_z_slider_id = -1
         self.gripper_tf_debug_ids: list[int] = []
         self.tomato_ids: list[int] = []
@@ -267,6 +271,7 @@ class URApproachEnv:
         p.setTimeStep(self.time_step)
         self.sim_time = 0.0
         self.gripper_rotation_locked = False
+        self.gripper_opening = self.default_gripper_opening
         self.tomato_ids.clear()
         self.tomato_part_ids.clear()
         self.tomato_part_ids_by_body.clear()
@@ -1115,7 +1120,8 @@ class URApproachEnv:
         ]
 
     def _gripper_z_rotation_candidates(self, reference_rotation: float) -> list[float]:
-        return [float(reference_rotation)]
+        offsets = [0.0, *[index * math.pi / 8.0 for index in range(-8, 9) if index != 0]]
+        return [float(reference_rotation + offset) for offset in offsets]
 
     def _candidate_for_fingertip_contact_grasp(
         self,
@@ -1214,7 +1220,7 @@ class URApproachEnv:
         score = (
             float(contact_metrics["max_contact_error_m"]) * 4.0
             + planned_max_contact_error * 2.0
-            + tool_tip_x_axis_offset * 2.0
+            + tool_tip_x_axis_offset * 8.0
             + tool_tip_target_error * 0.5
             + alignment_penalty * 0.25
             + below_center_penalty
@@ -1335,9 +1341,11 @@ class URApproachEnv:
                 local_gripper_rot = np.array(p.getMatrixFromQuaternion(local_gripper_orn), dtype=float).reshape(3, 3)
                 blue_finger_calyx_alignment = float(np.dot(-local_gripper_rot[:, 0], np.array([0.0, 0.0, 1.0])))
                 contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
+                x_axis_alignment_tolerance = min(float(target_tolerance), object_radius * 0.15)
                 contact_tolerance = float(target_tolerance)
                 approach_success = (
                     float(approach_result["tool_tip_target_error_m"]) <= target_tolerance
+                    and tool_tip_x_axis_offset <= x_axis_alignment_tolerance
                     and tool_tip_above_center >= 0.0
                     and blue_finger_calyx_alignment >= math.cos(math.radians(12.0))
                     and float(contact_metrics["max_contact_error_m"]) <= contact_tolerance
@@ -1345,10 +1353,28 @@ class URApproachEnv:
                 tomato_attached = False
                 tomato_detached = False
                 returned_to_start = False
+                placed_at_base = False
+                drop_error = float("inf")
+                drop_position = self._base_side_drop_position(harvest_index, object_radius)
+                stem_side = "unknown"
+                stem_side_score = 0.0
+                harvest_rotation_delta = 0.0
+                tight_gripper_opening = float(self.gripper_opening)
                 if approach_success:
                     contact_metrics = self._snap_active_tomato_to_gripper_contacts(
                         tomato_pos,
                         tomato_orn,
+                        object_radius,
+                    )
+                    snapped_tomato_pos, snapped_tomato_orn = p.getBasePositionAndOrientation(self.object_id)
+                    tight_gripper_opening = self._animate_gripper_opening(
+                        self._tight_gripper_opening_for_object(object_radius),
+                        steps=4,
+                        sim_steps_per_waypoint=1,
+                    )
+                    contact_metrics = self._snap_active_tomato_to_gripper_contacts(
+                        snapped_tomato_pos,
+                        snapped_tomato_orn,
                         object_radius,
                     )
                     snapped_tomato_pos, _ = p.getBasePositionAndOrientation(self.object_id)
@@ -1357,11 +1383,29 @@ class URApproachEnv:
                     )
                     self._attach_grasped_object_to_gripper()
                     tomato_attached = self.grasped_object_id >= 0
+                    harvest_rotation_delta, stem_side, stem_side_score = self._gripper_rotation_for_stem_side(
+                        tomato_pos
+                    )
                     self.rotate_gripper_z(
-                        delta_angle=math.radians(90.0),
+                        delta_angle=harvest_rotation_delta,
                         steps=max(20, steps // 3),
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
                     )
+                    place_result = self.move_grasped_object_to_position(
+                        target_object_position=drop_position,
+                        object_radius=object_radius,
+                        steps=steps,
+                        sim_steps_per_waypoint=sim_steps_per_waypoint,
+                    )
+                    placed_at_base = bool(place_result["placed"])
+                    drop_error = float(place_result["object_position_error_m"])
+                    tomato_detached = self.detach_grasped_object()
+                    if tomato_detached:
+                        self._animate_gripper_opening(
+                            self.default_gripper_opening,
+                            steps=4,
+                            sim_steps_per_waypoint=1,
+                        )
                     return_result = self.move_to_joint_pose(
                         target_joint_pose=home_joint_pose,
                         target_gripper_z_rotation=self.gripper_z_rotation,
@@ -1369,8 +1413,7 @@ class URApproachEnv:
                         sim_steps_per_waypoint=sim_steps_per_waypoint,
                     )
                     returned_to_start = return_result["max_joint_error_rad"] <= 0.01
-                    tomato_detached = self.detach_grasped_object()
-                    if tomato_attached and tomato_detached and returned_to_start:
+                    if tomato_attached and tomato_detached and placed_at_base and returned_to_start:
                         harvested_count += 1
                 else:
                     self.move_to_joint_pose(
@@ -1387,6 +1430,9 @@ class URApproachEnv:
                         "approach_success": approach_success,
                         "tomato_attached": tomato_attached,
                         "tomato_detached": tomato_detached,
+                        "placed_at_base": placed_at_base,
+                        "drop_error_m": drop_error,
+                        "drop_position": tuple(float(v) for v in drop_position),
                         "returned_to_start": returned_to_start,
                         "final_grasp_error_m": float(approach_result["final_grasp_error_m"]),
                         "tool_tip_target_error_m": float(approach_result["tool_tip_target_error_m"]),
@@ -1396,6 +1442,11 @@ class URApproachEnv:
                         "candidate_tool_tip_above_center_m": float(
                             selected_candidate["candidate_tool_tip_above_center_m"]
                         ),
+                        "stem_side": stem_side,
+                        "stem_side_score": stem_side_score,
+                        "harvest_rotation_delta_deg": float(math.degrees(harvest_rotation_delta)),
+                        "tight_gripper_opening_m": tight_gripper_opening,
+                        "gripper_closure_m": float(self.default_gripper_opening - tight_gripper_opening),
                         "blue_finger_calyx_alignment": blue_finger_calyx_alignment,
                         "finger_axis_calyx_alignment": max(0.0, blue_finger_calyx_alignment),
                         "blue_contact_error_m": float(contact_metrics["blue_contact_error_m"]),
@@ -1630,10 +1681,57 @@ class URApproachEnv:
     def _gripper_dimensions(self) -> dict[str, float]:
         return {
             "finger_len": 0.075,
-            "opening": 0.095,
+            "opening": float(self.gripper_opening),
             "finger_thickness": 0.007,
             "palm_depth": 0.012,
         }
+
+    def _clear_gripper_debug_items(self) -> None:
+        for debug_id in self.gripper_tf_debug_ids:
+            try:
+                p.removeUserDebugItem(debug_id)
+            except p.error:
+                pass
+        self.gripper_tf_debug_ids.clear()
+
+    def _set_gripper_opening(self, opening: float) -> None:
+        target_opening = float(np.clip(opening, 0.035, self.default_gripper_opening))
+        if abs(target_opening - self.gripper_opening) < 1e-5:
+            return
+
+        self.gripper_opening = target_opening
+        if self.gripper_id < 0:
+            return
+
+        pivot_pos, pivot_orn = self._gripper_world_pose()
+        self._clear_gripper_debug_items()
+        p.removeBody(self.gripper_id)
+        self.gripper_id = self._create_gripper_body(pivot_pos, pivot_orn)
+        if self.gui:
+            self._add_gripper_grasp_tf()
+
+    def _tight_gripper_opening_for_object(self, object_radius: float) -> float:
+        dims = self._gripper_dimensions()
+        cap_inner_half_width = dims["finger_thickness"] * 0.8
+        return float(object_radius) * 2.04 + cap_inner_half_width * 2.0
+
+    def _animate_gripper_opening(
+        self,
+        target_opening: float,
+        steps: int = 16,
+        sim_steps_per_waypoint: int = 2,
+    ) -> float:
+        start_opening = float(self.gripper_opening)
+        steps = max(2, steps)
+        for i in range(steps):
+            t = i / (steps - 1)
+            smooth_t = t * t * (3.0 - 2.0 * t)
+            self._set_gripper_opening((1.0 - smooth_t) * start_opening + smooth_t * target_opening)
+            for _ in range(sim_steps_per_waypoint):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+        return float(self.gripper_opening)
 
     def _gripper_grasp_local_position(self) -> list[float]:
         dims = self._gripper_dimensions()
@@ -1786,6 +1884,102 @@ class URApproachEnv:
             if branch_anchor is not None
             else None
         )
+
+    def _gripper_rotation_for_stem_side(
+        self,
+        tomato_pos: tuple[float, float, float],
+    ) -> tuple[float, str, float]:
+        tomato_xyz = np.array(tomato_pos, dtype=float)
+        if self.target_branch_anchor_world is not None:
+            stem_side_vector = np.array(self.target_branch_anchor_world, dtype=float) - tomato_xyz
+        else:
+            stem_side_vector = np.array(self.target_stem_axis_world, dtype=float)
+        stem_side_vector[2] = 0.0
+
+        view_forward_xy = tomato_xyz[:2]
+        forward_norm = np.linalg.norm(view_forward_xy)
+        if forward_norm < 1e-6:
+            view_forward_xy = np.array([1.0, 0.0], dtype=float)
+        else:
+            view_forward_xy = view_forward_xy / forward_norm
+
+        robot_view_left_xy = np.array([-view_forward_xy[1], view_forward_xy[0]], dtype=float)
+        side_score = float(np.dot(stem_side_vector[:2], robot_view_left_xy))
+        if side_score >= 0.0:
+            return math.radians(90.0), "left", side_score
+        return math.radians(-90.0), "right", side_score
+
+    def _base_side_drop_position(self, harvest_index: int, object_radius: float) -> np.ndarray:
+        spacing = max(float(object_radius) * 2.45, 0.085)
+        row = (max(1, harvest_index) - 1) // 4
+        col = (max(1, harvest_index) - 1) % 4
+        return np.array(
+            [
+                0.18 + col * spacing,
+                0.22 + row * spacing,
+                float(object_radius) * 1.08,
+            ],
+            dtype=float,
+        )
+
+    def move_grasped_object_to_position(
+        self,
+        target_object_position: Iterable[float],
+        object_radius: float,
+        steps: int = 120,
+        sim_steps_per_waypoint: int = 8,
+    ) -> dict[str, object]:
+        if self.grasped_object_id < 0 or self.grasped_object_local_pose is None:
+            return {
+                "placed": False,
+                "object_position_error_m": float("inf"),
+                "target_object_position": tuple(float(v) for v in target_object_position),
+            }
+
+        target_xyz = np.array(tuple(target_object_position), dtype=float)
+        start_object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
+        _, ee_orn = self._ee_pose()
+        lift_z = max(float(start_object_xyz[2]), float(target_xyz[2])) + max(float(object_radius) * 5.0, 0.18)
+        route_targets = [
+            np.array([start_object_xyz[0], start_object_xyz[1], lift_z], dtype=float),
+            np.array([target_xyz[0], target_xyz[1], lift_z], dtype=float),
+            target_xyz.copy(),
+        ]
+
+        segment_steps = max(2, steps // len(route_targets))
+        for route_target in route_targets:
+            for _ in range(segment_steps):
+                object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
+                correction = route_target - object_xyz
+                if float(np.linalg.norm(correction)) <= 0.002:
+                    break
+                ee_xyz, _ = self._ee_pose()
+                self._drive_ik(ee_xyz + correction, ee_orn)
+                for _ in range(sim_steps_per_waypoint):
+                    self._step_simulation()
+                    if self.gui:
+                        time.sleep(self.time_step)
+
+        for _ in range(16):
+            object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
+            correction = target_xyz - object_xyz
+            if float(np.linalg.norm(correction)) <= 0.002:
+                break
+            ee_xyz, _ = self._ee_pose()
+            self._reset_to_ik_pose(ee_xyz + correction, ee_orn)
+            for _ in range(max(2, sim_steps_per_waypoint)):
+                self._step_simulation()
+                if self.gui:
+                    time.sleep(self.time_step)
+
+        final_object_xyz = np.array(p.getBasePositionAndOrientation(self.grasped_object_id)[0], dtype=float)
+        error = float(np.linalg.norm(final_object_xyz - target_xyz))
+        return {
+            "placed": error <= max(float(object_radius) * 0.40, 0.015),
+            "object_position_error_m": error,
+            "target_object_position": tuple(float(v) for v in target_xyz),
+            "object_position": tuple(float(v) for v in final_object_xyz),
+        }
 
     def _attach_grasped_object_to_gripper(self) -> None:
         if self.object_id < 0 or self.gripper_id < 0:
@@ -2606,7 +2800,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--robot-urdf", type=Path, default=DEFAULT_ROBOT_URDF)
     parser.add_argument("--ee-link", default="tool0")
     parser.add_argument("--object-pos", type=float, nargs=3, default=list(DEFAULT_OBJECT_POS))
-    parser.add_argument("--object-radius", type=float, default=0.04)
+    parser.add_argument("--object-radius", type=float, default=DEFAULT_OBJECT_RADIUS)
     parser.add_argument(
         "--tomato-layout",
         choices=["mesh", "new", "old"],
@@ -2826,10 +3020,15 @@ def main() -> None:
                     f"approach_success={record['approach_success']} "
                     f"attached={record['tomato_attached']} "
                     f"detached={record['tomato_detached']} "
+                    f"placed_at_base={record['placed_at_base']} "
+                    f"drop_error_m={float(record['drop_error_m']):.4f} "
                     f"returned={record['returned_to_start']} "
                     f"refined={record['position_only_refined']} "
                     f"tool_tip_x_axis_offset_m={float(record['tool_tip_x_axis_offset_m']):.4f} "
                     f"tool_tip_above_center_m={float(record['tool_tip_above_center_m']):.4f} "
+                    f"stem_side={record['stem_side']} "
+                    f"harvest_rot_deg={float(record['harvest_rotation_delta_deg']):.1f} "
+                    f"gripper_opening_m={float(record['tight_gripper_opening_m']):.4f} "
                     f"tool_tip_error_m={float(record['tool_tip_target_error_m']):.4f} "
                     f"finger_axis_calyx_alignment={float(record['finger_axis_calyx_alignment']):.3f} "
                     f"blue_calyx_sign={float(record['blue_finger_calyx_alignment']):.3f} "

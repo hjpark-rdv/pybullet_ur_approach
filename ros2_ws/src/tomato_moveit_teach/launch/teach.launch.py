@@ -288,7 +288,7 @@ def generate_launch_description():
             DeclareLaunchArgument("object_x", default_value="0.455"),
             DeclareLaunchArgument("object_y", default_value="-0.175"),
             DeclareLaunchArgument("object_z", default_value="0.34"),
-            DeclareLaunchArgument("object_radius", default_value="0.04"),
+            DeclareLaunchArgument("object_radius", default_value="0.036"),
             DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),

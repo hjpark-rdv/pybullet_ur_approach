@@ -17,7 +17,7 @@ class TeachGraspMarker(Node):
         self.declare_parameter("reference_frame", "tomato_tf")
         self.declare_parameter("grasp_frame", "taught_grasp_tf")
         self.declare_parameter("marker_name", "grasp_target")
-        self.declare_parameter("object_radius", 0.04)
+        self.declare_parameter("object_radius", 0.036)
         self.declare_parameter("output_path", "/root/pybullet_ur_approach/taught_grasps_moveit.json")
 
         self.reference_frame = str(self.get_parameter("reference_frame").value)
