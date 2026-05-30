@@ -33,6 +33,9 @@ DEFAULT_OBJECT_POS = (
 )
 DEFAULT_OBJECT_RADIUS = 0.036
 DEFAULT_GRIPPER_OPENING = 0.095
+DEFAULT_TOMATO_Z_SPIN_DEG = -40.0
+DEFAULT_LEFT_TOMATO_Z_SPIN_OFFSET_DEG = 90.0
+DEFAULT_TOMATO_CALYX_EXTRA_LENGTH = 0.01
 MOVEIT_ARM_JOINT_NAMES = (
     "shoulder_pan_joint",
     "shoulder_lift_joint",
@@ -164,12 +167,15 @@ class URApproachEnv:
         gripper_anim_period: float = 2.0,
         align_blue_to_stem: bool = True,
         tomato_layout: str = "new",
+        tomato_z_spin_deg: float = DEFAULT_TOMATO_Z_SPIN_DEG,
+        left_tomato_z_spin_offset_deg: float = DEFAULT_LEFT_TOMATO_Z_SPIN_OFFSET_DEG,
         tool_robot_collision_check: bool = True,
         tool_robot_collision_distance_threshold: float = -0.002,
         ground_collision_check: bool = True,
         ground_collision_distance_threshold: float = -0.002,
         crop_collision_check: bool = True,
         crop_collision_distance_threshold: float = -0.001,
+        harvest_condition_overrides: Mapping[str, float] | None = None,
     ) -> None:
         self.robot_urdf = Path(robot_urdf).expanduser().resolve()
         self.ee_link_name = ee_link_name
@@ -182,6 +188,10 @@ class URApproachEnv:
         self.gripper_anim_period = max(gripper_anim_period, self.time_step * 2.0)
         self.align_blue_to_stem = align_blue_to_stem
         self.tomato_layout = tomato_layout
+        self.tomato_z_spin_deg = float(tomato_z_spin_deg)
+        self.tomato_z_spin_rad = math.radians(self.tomato_z_spin_deg)
+        self.left_tomato_z_spin_offset_deg = float(left_tomato_z_spin_offset_deg)
+        self.left_tomato_z_spin_offset_rad = math.radians(self.left_tomato_z_spin_offset_deg)
         self.gripper_rotation_locked = False
         self.sim_time = 0.0
         self.client_id = -1
@@ -231,7 +241,43 @@ class URApproachEnv:
         self.ground_collision_distance_threshold = ground_collision_distance_threshold
         self.crop_collision_check_enabled = crop_collision_check
         self.crop_collision_distance_threshold = crop_collision_distance_threshold
+        self.harvest_condition = self._default_harvest_condition()
+        if harvest_condition_overrides:
+            for key, value in harvest_condition_overrides.items():
+                if key in self.harvest_condition and isinstance(value, (int, float)):
+                    self.harvest_condition[key] = float(value)
         self.motion_collision: dict[str, object] | None = None
+
+    @staticmethod
+    def _default_harvest_condition() -> dict[str, float]:
+        return {
+            "route_over_height_radius_factor": 3.0,
+            "route_over_height_min_m": 0.10,
+            "route_vine_top_radius_factor": 1.5,
+            "route_side_clearance_radius_factor": 3.2,
+            "route_side_clearance_min_m": 0.12,
+            "orientation_candidate_step_deg": 22.5,
+            "orientation_candidate_count_each_side": 8.0,
+            "orientation_contact_offset_deg": 11.25,
+            "gripper_z_candidate_step_deg": 22.5,
+            "gripper_z_candidate_count_each_side": 8.0,
+            "candidate_contact_weight": 4.0,
+            "candidate_planned_contact_weight": 2.0,
+            "candidate_x_axis_weight": 8.0,
+            "candidate_tool_tip_target_weight": 0.5,
+            "candidate_alignment_weight": 0.25,
+            "candidate_below_center_weight": 20.0,
+            "candidate_collision_penalty": 1000.0,
+            "success_x_axis_radius_factor": 0.15,
+            "success_contact_tolerance_scale": 1.0,
+            "success_blue_alignment_deg": 12.0,
+        }
+
+    def _condition_value(self, key: str) -> float:
+        return float(self.harvest_condition[key])
+
+    def _condition_int(self, key: str) -> int:
+        return max(1, int(round(self._condition_value(key))))
 
     def connect(self) -> None:
         mode = p.GUI if self.gui else p.DIRECT
@@ -509,12 +555,21 @@ class URApproachEnv:
     ) -> list[np.ndarray]:
         stem_avoid_direction = self._stem_avoid_direction(grasp_target_xyz, stem_axis)
         route_z = max(
-            float(grasp_target_xyz[2] + max(object_radius * 3.0, 0.10)),
-            float(self.target_vine_top_z + object_radius * 1.5),
+            float(
+                grasp_target_xyz[2]
+                + max(
+                    object_radius * self._condition_value("route_over_height_radius_factor"),
+                    self._condition_value("route_over_height_min_m"),
+                )
+            ),
+            float(self.target_vine_top_z + object_radius * self._condition_value("route_vine_top_radius_factor")),
         )
         if over_stem_z is not None:
             route_z = max(route_z, float(over_stem_z))
-        clearance = max(object_radius * 3.2, 0.12)
+        clearance = max(
+            object_radius * self._condition_value("route_side_clearance_radius_factor"),
+            self._condition_value("route_side_clearance_min_m"),
+        )
         if side_clearance is not None:
             clearance = max(clearance, float(side_clearance))
 
@@ -1231,18 +1286,21 @@ class URApproachEnv:
         if np.linalg.norm(z_hint) > 1e-6:
             reference_angle = math.atan2(float(z_hint[1]), float(z_hint[0]))
 
+        step = math.radians(self._condition_value("orientation_candidate_step_deg"))
+        candidate_count = self._condition_int("orientation_candidate_count_each_side")
         angles = [
             reference_angle,
-            *[index * math.pi / 8.0 for index in range(-8, 8)],
+            *[index * step for index in range(-candidate_count, candidate_count)],
         ]
         if tool_tip_x_sign is not None:
             contact_angle = math.pi if float(tool_tip_x_sign) >= 0.0 else 0.0
+            contact_offset = math.radians(self._condition_value("orientation_contact_offset_deg"))
             angles = [
                 contact_angle,
                 reference_angle,
-                contact_angle - math.pi / 16.0,
-                contact_angle + math.pi / 16.0,
-                *[index * math.pi / 8.0 for index in range(-8, 8)],
+                contact_angle - contact_offset,
+                contact_angle + contact_offset,
+                *[index * step for index in range(-candidate_count, candidate_count)],
             ]
         unique_angles: list[float] = []
         for angle in angles:
@@ -1255,7 +1313,9 @@ class URApproachEnv:
         ]
 
     def _gripper_z_rotation_candidates(self, reference_rotation: float) -> list[float]:
-        offsets = [0.0, *[index * math.pi / 8.0 for index in range(-8, 9) if index != 0]]
+        step = math.radians(self._condition_value("gripper_z_candidate_step_deg"))
+        candidate_count = self._condition_int("gripper_z_candidate_count_each_side")
+        offsets = [0.0, *[index * step for index in range(-candidate_count, candidate_count + 1) if index != 0]]
         return [float(reference_rotation + offset) for offset in offsets]
 
     def _candidate_for_fingertip_contact_grasp(
@@ -1348,18 +1408,22 @@ class URApproachEnv:
         tool_tip_above_center = float(tool_tip_xyz[2] - tomato_pos[2])
         contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
         candidate_collision = self._find_motion_collision()
-        alignment_penalty = max(0.0, math.cos(math.radians(12.0)) - blue_finger_calyx_alignment)
-        below_center_penalty = (
-            max(0.0, -target_tool_tip_above_center) * 20.0
-            + max(0.0, -tool_tip_above_center) * 20.0
+        alignment_penalty = max(
+            0.0,
+            math.cos(math.radians(self._condition_value("success_blue_alignment_deg")))
+            - blue_finger_calyx_alignment,
         )
-        collision_penalty = 1000.0 if candidate_collision is not None else 0.0
+        below_center_penalty = (
+            max(0.0, -target_tool_tip_above_center) * self._condition_value("candidate_below_center_weight")
+            + max(0.0, -tool_tip_above_center) * self._condition_value("candidate_below_center_weight")
+        )
+        collision_penalty = self._condition_value("candidate_collision_penalty") if candidate_collision is not None else 0.0
         score = (
-            float(contact_metrics["max_contact_error_m"]) * 4.0
-            + planned_max_contact_error * 2.0
-            + tool_tip_x_axis_offset * 8.0
-            + tool_tip_target_error * 0.5
-            + alignment_penalty * 0.25
+            float(contact_metrics["max_contact_error_m"]) * self._condition_value("candidate_contact_weight")
+            + planned_max_contact_error * self._condition_value("candidate_planned_contact_weight")
+            + tool_tip_x_axis_offset * self._condition_value("candidate_x_axis_weight")
+            + tool_tip_target_error * self._condition_value("candidate_tool_tip_target_weight")
+            + alignment_penalty * self._condition_value("candidate_alignment_weight")
             + below_center_penalty
             + collision_penalty
         )
@@ -1401,24 +1465,34 @@ class URApproachEnv:
         steps: int = 160,
         sim_steps_per_waypoint: int = 8,
         target_tolerance: float = 0.025,
+        use_saved_grasp_hint: bool = True,
     ) -> dict[str, object]:
-        reference_tomato_id = self.object_id
-        reference_pos, reference_orn = p.getBasePositionAndOrientation(reference_tomato_id)
-        inv_reference_pos, inv_reference_orn = p.invertTransform(reference_pos, reference_orn)
-        local_grasp_position, local_grasp_orientation = p.multiplyTransforms(
-            inv_reference_pos,
-            inv_reference_orn,
-            tuple(float(v) for v in saved_grasp_position),
-            saved_grasp_orientation,
-        )
-        saved_local_grasp_rot = np.array(p.getMatrixFromQuaternion(local_grasp_orientation), dtype=float).reshape(3, 3)
-        grasp_to_tool_tip_local = -np.array(self._gripper_grasp_local_position(), dtype=float)
-        taught_tool_tip_local = np.array(local_grasp_position, dtype=float) + saved_local_grasp_rot @ grasp_to_tool_tip_local
-        tool_tip_x_sign = 1.0 if float(taught_tool_tip_local[0]) >= 0.0 else -1.0
-        local_grasp_orientation_candidates = self._gripper_orientation_candidates_with_blue_finger_to_calyx(
-            saved_local_grasp_rot,
-            tool_tip_x_sign=tool_tip_x_sign,
-        )
+        if use_saved_grasp_hint:
+            reference_tomato_id = self.object_id
+            reference_pos, reference_orn = p.getBasePositionAndOrientation(reference_tomato_id)
+            inv_reference_pos, inv_reference_orn = p.invertTransform(reference_pos, reference_orn)
+            local_grasp_position, local_grasp_orientation = p.multiplyTransforms(
+                inv_reference_pos,
+                inv_reference_orn,
+                tuple(float(v) for v in saved_grasp_position),
+                saved_grasp_orientation,
+            )
+            saved_local_grasp_rot = np.array(p.getMatrixFromQuaternion(local_grasp_orientation), dtype=float).reshape(3, 3)
+            grasp_to_tool_tip_local = -np.array(self._gripper_grasp_local_position(), dtype=float)
+            taught_tool_tip_local = (
+                np.array(local_grasp_position, dtype=float)
+                + saved_local_grasp_rot @ grasp_to_tool_tip_local
+            )
+            tool_tip_x_sign = 1.0 if float(taught_tool_tip_local[0]) >= 0.0 else -1.0
+            local_grasp_orientation_candidates = self._gripper_orientation_candidates_with_blue_finger_to_calyx(
+                saved_local_grasp_rot,
+                tool_tip_x_sign=tool_tip_x_sign,
+            )
+        else:
+            local_grasp_orientation_candidates = self._gripper_orientation_candidates_with_blue_finger_to_calyx(
+                np.eye(3, dtype=float),
+                tool_tip_x_sign=1.0,
+            )
         gripper_z_rotation_candidates = self._gripper_z_rotation_candidates(target_gripper_z_rotation)
         saved_rest_poses = list(self.rest_poses)
         if reference_joint_pose is not None:
@@ -1480,8 +1554,11 @@ class URApproachEnv:
                 local_gripper_rot = np.array(p.getMatrixFromQuaternion(local_gripper_orn), dtype=float).reshape(3, 3)
                 blue_finger_calyx_alignment = float(np.dot(-local_gripper_rot[:, 0], np.array([0.0, 0.0, 1.0])))
                 contact_metrics = self._fingertip_contact_metrics(tomato_pos, tomato_orn, object_radius)
-                x_axis_alignment_tolerance = min(float(target_tolerance), object_radius * 0.15)
-                contact_tolerance = float(target_tolerance)
+                x_axis_alignment_tolerance = min(
+                    float(target_tolerance),
+                    object_radius * self._condition_value("success_x_axis_radius_factor"),
+                )
+                contact_tolerance = float(target_tolerance) * self._condition_value("success_contact_tolerance_scale")
                 motion_collision = approach_result["collision"] if approach_result["collision_detected"] else None
                 motion_collision_phase = "approach" if motion_collision is not None else "none"
                 approach_success = (
@@ -1489,7 +1566,9 @@ class URApproachEnv:
                     and float(approach_result["tool_tip_target_error_m"]) <= target_tolerance
                     and tool_tip_x_axis_offset <= x_axis_alignment_tolerance
                     and tool_tip_above_center >= 0.0
-                    and blue_finger_calyx_alignment >= math.cos(math.radians(12.0))
+                    and blue_finger_calyx_alignment >= math.cos(
+                        math.radians(self._condition_value("success_blue_alignment_deg"))
+                    )
                     and float(contact_metrics["max_contact_error_m"]) <= contact_tolerance
                 )
                 tomato_attached = False
@@ -2921,6 +3000,73 @@ class URApproachEnv:
         rotation = np.column_stack((x, y, z))
         return self._quaternion_from_rotation_matrix(rotation)
 
+    def _tomato_frame_axes_from_stem_axis(
+        self,
+        stem_axis: np.ndarray,
+        z_spin_offset_rad: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        z = np.array(stem_axis, dtype=float)
+        z /= np.linalg.norm(z)
+        x_hint = np.array([1.0, 0.0, 0.0])
+        if abs(float(np.dot(z, x_hint))) > 0.95:
+            x_hint = np.array([0.0, 1.0, 0.0])
+        y = np.cross(z, x_hint)
+        y /= np.linalg.norm(y)
+        x = np.cross(y, z)
+        x /= np.linalg.norm(x)
+
+        z_spin_rad = self.tomato_z_spin_rad + float(z_spin_offset_rad)
+        c = math.cos(z_spin_rad)
+        s = math.sin(z_spin_rad)
+        spun_x = c * x + s * y
+        spun_y = -s * x + c * y
+        spun_x /= np.linalg.norm(spun_x)
+        spun_y /= np.linalg.norm(spun_y)
+        return spun_x, spun_y, z
+
+    def _tomato_orientation_from_stem_axis(
+        self,
+        stem_axis: np.ndarray,
+        z_spin_offset_rad: float = 0.0,
+    ) -> tuple[float, float, float, float]:
+        x, y, z = self._tomato_frame_axes_from_stem_axis(stem_axis, z_spin_offset_rad)
+        return self._quaternion_from_rotation_matrix(np.column_stack((x, y, z)))
+
+    def _is_left_of_vine_from_robot(self, branch_anchor: np.ndarray, tomato_pos: np.ndarray) -> bool:
+        anchor_xy = np.array(branch_anchor[:2], dtype=float)
+        tomato_xy = np.array(tomato_pos[:2], dtype=float)
+        robot_xy = np.zeros(2, dtype=float)
+        view_forward = anchor_xy - robot_xy
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            view_forward = tomato_xy - robot_xy
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            return False
+        view_forward /= np.linalg.norm(view_forward)
+        robot_left = np.array([-view_forward[1], view_forward[0]], dtype=float)
+        tomato_side = tomato_xy - anchor_xy
+        return float(np.dot(tomato_side, robot_left)) > 0.0
+
+    def _robot_facing_tomato_stem_axis(self, tomato_pos: np.ndarray) -> np.ndarray:
+        tomato_xyz = np.array(tomato_pos, dtype=float)
+        robot_direction_xy = -tomato_xyz[:2]
+        norm = float(np.linalg.norm(robot_direction_xy))
+        if norm < 1e-6:
+            robot_direction_xy = np.array([-1.0, 0.0], dtype=float)
+        else:
+            robot_direction_xy /= norm
+
+        calyx_up_angle = math.radians(45.0)
+        stem_axis = np.array(
+            [
+                robot_direction_xy[0] * math.cos(calyx_up_angle),
+                robot_direction_xy[1] * math.cos(calyx_up_angle),
+                math.sin(calyx_up_angle),
+            ],
+            dtype=float,
+        )
+        stem_axis /= np.linalg.norm(stem_axis)
+        return stem_axis
+
     def _point_on_segment_at_z(self, start: np.ndarray, end: np.ndarray, z_value: float) -> np.ndarray:
         start_xyz = np.array(start, dtype=float)
         end_xyz = np.array(end, dtype=float)
@@ -2929,6 +3075,40 @@ class URApproachEnv:
             return (start_xyz + end_xyz) * 0.5
         t = float(np.clip((z_value - start_xyz[2]) / z_delta, 0.0, 1.0))
         return (1.0 - t) * start_xyz + t * end_xyz
+
+    def _branch_start_for_down_angle(
+        self,
+        main_start: np.ndarray,
+        main_end: np.ndarray,
+        tomato_pos: np.ndarray,
+        down_angle_deg: float,
+    ) -> np.ndarray:
+        start_xyz = np.array(main_start, dtype=float)
+        end_xyz = np.array(main_end, dtype=float)
+        tomato_xyz = np.array(tomato_pos, dtype=float)
+        z_min = float(min(start_xyz[2], end_xyz[2]))
+        z_max = float(max(start_xyz[2], end_xyz[2]))
+        slope = math.tan(math.radians(float(down_angle_deg)))
+
+        def residual(z_value: float) -> float:
+            point = self._point_on_segment_at_z(start_xyz, end_xyz, z_value)
+            horizontal_distance = float(np.linalg.norm(point[:2] - tomato_xyz[:2]))
+            return float(point[2] - tomato_xyz[2] - horizontal_distance * slope)
+
+        low = max(z_min, float(tomato_xyz[2]))
+        high = z_max
+        if residual(low) >= 0.0:
+            return self._point_on_segment_at_z(start_xyz, end_xyz, low)
+        if residual(high) <= 0.0:
+            return self._point_on_segment_at_z(start_xyz, end_xyz, high)
+
+        for _ in range(32):
+            mid = (low + high) * 0.5
+            if residual(mid) < 0.0:
+                low = mid
+            else:
+                high = mid
+        return self._point_on_segment_at_z(start_xyz, end_xyz, (low + high) * 0.5)
 
     def _create_object(self, object_pos: tuple[float, float, float], object_radius: float) -> int:
         if self.tomato_layout == "mesh":
@@ -2985,7 +3165,7 @@ class URApproachEnv:
             baseCollisionShapeIndex=collision,
             baseVisualShapeIndex=-1,
             basePosition=target_pos,
-            baseOrientation=self._orientation_from_z_axis(stem_axis),
+            baseOrientation=self._tomato_orientation_from_stem_axis(stem_axis),
         )
         self.tomato_ids.append(tomato_id)
         self.tomato_part_ids_by_body[tomato_id] = [mesh_id]
@@ -2994,8 +3174,7 @@ class URApproachEnv:
 
     def _create_new_tomato_cluster(self, target_pos: tuple[float, float, float], object_radius: float) -> int:
         target_xyz = np.array(target_pos, dtype=float)
-        calyx_up_angle = math.radians(45.0)
-        robot_base_xy = np.array([0.0, 0.0], dtype=float)
+        branch_down_angle_deg = 45.0
         main_start = target_xyz + np.array([-object_radius * 0.75, object_radius * 1.35, -object_radius * 6.00])
         main_end = target_xyz + np.array([-object_radius * 0.35, object_radius * 1.15, object_radius * 6.80])
         self.target_vine_top_z = float(max(main_start[2], main_end[2]))
@@ -3014,57 +3193,41 @@ class URApproachEnv:
         tomato_specs = [
             {
                 "offset": [0.20, -0.35, 5.35],
-                "axis_tilt": [0.00, -0.06, 0.10],
-                "node_raise": 2.00,
                 "stem_segment_len": 1.20,
                 "target": False,
             },
             {
                 "offset": [0.45, 2.85, 4.25],
-                "axis_tilt": [0.00, 0.05, 0.12],
-                "node_raise": 2.05,
                 "stem_segment_len": 1.30,
                 "target": False,
             },
             {
                 "offset": [-0.15, -0.60, 2.95],
-                "axis_tilt": [0.00, -0.08, 0.05],
-                "node_raise": 2.00,
                 "stem_segment_len": 1.20,
                 "target": False,
             },
             {
                 "offset": [0.25, 2.55, 1.60],
-                "axis_tilt": [0.00, 0.06, -0.02],
-                "node_raise": 2.05,
                 "stem_segment_len": 1.35,
                 "target": False,
             },
             {
                 "offset": [0.0, 0.0, 0.0],
-                "axis_tilt": [0.00, 0.00, 0.00],
-                "node_raise": 1.25,
                 "stem_segment_len": 1.35,
                 "target": True,
             },
             {
                 "offset": [0.55, 2.80, -1.35],
-                "axis_tilt": [0.00, 0.08, -0.08],
-                "node_raise": 2.05,
                 "stem_segment_len": 1.30,
                 "target": False,
             },
             {
                 "offset": [-0.30, -0.45, -2.80],
-                "axis_tilt": [0.00, -0.08, -0.06],
-                "node_raise": 2.10,
                 "stem_segment_len": 1.15,
                 "target": False,
             },
             {
                 "offset": [0.25, 1.75, -4.70],
-                "axis_tilt": [0.00, 0.04, -0.10],
-                "node_raise": 2.05,
                 "stem_segment_len": 1.10,
                 "target": False,
             },
@@ -3076,25 +3239,19 @@ class URApproachEnv:
             if is_target:
                 tomato_pos = target_xyz.copy()
 
-            node_z = float(tomato_pos[2] + object_radius * float(spec["node_raise"]))
-            branch_start = self._point_on_segment_at_z(main_start, main_end, node_z)
-            robot_direction_xy = robot_base_xy - tomato_pos[:2]
-            robot_direction_norm = np.linalg.norm(robot_direction_xy)
-            if robot_direction_norm < 1e-6:
-                robot_direction_xy = np.array([-1.0, 0.0], dtype=float)
-            else:
-                robot_direction_xy /= robot_direction_norm
-            calyx_axis = np.array(
-                [
-                    robot_direction_xy[0] * math.cos(calyx_up_angle),
-                    robot_direction_xy[1] * math.cos(calyx_up_angle),
-                    math.sin(calyx_up_angle),
-                ],
-                dtype=float,
+            branch_start = self._branch_start_for_down_angle(
+                main_start,
+                main_end,
+                tomato_pos,
+                branch_down_angle_deg,
             )
-            calyx_axis += np.array(spec["axis_tilt"], dtype=float)
-            calyx_axis /= np.linalg.norm(calyx_axis)
-            calyx_tip_pos = tomato_pos + calyx_axis * (object_radius * 1.26)
+            z_spin_offset_rad = (
+                self.left_tomato_z_spin_offset_rad
+                if self._is_left_of_vine_from_robot(branch_start, tomato_pos)
+                else 0.0
+            )
+            calyx_axis = self._robot_facing_tomato_stem_axis(tomato_pos)
+            calyx_tip_pos = tomato_pos + calyx_axis * (object_radius * 1.26 + DEFAULT_TOMATO_CALYX_EXTRA_LENGTH)
             branch_vector = calyx_tip_pos - branch_start
             branch_distance = float(np.linalg.norm(branch_vector))
             branch_direction = branch_vector / branch_distance
@@ -3120,6 +3277,7 @@ class URApproachEnv:
                 collision_enabled=True,
                 track_for_grasp=is_target,
                 stem_axis_world=calyx_axis,
+                z_spin_offset_rad=z_spin_offset_rad,
             )
             self.tomato_branch_anchor_by_body[tomato_id] = branch_start.copy()
             if is_target:
@@ -3199,11 +3357,17 @@ class URApproachEnv:
             if branch_id >= 0:
                 self.vine_part_ids.append(branch_id)
 
+            z_spin_offset_rad = (
+                self.left_tomato_z_spin_offset_rad
+                if self._is_left_of_vine_from_robot(branch_start, tomato_pos)
+                else 0.0
+            )
             tomato_id = self._create_single_tomato(
                 tuple(float(v) for v in tomato_pos),
                 object_radius,
                 collision_enabled=True,
                 track_for_grasp=is_target,
+                z_spin_offset_rad=z_spin_offset_rad,
             )
             self.tomato_branch_anchor_by_body[tomato_id] = branch_start.copy()
             if is_target:
@@ -3221,6 +3385,7 @@ class URApproachEnv:
         collision_enabled: bool,
         track_for_grasp: bool,
         stem_axis_world: Iterable[float] | None = None,
+        z_spin_offset_rad: float = 0.0,
     ) -> int:
         stem_axis = np.array(tuple(stem_axis_world) if stem_axis_world is not None else (0.0, 0.0, 1.0), dtype=float)
         stem_axis /= np.linalg.norm(stem_axis)
@@ -3235,7 +3400,7 @@ class URApproachEnv:
             baseCollisionShapeIndex=collision,
             baseVisualShapeIndex=visual,
             basePosition=object_pos,
-            baseOrientation=self._orientation_from_z_axis(stem_axis),
+            baseOrientation=self._tomato_orientation_from_stem_axis(stem_axis, z_spin_offset_rad),
         )
         self.tomato_ids.append(tomato_id)
         part_ids = self._create_tomato_stem(
@@ -3243,6 +3408,7 @@ class URApproachEnv:
             object_radius,
             track_for_grasp=track_for_grasp,
             stem_axis_world=stem_axis,
+            z_spin_offset_rad=z_spin_offset_rad,
         )
         self.tomato_part_ids_by_body[tomato_id] = part_ids
         self.tomato_stem_axis_by_body[tomato_id] = stem_axis.copy()
@@ -3256,12 +3422,13 @@ class URApproachEnv:
         object_radius: float,
         track_for_grasp: bool = True,
         stem_axis_world: Iterable[float] = (0.0, 0.0, 1.0),
+        z_spin_offset_rad: float = 0.0,
     ) -> list[int]:
         object_xyz = np.array(object_pos, dtype=float)
         stem_axis = np.array(tuple(stem_axis_world), dtype=float)
         stem_axis /= np.linalg.norm(stem_axis)
         part_ids: list[int] = []
-        stem_len = object_radius * 0.26
+        stem_len = object_radius * 0.26 + DEFAULT_TOMATO_CALYX_EXTRA_LENGTH
         stem_radius = object_radius * 0.11
         leaf_count = 6
         leaf_len = object_radius * 0.72
@@ -3292,12 +3459,7 @@ class URApproachEnv:
             halfExtents=[leaf_len * 0.5, leaf_width * 0.5, leaf_thickness * 0.5],
             rgbaColor=[0.00, 0.52, 0.08, 1.0],
         )
-        x_hint = np.array([1.0, 0.0, 0.0])
-        if abs(float(np.dot(stem_axis, x_hint))) > 0.95:
-            x_hint = np.array([0.0, 1.0, 0.0])
-        basis_y = np.cross(stem_axis, x_hint)
-        basis_y /= np.linalg.norm(basis_y)
-        basis_x = np.cross(basis_y, stem_axis)
+        basis_x, basis_y, _ = self._tomato_frame_axes_from_stem_axis(stem_axis, z_spin_offset_rad)
         calyx_center = object_xyz + stem_axis * (object_radius * 1.04)
         for i in range(leaf_count):
             angle = 2.0 * math.pi * i / leaf_count
@@ -3376,6 +3538,9 @@ class URApproachEnv:
                     parentLinkIndex=-1,
                 )
 
+        if is_target:
+            self._add_tomato_positive_x_surface_ring(tomato_id, object_radius)
+
         z_label_pos = (origin + np.array([0.0, 0.0, axis_len * 1.35])).tolist()
         p.addUserDebugText(
             f"{tf_label}: +Z calyx",
@@ -3386,6 +3551,30 @@ class URApproachEnv:
             parentObjectUniqueId=tomato_id,
             parentLinkIndex=-1,
         )
+
+    def _add_tomato_positive_x_surface_ring(self, tomato_id: int, object_radius: float) -> None:
+        ring_center = np.array([object_radius * 1.018, 0.0, 0.0], dtype=float)
+        ring_radius = object_radius * 0.18
+        segment_count = 40
+        points = []
+        for index in range(segment_count + 1):
+            angle = 2.0 * math.pi * index / segment_count
+            points.append(
+                ring_center
+                + ring_radius
+                * np.array([0.0, math.cos(angle), math.sin(angle)], dtype=float)
+            )
+
+        for start, end in zip(points, points[1:]):
+            p.addUserDebugLine(
+                start.tolist(),
+                end.tolist(),
+                [0.42, 0.02, 0.95],
+                lineWidth=4.0,
+                lifeTime=0,
+                parentObjectUniqueId=tomato_id,
+                parentLinkIndex=-1,
+            )
 
     def _add_target_marker(self, target_position: np.ndarray) -> None:
         visual = p.createVisualShape(
@@ -3413,6 +3602,18 @@ def parse_args() -> argparse.Namespace:
         choices=["mesh", "new", "old"],
         default="new",
         help="Tomato vine layout. 'new' is the procedural cluster; 'mesh' is only for visual reference/debug.",
+    )
+    parser.add_argument(
+        "--tomato-z-spin-deg",
+        type=float,
+        default=DEFAULT_TOMATO_Z_SPIN_DEG,
+        help="Spin tomato local X/Y axes around the tomato +Z calyx axis in degrees.",
+    )
+    parser.add_argument(
+        "--left-tomato-z-spin-offset-deg",
+        type=float,
+        default=DEFAULT_LEFT_TOMATO_Z_SPIN_OFFSET_DEG,
+        help="Additional +Z spin for tomatoes placed on the vine's robot-left side.",
     )
     parser.add_argument("--clearance", type=float, default=0.05)
     parser.add_argument("--tool-length", type=float, default=0.15, help="Stick length attached to tool0 in meters.")
@@ -3576,6 +3777,8 @@ def main() -> None:
         gripper_anim_period=args.gripper_anim_period,
         align_blue_to_stem=not args.manual_gripper_rotation,
         tomato_layout=args.tomato_layout,
+        tomato_z_spin_deg=args.tomato_z_spin_deg,
+        left_tomato_z_spin_offset_deg=args.left_tomato_z_spin_offset_deg,
         tool_robot_collision_check=not args.disable_tool_robot_collision_check,
         tool_robot_collision_distance_threshold=args.tool_robot_collision_threshold,
         ground_collision_check=not args.disable_ground_collision_check,
@@ -3760,6 +3963,8 @@ def main() -> None:
             print("robot_motion: idle")
         print(f"gripper_z_rot_deg: {math.degrees(env.gripper_z_rotation):.1f}")
         print(f"tomato_layout: {args.tomato_layout}")
+        print(f"tomato_z_spin_deg: {env.tomato_z_spin_deg:.1f}")
+        print(f"left_tomato_z_spin_offset_deg: {env.left_tomato_z_spin_offset_deg:.1f}")
         print(f"motion_mode: {motion_mode}")
         print(f"auto_grasp: {should_grasp}")
         print(f"align_blue_to_stem: {env.align_blue_to_stem and should_grasp and not args.animate_gripper}")
