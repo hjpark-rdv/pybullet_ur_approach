@@ -13,4 +13,3 @@ moveit_simple_controller_manager:
       - wrist_1_joint
       - wrist_2_joint
       - wrist_3_joint
-      - tool_gripper_z_joint

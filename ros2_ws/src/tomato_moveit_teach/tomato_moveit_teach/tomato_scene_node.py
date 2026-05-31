@@ -3,6 +3,7 @@ import math
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point, Pose, TransformStamped
+from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 from moveit_msgs.msg import CollisionObject, PlanningScene
 from moveit_msgs.srv import ApplyPlanningScene
 from rclpy.executors import ExternalShutdownException
@@ -31,6 +32,16 @@ class TomatoSceneNode(Node):
         self.declare_parameter("include_target_tomato_collision", False)
         self.declare_parameter("include_target_branch_collision", False)
         self.declare_parameter("include_ground_collision", True)
+        self.declare_parameter(
+            "suppressed_collision_ids",
+            [""],
+            ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
+        )
+        self.declare_parameter(
+            "harvested_tomato_ids",
+            [""],
+            ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
+        )
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)
@@ -127,24 +138,33 @@ class TomatoSceneNode(Node):
 
     def _collision_objects(self) -> list[CollisionObject]:
         objects = []
+        suppressed = self._suppressed_collision_ids()
+        harvested = self._harvested_tomato_ids()
+        target_harvested = self.target_harvested or "target_tomato" in harvested
         if not self.show_target_tomato_only:
-            objects.append(
-                self._cylinder_collision_object(
-                    "main_vine",
-                    self.main_start,
-                    self.main_end,
-                    self.object_radius * 0.15,
+            if "main_vine" not in suppressed:
+                objects.append(
+                    self._cylinder_collision_object(
+                        "main_vine",
+                        self.main_start,
+                        self.main_end,
+                        self.object_radius * 0.15,
+                    )
                 )
-            )
-        if self.target_harvested:
+        if target_harvested:
             if not self._target_collision_removal_applied:
                 if self.include_target_tomato_collision:
                     objects.append(self._remove_collision_object("target_tomato"))
                 if self.include_target_branch_collision:
                     objects.append(self._remove_collision_object("target_branch"))
-        elif self.include_target_tomato_collision:
+        elif self.include_target_tomato_collision and "target_tomato" not in suppressed:
             objects.append(self._sphere_collision_object("target_tomato", self.object_position, self.object_radius))
-        if self.include_target_branch_collision and not self.target_harvested and not self.show_target_tomato_only:
+        if (
+            self.include_target_branch_collision
+            and not target_harvested
+            and not self.show_target_tomato_only
+            and "target_branch" not in suppressed
+        ):
             objects.append(
                 self._cylinder_collision_object(
                     "target_branch",
@@ -157,14 +177,42 @@ class TomatoSceneNode(Node):
             objects.extend(self._other_tomato_collision_objects())
         if self.include_ground_collision:
             objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.019], [1.6, 1.6, 0.030]))
+        for object_id in sorted(harvested):
+            objects.append(self._remove_collision_object(object_id))
+        for object_id in sorted(suppressed):
+            objects.append(self._remove_collision_object(object_id))
         return objects
+
+    def _suppressed_collision_ids(self) -> set[str]:
+        try:
+            return {
+                str(object_id)
+                for object_id in self.get_parameter("suppressed_collision_ids").value
+                if str(object_id)
+            }
+        except (TypeError, ValueError):
+            return set()
+
+    def _harvested_tomato_ids(self) -> set[str]:
+        try:
+            return {
+                str(object_id)
+                for object_id in self.get_parameter("harvested_tomato_ids").value
+                if str(object_id)
+            }
+        except (TypeError, ValueError):
+            return set()
 
     def _other_tomato_collision_objects(self) -> list[CollisionObject]:
         objects = []
+        suppressed = self._suppressed_collision_ids()
+        harvested = self._harvested_tomato_ids()
         for entry in self.tomato_entries:
             if bool(entry["target"]):
                 continue
             object_id = f"other_tomato_{int(entry['index'])}"
+            if object_id in suppressed or object_id in harvested:
+                continue
             objects.append(
                 self._sphere_collision_object(
                     object_id,
@@ -244,7 +292,8 @@ class TomatoSceneNode(Node):
             self._cylinder_marker(2, stamp, "main_vine", self.main_start, self.main_end, self.object_radius * 0.15)
         )
 
-        if self.target_harvested:
+        target_harvested = self.target_harvested or "target_tomato" in self._harvested_tomato_ids()
+        if target_harvested:
             for ns, marker_ids in (
                 ("target_tomato", [0]),
                 ("tomato_positive_x_surface", [1]),
@@ -309,7 +358,7 @@ class TomatoSceneNode(Node):
         return markers
 
     def _append_target_only_markers(self, markers: MarkerArray, stamp) -> None:
-        if self.target_harvested:
+        if self.target_harvested or "target_tomato" in self._harvested_tomato_ids():
             markers.markers.append(self._delete_marker(0, stamp, "target_tomato"))
         else:
             markers.markers.append(
@@ -423,10 +472,21 @@ class TomatoSceneNode(Node):
         return entries
 
     def _append_other_tomato_markers(self, markers: MarkerArray, stamp) -> None:
+        harvested = self._harvested_tomato_ids()
         for entry in self.tomato_entries:
             if bool(entry["target"]):
                 continue
             marker_id = int(entry["index"])
+            if f"other_tomato_{marker_id}" in harvested:
+                markers.markers.append(self._delete_marker(marker_id, stamp, "other_tomato"))
+                markers.markers.append(self._delete_marker(marker_id * 2, stamp, "other_branch"))
+                markers.markers.append(self._delete_marker(marker_id * 2 + 1, stamp, "other_branch"))
+                markers.markers.append(self._delete_marker(marker_id, stamp, "other_calyx_stem"))
+                for leaf_index in range(6):
+                    markers.markers.append(
+                        self._delete_marker(marker_id * 10 + leaf_index, stamp, "other_calyx_leaf")
+                    )
+                continue
             tomato_pos = np.array(entry["position"], dtype=float)
             stem_axis = np.array(entry["stem_axis"], dtype=float)
             z_spin_deg = float(entry["z_spin_deg"])

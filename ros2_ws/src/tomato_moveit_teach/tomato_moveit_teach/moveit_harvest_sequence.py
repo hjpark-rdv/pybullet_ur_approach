@@ -1,29 +1,77 @@
 import math
-from typing import Mapping
 
+import numpy as np
 import rclpy
-from control_msgs.action import FollowJointTrajectory
-from moveit_msgs.action import MoveGroup
-from moveit_msgs.msg import AttachedCollisionObject, CollisionObject, Constraints, JointConstraint, PlanningScene
-from moveit_msgs.srv import ApplyPlanningScene
-from rclpy.action import ActionClient
+from geometry_msgs.msg import Pose
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from moveit_msgs.msg import (
+    AllowedCollisionEntry,
+    AllowedCollisionMatrix,
+    CollisionObject,
+    PlanningScene,
+    PlanningSceneComponents,
+)
+from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from rclpy.executors import ExternalShutdownException
-from sensor_msgs.msg import JointState
-from shape_msgs.msg import SolidPrimitive
 from std_srvs.srv import Trigger
-from trajectory_msgs.msg import JointTrajectoryPoint
 
-from tomato_moveit_teach.moveit_grasp_planner import FINGERTIP_Z, GRASP_Z, MoveItGraspPlanner
+from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
+from tomato_moveit_teach.moveit_grasp_planner import MoveItGraspPlanner
+
+
+def matrix_from_quaternion(quaternion) -> np.ndarray:
+    x, y, z, w = [float(value) for value in quaternion]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return np.array(
+        [
+            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+        ],
+        dtype=float,
+    )
+
+
+def transform_matrix(position, quaternion) -> np.ndarray:
+    transform = np.eye(4)
+    transform[:3, :3] = matrix_from_quaternion(quaternion)
+    transform[:3, 3] = np.array(position, dtype=float)
+    return transform
+
+
+def pose_from_matrix(transform: np.ndarray) -> Pose:
+    qx, qy, qz, qw = quaternion_from_matrix(transform[:3, :3])
+    pose = Pose()
+    pose.position.x = float(transform[0, 3])
+    pose.position.y = float(transform[1, 3])
+    pose.position.z = float(transform[2, 3])
+    pose.orientation.x = qx
+    pose.orientation.y = qy
+    pose.orientation.z = qz
+    pose.orientation.w = qw
+    return pose
 
 
 class MoveItHarvestSequence(MoveItGraspPlanner):
     def __init__(self) -> None:
         super().__init__(node_name="moveit_harvest_sequence")
-        self.declare_parameter("controller_action_name", "/fake_ur5_controller/follow_joint_trajectory")
-        self.declare_parameter("attached_object_id", "harvested_tomato")
-        self.declare_parameter("attach_link", "grasp_tf")
+        self.declare_parameter("use_taught_relative_grasp", True)
+        self.declare_parameter("relative_translation", [0.009, -0.022, 0.0])
+        self.declare_parameter("relative_rotation_xyzw", [-0.519, 0.484, 0.494, 0.502])
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
+        self.declare_parameter("side", "right")
+        self.declare_parameter("include_target_tomato", True)
+        self.declare_parameter("max_tomatoes", 0)
+        self.declare_parameter("continue_on_failure", False)
+        self.declare_parameter("clear_target_tomato_collision", True)
+        self.declare_parameter("allow_target_tomato_touch", True)
+        self.declare_parameter("target_collision_id", "target_tomato")
+        self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
         self.declare_parameter(
-            "touch_links",
+            "target_touch_links",
             [
                 "tool_gripper_spin_link",
                 "tool_gripper_link",
@@ -33,65 +81,92 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "wrist_3_link",
             ],
         )
-        self.declare_parameter("rotate_duration", 1.5)
-        self.declare_parameter("place_allowed_planning_time", 8.0)
-        self.declare_parameter("place_planning_attempts", 8)
-        self.declare_parameter("place_remove_after_detach", True)
         self.declare_parameter("remove_target_tomato_service", "remove_target_tomato")
-        self.declare_parameter("auto_rotation_direction", True)
-        self.declare_parameter("left_stem_rotation_deg", 90.0)
-        self.declare_parameter("right_stem_rotation_deg", -90.0)
-        self.declare_parameter(
-            "place_joint_names",
-            [
-                "shoulder_pan_joint",
-                "shoulder_lift_joint",
-                "elbow_joint",
-                "wrist_1_joint",
-                "wrist_2_joint",
-                "wrist_3_joint",
-                "tool_gripper_z_joint",
-            ],
+        self.left_tomato_z_spin_offset_deg = float(
+            self.get_parameter("left_tomato_z_spin_offset_deg").value
         )
-        self.declare_parameter("place_joint_positions", [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0, 0.0])
-
-        self.controller_client = ActionClient(
-            self,
-            FollowJointTrajectory,
-            str(self.get_parameter("controller_action_name").value),
-        )
+        self.side = str(self.get_parameter("side").value).lower()
+        self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
+        self.harvested_tomato_ids: set[str] = set()
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
+        self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
+        self.scene_param_client = self.create_client(
+            SetParameters,
+            str(self.get_parameter("tomato_scene_set_parameters_service").value),
+        )
+        self.planning_scene_pub = self.create_publisher(PlanningScene, "planning_scene", 10)
         self.remove_target_client = self.create_client(
             Trigger,
             str(self.get_parameter("remove_target_tomato_service").value),
         )
-        self.joint_state_by_name: dict[str, float] = {}
-        self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
 
     def run_sequence(self) -> bool:
         self.execute = True
-        candidate = self._approach_to_grasp()
-        if candidate is None:
-            return False
+        if bool(self.get_parameter("use_taught_relative_grasp").value):
+            return self._run_taught_relative_harvest_sequence()
 
-        if not self._attach_tomato(candidate):
+        if self._approach_to_grasp() is None:
             return False
-
-        rotation_delta = self._harvest_rotation_delta()
-        if not self._rotate_gripper_joint(rotation_delta):
-            return False
-
-        if not self._move_to_place_joints():
-            return False
-
-        if not self._detach_tomato():
-            return False
-
-        if not self._remove_harvested_target_marker():
-            return False
-
-        self.get_logger().info("Harvest sequence complete.")
+        self.harvested_tomato_ids.add("target_tomato")
+        self._sync_scene_tomato_lists(self.harvested_tomato_ids)
+        self.get_logger().info("Ideal gripper grasp pose reached; treating the tomato as harvested.")
+        self.get_logger().info("Harvest sequence complete at grasp pose.")
         return True
+
+    def _run_taught_relative_harvest_sequence(self) -> bool:
+        if self.side not in {"left", "right", "both"}:
+            self.get_logger().error("side must be one of: left, right, both")
+            return False
+        self.get_logger().info("Waiting for MoveIt move_group action server...")
+        if not self.client.wait_for_server(timeout_sec=15.0):
+            self.get_logger().error("MoveIt action server was not found. Is teach.launch.py running?")
+            return False
+
+        entries = self._selected_tomato_entries()
+        max_tomatoes = int(self.get_parameter("max_tomatoes").value)
+        if max_tomatoes > 0:
+            entries = entries[:max_tomatoes]
+        if not entries:
+            self.get_logger().error(f"No tomato entries matched side={self.side!r}.")
+            return False
+
+        relative_transform = self._relative_grasp_transform()
+        continue_on_failure = bool(self.get_parameter("continue_on_failure").value)
+        results = []
+
+        for rank, entry in enumerate(entries, start=1):
+            object_id = self._entry_collision_id(entry)
+            target_pose = pose_from_matrix(self._base_to_tomato_transform(entry) @ relative_transform)
+            self.get_logger().info(
+                "Harvesting taught grasp target "
+                f"side={entry['side']} rank={rank}/{len(entries)} index={entry['index']} "
+                f"object_id={object_id} "
+                f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f}) "
+                f"grasp_xyz=({target_pose.position.x:.4f}, {target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+            )
+            self._prepare_tomato_for_grasp(object_id)
+            success = self._plan_to_pose(target_pose)
+            results.append((entry, success))
+            if success:
+                self.harvested_tomato_ids.add(object_id)
+                self._sync_scene_tomato_lists(self.harvested_tomato_ids)
+                self.get_logger().info(
+                    f"Ideal gripper grasp pose reached for {object_id}; treating it as harvested."
+                )
+            else:
+                self._sync_scene_tomato_lists(self.harvested_tomato_ids)
+                self.get_logger().error(f"Harvest failed before reaching ideal grasp pose for {object_id}.")
+                if not continue_on_failure:
+                    break
+
+        success_count = sum(1 for _, success in results if success)
+        summary = ", ".join(
+            f"{entry['side']}#{rank}:idx{entry['index']}={'OK' if success else 'FAIL'}"
+            for rank, (entry, success) in enumerate(results, start=1)
+        )
+        self.get_logger().info(f"Harvest sequence summary: {summary}")
+        self.get_logger().info(f"Harvested count: {success_count}/{len(entries)}")
+        return bool(results) and success_count == len(entries)
 
     def _approach_to_grasp(self) -> dict[str, object] | None:
         self.get_logger().info("Waiting for MoveIt move_group action server...")
@@ -125,166 +200,289 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().error("No MoveIt grasp candidate satisfied the PyBullet-style grasp conditions.")
         return None
 
-    def _attach_tomato(self, candidate: Mapping[str, object]) -> bool:
-        object_id = str(self.get_parameter("attached_object_id").value)
-        attach_link = str(self.get_parameter("attach_link").value)
-        touch_links = [str(link) for link in self.get_parameter("touch_links").value]
+    def _relative_grasp_transform(self) -> np.ndarray:
+        relative_translation = [float(value) for value in self.get_parameter("relative_translation").value]
+        relative_rotation = [float(value) for value in self.get_parameter("relative_rotation_xyzw").value]
+        self.get_logger().info(
+            "Using taught tomato_tf -> grasp_tf relative pose: "
+            f"xyz=({relative_translation[0]:.4f}, {relative_translation[1]:.4f}, {relative_translation[2]:.4f}), "
+            f"xyzw=({relative_rotation[0]:.4f}, {relative_rotation[1]:.4f}, "
+            f"{relative_rotation[2]:.4f}, {relative_rotation[3]:.4f})"
+        )
+        return transform_matrix(relative_translation, relative_rotation)
 
-        collision_object = CollisionObject()
-        collision_object.id = object_id
-        collision_object.header.frame_id = attach_link
-        primitive = SolidPrimitive()
-        primitive.type = SolidPrimitive.SPHERE
-        primitive.dimensions = [self.object_radius]
-        collision_object.primitives.append(primitive)
-        collision_object.primitive_poses.append(self._attached_tomato_local_pose(candidate))
-        collision_object.operation = CollisionObject.ADD
+    def _prepare_tomato_for_grasp(self, object_id: str) -> None:
+        suppressed = set(self.harvested_tomato_ids)
+        suppressed.add(object_id)
+        self._set_scene_string_array("suppressed_collision_ids", suppressed)
+        self._publish_collision_removals(suppressed)
+        if bool(self.get_parameter("clear_target_tomato_collision").value):
+            self._remove_tomato_collision(object_id)
+        if bool(self.get_parameter("allow_target_tomato_touch").value):
+            self._allow_tomato_touch(object_id)
 
-        attached = AttachedCollisionObject()
-        attached.link_name = attach_link
-        attached.touch_links = touch_links
-        attached.object = collision_object
+    def _sync_scene_tomato_lists(self, harvested: set[str]) -> None:
+        self._set_scene_string_array("harvested_tomato_ids", harvested)
+        self._set_scene_string_array("suppressed_collision_ids", harvested)
+        self._publish_collision_removals(harvested)
 
+    def _set_scene_string_array(self, name: str, values: set[str]) -> None:
+        if not self.scene_param_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn(f"tomato_scene_node parameter service was not found; {name} was not updated.")
+            return
+
+        parameter = Parameter()
+        parameter.name = name
+        parameter.value = ParameterValue()
+        parameter.value.type = ParameterType.PARAMETER_STRING_ARRAY
+        parameter.value.string_array_value = sorted(values)
+
+        request = SetParameters.Request()
+        request.parameters = [parameter]
+        future = self.scene_param_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.results or not response.results[0].successful:
+            reason = "" if response is None or not response.results else response.results[0].reason
+            self.get_logger().warn(f"Could not update tomato_scene_node {name}: {reason}")
+
+    def _publish_collision_removals(self, object_ids: set[str]) -> None:
+        if not object_ids:
+            return
         scene = PlanningScene()
         scene.is_diff = True
-        scene.robot_state.is_diff = True
-        scene.robot_state.attached_collision_objects.append(attached)
+        for object_id in sorted(object_ids):
+            collision_object = CollisionObject()
+            collision_object.header.frame_id = self.base_frame
+            collision_object.id = object_id
+            collision_object.operation = CollisionObject.REMOVE
+            scene.world.collision_objects.append(collision_object)
+        self.planning_scene_pub.publish(scene)
 
-        success = self._apply_planning_scene(scene)
-        if success:
-            self.get_logger().info(f"Attached {object_id} to {attach_link}.")
-        return success
-
-    def _attached_tomato_local_pose(self, candidate: Mapping[str, object]):
-        pose = self._position_only_pose(candidate["pose"])
-        pose.position.x = 0.0
-        pose.position.y = 0.0
-        pose.position.z = FINGERTIP_Z - GRASP_Z
-        return pose
-
-    def _rotate_gripper_joint(self, delta_angle: float) -> bool:
-        joint_name = "tool_gripper_z_joint"
-        if not self._wait_for_joint_state(joint_name):
-            return False
-        if not self.controller_client.wait_for_server(timeout_sec=10.0):
-            self.get_logger().error("FollowJointTrajectory controller action server was not found.")
-            return False
-
-        current = float(self.joint_state_by_name.get(joint_name, 0.0))
-        target = current + float(delta_angle)
-        duration = max(0.1, float(self.get_parameter("rotate_duration").value))
-
-        point = JointTrajectoryPoint()
-        point.positions = [target]
-        point.time_from_start.sec = int(duration)
-        point.time_from_start.nanosec = int((duration - int(duration)) * 1_000_000_000)
-
-        goal = FollowJointTrajectory.Goal()
-        goal.trajectory.joint_names = [joint_name]
-        goal.trajectory.points.append(point)
-
-        self.get_logger().info(
-            f"Rotating {joint_name}: {math.degrees(current):.1f}deg -> {math.degrees(target):.1f}deg"
-        )
-        future = self.controller_client.send_goal_async(goal)
-        rclpy.spin_until_future_complete(self, future)
-        goal_handle = future.result()
-        if goal_handle is None or not goal_handle.accepted:
-            self.get_logger().error("Gripper rotation goal was rejected.")
-            return False
-
-        result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, result_future)
-        action_result = result_future.result()
-        if action_result is None:
-            self.get_logger().error("Gripper rotation returned no result.")
-            return False
-        result = action_result.result
-        success = result.error_code == FollowJointTrajectory.Result.SUCCESSFUL
-        self.get_logger().info(f"Gripper rotation success={success} error_code={result.error_code}")
-        return success
-
-    def _move_to_place_joints(self) -> bool:
-        joint_names = [str(name) for name in self.get_parameter("place_joint_names").value]
-        joint_positions = [float(value) for value in self.get_parameter("place_joint_positions").value]
-        joint_targets = dict(zip(joint_names, joint_positions))
-        current_gripper = self.joint_state_by_name.get("tool_gripper_z_joint")
-        if current_gripper is not None and "tool_gripper_z_joint" in joint_targets:
-            joint_targets["tool_gripper_z_joint"] = float(current_gripper)
-
-        constraints = Constraints()
-        constraints.name = "place_home_joint_goal"
-        for joint_name in joint_names:
-            joint_constraint = JointConstraint()
-            joint_constraint.joint_name = joint_name
-            joint_constraint.position = float(joint_targets[joint_name])
-            joint_constraint.tolerance_above = 0.01
-            joint_constraint.tolerance_below = 0.01
-            joint_constraint.weight = 1.0
-            constraints.joint_constraints.append(joint_constraint)
-
-        goal = MoveGroup.Goal()
-        goal.request.group_name = self.group_name
-        goal.request.pipeline_id = "ompl"
-        goal.request.planner_id = "RRTConnectkConfigDefault"
-        goal.request.num_planning_attempts = int(self.get_parameter("place_planning_attempts").value)
-        goal.request.allowed_planning_time = float(self.get_parameter("place_allowed_planning_time").value)
-        goal.request.max_velocity_scaling_factor = float(self.get_parameter("velocity_scale").value)
-        goal.request.max_acceleration_scaling_factor = float(self.get_parameter("acceleration_scale").value)
-        goal.request.start_state.is_diff = True
-        goal.request.goal_constraints.append(constraints)
-        goal.planning_options.plan_only = False
-        goal.planning_options.replan = True
-        goal.planning_options.replan_attempts = 2
-        goal.planning_options.replan_delay = 0.2
-
-        self.get_logger().info("Moving to place/home joint pose with the tomato attached.")
-        future = self.client.send_goal_async(goal, feedback_callback=self._feedback)
-        rclpy.spin_until_future_complete(self, future)
-        goal_handle = future.result()
-        if goal_handle is None or not goal_handle.accepted:
-            self.get_logger().error("Place joint goal was rejected.")
-            return False
-
-        result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, result_future)
-        action_result = result_future.result()
-        if action_result is None:
-            self.get_logger().error("Place joint goal returned no result.")
-            return False
-        result = action_result.result
-        success = result.error_code.val == 1
-        self.get_logger().info(f"Place/home result success={success} error_code={result.error_code.val}")
-        return success
-
-    def _detach_tomato(self) -> bool:
-        object_id = str(self.get_parameter("attached_object_id").value)
-        attach_link = str(self.get_parameter("attach_link").value)
+    def _remove_tomato_collision(self, object_id: str) -> None:
+        if not self.apply_scene_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn("ApplyPlanningScene service was not found; target collision was not removed.")
+            return
 
         collision_object = CollisionObject()
+        collision_object.header.frame_id = self.base_frame
         collision_object.id = object_id
         collision_object.operation = CollisionObject.REMOVE
 
-        attached = AttachedCollisionObject()
-        attached.link_name = attach_link
-        attached.object = collision_object
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.world.collision_objects.append(collision_object)
+
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        future = self.apply_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.success:
+            self.get_logger().warn(f"Could not remove target collision object: {collision_object.id}")
+
+    def _allow_tomato_touch(self, object_id: str) -> None:
+        if not self.apply_scene_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn("ApplyPlanningScene service was not found; target touch was not allowed.")
+            return
+        if not self.get_scene_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().warn("GetPlanningScene service was not found; target touch was not allowed.")
+            return
+
+        acm = self._current_allowed_collision_matrix()
+        if acm is None:
+            self.get_logger().warn(f"Could not read allowed collision matrix for: {object_id}")
+            return
+
+        names = list(acm.entry_names)
+        rows = [list(row.enabled) for row in acm.entry_values]
+
+        def ensure_name(name: str) -> int:
+            if name in names:
+                index = names.index(name)
+            else:
+                index = len(names)
+                names.append(name)
+                for row in rows:
+                    row.append(False)
+                rows.append([False] * len(names))
+            for row in rows:
+                while len(row) < len(names):
+                    row.append(False)
+            while len(rows) < len(names):
+                rows.append([False] * len(names))
+            return index
+
+        object_index = ensure_name(object_id)
+        for link_name in [str(link) for link in self.get_parameter("target_touch_links").value]:
+            link_index = ensure_name(link_name)
+            rows[object_index][link_index] = True
+            rows[link_index][object_index] = True
+
+        merged = AllowedCollisionMatrix()
+        merged.entry_names = names
+        merged.entry_values = [AllowedCollisionEntry(enabled=row) for row in rows]
+        merged.default_entry_names = list(acm.default_entry_names)
+        merged.default_entry_values = list(acm.default_entry_values)
 
         scene = PlanningScene()
         scene.is_diff = True
-        scene.robot_state.is_diff = True
-        scene.robot_state.attached_collision_objects.append(attached)
+        scene.allowed_collision_matrix = merged
 
-        if bool(self.get_parameter("place_remove_after_detach").value):
-            world_remove = CollisionObject()
-            world_remove.id = object_id
-            world_remove.header.frame_id = self.base_frame
-            world_remove.operation = CollisionObject.REMOVE
-            scene.world.collision_objects.append(world_remove)
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        future = self.apply_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.success:
+            self.get_logger().warn(f"Could not allow target tomato touch links for: {object_id}")
 
-        success = self._apply_planning_scene(scene)
-        if success:
-            self.get_logger().info(f"Detached and removed {object_id}.")
-        return success
+    def _entry_collision_id(self, entry: dict[str, object]) -> str:
+        if bool(entry["target"]):
+            return str(self.get_parameter("target_collision_id").value)
+        return f"other_tomato_{int(entry['index'])}"
+
+    def _selected_tomato_entries(self) -> list[dict[str, object]]:
+        entries = self._tomato_layout_entries()
+        if not self.include_target_tomato:
+            entries = [entry for entry in entries if not bool(entry["target"])]
+        if self.side == "both":
+            selected = entries
+        else:
+            selected = [entry for entry in entries if str(entry["side"]) == self.side]
+        return sorted(selected, key=lambda entry: float(entry["position"][2]), reverse=True)
+
+    def _tomato_layout_entries(self) -> list[dict[str, object]]:
+        main_start, main_end = self._vine_points()
+        tomato_specs = [
+            {"offset": [0.20, -0.35, 5.35], "stem_segment_len": 1.20, "target": False},
+            {"offset": [0.45, 2.85, 4.25], "stem_segment_len": 1.30, "target": False},
+            {"offset": [-0.15, -0.60, 2.95], "stem_segment_len": 1.20, "target": False},
+            {"offset": [0.25, 2.55, 1.60], "stem_segment_len": 1.35, "target": False},
+            {"offset": [0.0, 0.0, 0.0], "stem_segment_len": 1.35, "target": True},
+            {"offset": [0.55, 2.80, -1.35], "stem_segment_len": 1.30, "target": False},
+            {"offset": [-0.30, -0.45, -2.80], "stem_segment_len": 1.15, "target": False},
+            {"offset": [0.25, 1.75, -4.70], "stem_segment_len": 1.10, "target": False},
+        ]
+        entries = []
+        for index, spec in enumerate(tomato_specs):
+            tomato_pos = self.object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            if bool(spec["target"]):
+                tomato_pos = self.object_position.copy()
+            branch_start = self._branch_start_for_down_angle(main_start, main_end, tomato_pos, 45.0)
+            stem_axis = target_stem_axis(tomato_pos)
+            z_spin_deg = self.tomato_z_spin_deg
+            is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
+            if is_left:
+                z_spin_deg += self.left_tomato_z_spin_offset_deg
+            entries.append(
+                {
+                    "index": index,
+                    "target": bool(spec["target"]),
+                    "position": tomato_pos,
+                    "stem_axis": stem_axis,
+                    "z_spin_deg": z_spin_deg,
+                    "side": "left" if is_left else "right",
+                }
+            )
+        return entries
+
+    def _base_to_tomato_transform(self, entry: dict[str, object]) -> np.ndarray:
+        tomato_x, tomato_y, tomato_z = self._tomato_frame_axes_for(
+            entry["stem_axis"],
+            float(entry["z_spin_deg"]),
+        )
+        transform = np.eye(4)
+        transform[:3, :3] = np.column_stack((tomato_x, tomato_y, tomato_z))
+        transform[:3, 3] = np.array(entry["position"], dtype=float)
+        return transform
+
+    def _vine_points(self):
+        main_start = self.object_position + np.array(
+            [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
+        )
+        main_end = self.object_position + np.array(
+            [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
+        )
+        return main_start, main_end
+
+    def _point_on_segment_at_z(self, start, end, z_value):
+        start = np.array(start, dtype=float)
+        end = np.array(end, dtype=float)
+        z_delta = float(end[2] - start[2])
+        if abs(z_delta) < 1e-6:
+            return (start + end) * 0.5
+        t = float(np.clip((z_value - start[2]) / z_delta, 0.0, 1.0))
+        return (1.0 - t) * start + t * end
+
+    def _branch_start_for_down_angle(self, main_start, main_end, tomato_pos, down_angle_deg):
+        start = np.array(main_start, dtype=float)
+        end = np.array(main_end, dtype=float)
+        tomato_pos = np.array(tomato_pos, dtype=float)
+        z_min = float(min(start[2], end[2]))
+        z_max = float(max(start[2], end[2]))
+        slope = math.tan(math.radians(float(down_angle_deg)))
+
+        def residual(z_value: float) -> float:
+            point = self._point_on_segment_at_z(start, end, z_value)
+            horizontal_distance = float(np.linalg.norm(point[:2] - tomato_pos[:2]))
+            return float(point[2] - tomato_pos[2] - horizontal_distance * slope)
+
+        low = max(z_min, float(tomato_pos[2]))
+        high = z_max
+        if residual(low) >= 0.0:
+            return self._point_on_segment_at_z(start, end, low)
+        if residual(high) <= 0.0:
+            return self._point_on_segment_at_z(start, end, high)
+        for _ in range(32):
+            mid = (low + high) * 0.5
+            if residual(mid) < 0.0:
+                low = mid
+            else:
+                high = mid
+        return self._point_on_segment_at_z(start, end, (low + high) * 0.5)
+
+    def _is_left_of_vine_from_robot(self, branch_anchor, tomato_pos) -> bool:
+        anchor_xy = np.array(branch_anchor[:2], dtype=float)
+        tomato_xy = np.array(tomato_pos[:2], dtype=float)
+        view_forward = anchor_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            view_forward = tomato_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            return False
+        view_forward /= np.linalg.norm(view_forward)
+        robot_left = np.array([-view_forward[1], view_forward[0]], dtype=float)
+        tomato_side = tomato_xy - anchor_xy
+        return float(np.dot(tomato_side, robot_left)) > 0.0
+
+    def _tomato_frame_axes_for(self, stem_axis, z_spin_deg):
+        tomato_z_axis = np.array(stem_axis, dtype=float)
+        tomato_z_axis /= np.linalg.norm(tomato_z_axis)
+        x_hint = np.array([1.0, 0.0, 0.0])
+        if abs(float(np.dot(tomato_z_axis, x_hint))) > 0.95:
+            x_hint = np.array([0.0, 1.0, 0.0])
+        tomato_y_axis = np.cross(tomato_z_axis, x_hint)
+        tomato_y_axis /= np.linalg.norm(tomato_y_axis)
+        tomato_x_axis = np.cross(tomato_y_axis, tomato_z_axis)
+        tomato_x_axis /= np.linalg.norm(tomato_x_axis)
+        spin_rad = math.radians(float(z_spin_deg))
+        c = math.cos(spin_rad)
+        s = math.sin(spin_rad)
+        spun_x_axis = c * tomato_x_axis + s * tomato_y_axis
+        spun_y_axis = -s * tomato_x_axis + c * tomato_y_axis
+        spun_x_axis /= np.linalg.norm(spun_x_axis)
+        spun_y_axis /= np.linalg.norm(spun_y_axis)
+        return spun_x_axis, spun_y_axis, tomato_z_axis
+
+    def _current_allowed_collision_matrix(self) -> AllowedCollisionMatrix | None:
+        request = GetPlanningScene.Request()
+        request.components.components = PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        future = self.get_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None:
+            return None
+        return response.scene.allowed_collision_matrix
 
     def _remove_harvested_target_marker(self) -> bool:
         if not self.remove_target_client.wait_for_service(timeout_sec=5.0):
@@ -301,60 +499,6 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return False
         self.get_logger().info(response.message)
         return True
-
-    def _harvest_rotation_delta(self) -> float:
-        if not bool(self.get_parameter("auto_rotation_direction").value):
-            return math.radians(float(self.get_parameter("right_stem_rotation_deg").value))
-        stem_is_left = self._stem_is_left_of_tomato_from_robot_view()
-        param_name = "left_stem_rotation_deg" if stem_is_left else "right_stem_rotation_deg"
-        delta = math.radians(float(self.get_parameter(param_name).value))
-        self.get_logger().info(
-            f"Auto harvest rotation: stem_is_left={stem_is_left}, delta={math.degrees(delta):.1f}deg"
-        )
-        return delta
-
-    def _stem_is_left_of_tomato_from_robot_view(self) -> bool:
-        stem_axis = self._tomato_frame_axes()[2]
-        stem_point = self.object_position + stem_axis * self.object_radius
-        view_forward = self.object_position[:2].copy()
-        norm = float((view_forward[0] ** 2 + view_forward[1] ** 2) ** 0.5)
-        if norm < 1e-6:
-            view_forward[0] = 1.0
-            view_forward[1] = 0.0
-        else:
-            view_forward /= norm
-        robot_left = [-float(view_forward[1]), float(view_forward[0])]
-        stem_delta = stem_point[:2] - self.object_position[:2]
-        return float(stem_delta[0] * robot_left[0] + stem_delta[1] * robot_left[1]) > 0.0
-
-    def _apply_planning_scene(self, scene: PlanningScene) -> bool:
-        if not self.apply_scene_client.wait_for_service(timeout_sec=10.0):
-            self.get_logger().error("ApplyPlanningScene service was not found.")
-            return False
-        request = ApplyPlanningScene.Request()
-        request.scene = scene
-        future = self.apply_scene_client.call_async(request)
-        rclpy.spin_until_future_complete(self, future)
-        response = future.result()
-        if response is None:
-            self.get_logger().error("ApplyPlanningScene returned no response.")
-            return False
-        if not response.success:
-            self.get_logger().error("ApplyPlanningScene failed.")
-        return bool(response.success)
-
-    def _joint_state_callback(self, msg: JointState) -> None:
-        for name, position in zip(msg.name, msg.position):
-            self.joint_state_by_name[str(name)] = float(position)
-
-    def _wait_for_joint_state(self, joint_name: str, timeout_sec: float = 5.0) -> bool:
-        deadline = self.get_clock().now().nanoseconds + int(timeout_sec * 1e9)
-        while rclpy.ok() and self.get_clock().now().nanoseconds < deadline:
-            if joint_name in self.joint_state_by_name:
-                return True
-            rclpy.spin_once(self, timeout_sec=0.05)
-        self.get_logger().error(f"Timed out waiting for joint state: {joint_name}")
-        return False
 
 
 def main() -> None:

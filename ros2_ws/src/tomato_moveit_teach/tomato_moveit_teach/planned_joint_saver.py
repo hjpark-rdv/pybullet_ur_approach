@@ -30,7 +30,7 @@ class PlannedJointSaver(Node):
                 "wrist_3_joint",
             ],
         )
-        self.declare_parameter("gripper_joint_names", ["tool_gripper_z_joint"])
+        self.declare_parameter("gripper_joint_names", [])
 
         self.output_path = Path(str(self.get_parameter("output_path").value)).expanduser()
         self.reference_frame = str(self.get_parameter("reference_frame").value)

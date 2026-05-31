@@ -10,10 +10,6 @@
     <chain base_link="base_link" tip_link="grasp_tf"/>
   </group>
 
-  <group name="tool_gripper">
-    <joint name="tool_gripper_z_joint"/>
-  </group>
-
   <group_state name="home" group="ur5_arm">
     <joint name="shoulder_pan_joint" value="0.0"/>
     <joint name="shoulder_lift_joint" value="-1.2"/>
@@ -23,10 +19,6 @@
     <joint name="wrist_3_joint" value="0.0"/>
   </group_state>
 
-  <group_state name="home" group="tool_gripper">
-    <joint name="tool_gripper_z_joint" value="0.0"/>
-  </group_state>
-
   <group_state name="home" group="ur5_harvest">
     <joint name="shoulder_pan_joint" value="0.0"/>
     <joint name="shoulder_lift_joint" value="-1.2"/>
@@ -34,7 +26,6 @@
     <joint name="wrist_1_joint" value="-1.65"/>
     <joint name="wrist_2_joint" value="-1.5708"/>
     <joint name="wrist_3_joint" value="0.0"/>
-    <joint name="tool_gripper_z_joint" value="0.0"/>
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>

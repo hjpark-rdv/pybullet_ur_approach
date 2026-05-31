@@ -22,6 +22,7 @@ def load_robot_description(
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
     gripper_x_roll_deg: float,
+    gripper_z_rot_rad: float,
 ) -> str:
     urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
     urdf = urdf_path.read_text(encoding="utf-8")
@@ -34,6 +35,7 @@ def load_robot_description(
         tool_tilt_x_deg,
         tool_tilt_y_deg,
         gripper_x_roll_deg,
+        gripper_z_rot_rad,
     )
 
 
@@ -44,6 +46,7 @@ def append_tool_gripper(
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
     gripper_x_roll_deg: float,
+    gripper_z_rot_rad: float,
 ) -> str:
     finger_len = 0.075
     opening = 0.095
@@ -105,12 +108,10 @@ def append_tool_gripper(
   </joint>
 
   <link name="tool_gripper_spin_link"/>
-  <joint name="tool_gripper_z_joint" type="revolute">
+  <joint name="tool_gripper_z_joint" type="fixed">
     <parent link="tool0"/>
     <child link="tool_gripper_spin_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
-    <axis xyz="0 0 1"/>
-    <limit effort="5.0" lower="-3.14159265359" upper="3.14159265359" velocity="3.14159265359"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} {gripper_z_rot_rad:.12f}"/>
   </joint>
 
   <link name="tool_gripper_link">
@@ -233,9 +234,8 @@ def launch_setup(context, *args, **kwargs):
         "wrist_1_joint",
         "wrist_2_joint",
         "wrist_3_joint",
-        "tool_gripper_z_joint",
     ]
-    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0, gripper_z_rot]
+    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0]
 
     robot_description = {
         "robot_description": load_robot_description(
@@ -245,6 +245,7 @@ def launch_setup(context, *args, **kwargs):
             tool_tilt_x_deg,
             tool_tilt_y_deg,
             gripper_x_roll_deg,
+            gripper_z_rot,
         )
     }
     robot_description_semantic = {

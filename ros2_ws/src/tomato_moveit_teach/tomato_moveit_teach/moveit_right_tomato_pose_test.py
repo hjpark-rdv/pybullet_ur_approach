@@ -3,8 +3,16 @@ import math
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
-from moveit_msgs.msg import CollisionObject, PlanningScene
-from moveit_msgs.srv import ApplyPlanningScene
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
+from moveit_msgs.msg import (
+    AllowedCollisionEntry,
+    AllowedCollisionMatrix,
+    CollisionObject,
+    PlanningScene,
+    PlanningSceneComponents,
+)
+from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from rclpy.executors import ExternalShutdownException
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -59,6 +67,19 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         self.declare_parameter("relative_translation", [0.0, 0.0, 0.0])
         self.declare_parameter("relative_rotation_xyzw", [0.0, 0.0, 0.0, 1.0])
         self.declare_parameter("clear_tested_tomato_collision", True)
+        self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
+        self.declare_parameter("allow_tested_tomato_touch", True)
+        self.declare_parameter(
+            "target_touch_links",
+            [
+                "tool_gripper_spin_link",
+                "tool_gripper_link",
+                "tool_rod_link",
+                "tool_tip_link",
+                "grasp_tf",
+                "wrist_3_link",
+            ],
+        )
 
         self.reference_frame = str(self.get_parameter("reference_frame").value)
         self.tool_frame = str(self.get_parameter("tool_frame").value)
@@ -77,10 +98,24 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         self.clear_tested_tomato_collision = bool(
             self.get_parameter("clear_tested_tomato_collision").value
         )
+        self.allow_tested_tomato_touch = bool(
+            self.get_parameter("allow_tested_tomato_touch").value
+        )
+        self.target_touch_links = [
+            str(link) for link in self.get_parameter("target_touch_links").value
+        ]
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
+        self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
+        self.scene_param_client = self.create_client(
+            SetParameters,
+            str(self.get_parameter("tomato_scene_set_parameters_service").value),
+        )
+        self.planning_scene_pub = self.create_publisher(PlanningScene, "planning_scene", 10)
+        self.suppressed_collision_ids: set[str] = set()
+        self.suppression_timer = self.create_timer(0.1, self._publish_suppressed_collision_removals)
 
     def run_test(self) -> bool:
         if self.side not in {"left", "right", "both"}:
@@ -89,8 +124,17 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         if not self.client.wait_for_server(timeout_sec=15.0):
             self.get_logger().error("MoveIt action server was not found. Is teach.launch.py running?")
             return False
-        if self.clear_tested_tomato_collision and not self.apply_scene_client.wait_for_service(timeout_sec=5.0):
+        if (
+            (self.clear_tested_tomato_collision or self.allow_tested_tomato_touch)
+            and not self.apply_scene_client.wait_for_service(timeout_sec=5.0)
+        ):
             self.get_logger().error("ApplyPlanningScene service was not found.")
+            return False
+        if self.allow_tested_tomato_touch and not self.get_scene_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("GetPlanningScene service was not found.")
+            return False
+        if self.clear_tested_tomato_collision and not self.scene_param_client.wait_for_service(timeout_sec=5.0):
+            self.get_logger().error("tomato_scene_node parameter service was not found.")
             return False
 
         relative_transform = self._lookup_current_relative_grasp()
@@ -115,6 +159,8 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
             )
             if self.clear_tested_tomato_collision:
                 self._remove_tested_tomato_collision(entry)
+            if self.allow_tested_tomato_touch:
+                self._allow_tested_tomato_touch(entry)
             success = self._plan_to_pose(target_pose)
             results.append((entry, success))
 
@@ -129,6 +175,10 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
 
     def _remove_tested_tomato_collision(self, entry: dict[str, object]) -> None:
         object_id = "target_tomato" if bool(entry["target"]) else f"other_tomato_{int(entry['index'])}"
+        self.suppressed_collision_ids.add(object_id)
+        self._set_tomato_scene_suppressed_collision_ids()
+        self._publish_suppressed_collision_removals()
+
         collision_object = CollisionObject()
         collision_object.header.frame_id = self.base_frame
         collision_object.id = object_id
@@ -147,6 +197,99 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
             self.get_logger().warn(f"Could not remove tested tomato collision object: {object_id}")
         else:
             self.get_logger().info(f"Temporarily removed tested tomato collision object: {object_id}")
+
+    def _set_tomato_scene_suppressed_collision_ids(self) -> None:
+        parameter = Parameter()
+        parameter.name = "suppressed_collision_ids"
+        parameter.value = ParameterValue()
+        parameter.value.type = ParameterType.PARAMETER_STRING_ARRAY
+        parameter.value.string_array_value = sorted(self.suppressed_collision_ids)
+
+        request = SetParameters.Request()
+        request.parameters = [parameter]
+        future = self.scene_param_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.results or not response.results[0].successful:
+            reason = "" if response is None or not response.results else response.results[0].reason
+            self.get_logger().warn(f"Could not update tomato_scene_node suppressed collisions: {reason}")
+
+    def _allow_tested_tomato_touch(self, entry: dict[str, object]) -> None:
+        object_id = "target_tomato" if bool(entry["target"]) else f"other_tomato_{int(entry['index'])}"
+        acm = self._current_allowed_collision_matrix()
+        if acm is None:
+            self.get_logger().warn(f"Could not read allowed collision matrix for: {object_id}")
+            return
+
+        names = list(acm.entry_names)
+        rows = [list(row.enabled) for row in acm.entry_values]
+
+        def ensure_name(name: str) -> int:
+            if name in names:
+                index = names.index(name)
+            else:
+                index = len(names)
+                names.append(name)
+                for row in rows:
+                    row.append(False)
+                rows.append([False] * len(names))
+            for row in rows:
+                while len(row) < len(names):
+                    row.append(False)
+            while len(rows) < len(names):
+                rows.append([False] * len(names))
+            return index
+
+        object_index = ensure_name(object_id)
+        for link_name in self.target_touch_links:
+            link_index = ensure_name(link_name)
+            rows[object_index][link_index] = True
+            rows[link_index][object_index] = True
+
+        merged = AllowedCollisionMatrix()
+        merged.entry_names = names
+        merged.entry_values = [AllowedCollisionEntry(enabled=row) for row in rows]
+        merged.default_entry_names = list(acm.default_entry_names)
+        merged.default_entry_values = list(acm.default_entry_values)
+
+        scene = PlanningScene()
+        scene.is_diff = True
+        scene.allowed_collision_matrix = merged
+
+        request = ApplyPlanningScene.Request()
+        request.scene = scene
+        future = self.apply_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.success:
+            self.get_logger().warn(f"Could not allow tested tomato touch links for: {object_id}")
+        else:
+            self.get_logger().info(
+                f"Allowed tested tomato touch: {object_id} with {', '.join(self.target_touch_links)}"
+            )
+
+    def _current_allowed_collision_matrix(self) -> AllowedCollisionMatrix | None:
+        request = GetPlanningScene.Request()
+        request.components.components = PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        future = self.get_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None:
+            return None
+        return response.scene.allowed_collision_matrix
+
+    def _publish_suppressed_collision_removals(self) -> None:
+        if not self.suppressed_collision_ids:
+            return
+        scene = PlanningScene()
+        scene.is_diff = True
+        for object_id in sorted(self.suppressed_collision_ids):
+            collision_object = CollisionObject()
+            collision_object.header.frame_id = self.base_frame
+            collision_object.id = object_id
+            collision_object.operation = CollisionObject.REMOVE
+            scene.world.collision_objects.append(collision_object)
+        self.planning_scene_pub.publish(scene)
 
     def _lookup_current_relative_grasp(self) -> np.ndarray | None:
         if not self.use_current_tf:
