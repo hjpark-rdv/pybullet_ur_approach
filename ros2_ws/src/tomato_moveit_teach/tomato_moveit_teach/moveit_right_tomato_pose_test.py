@@ -86,6 +86,7 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         self.left_tomato_z_spin_offset_deg = float(
             self.get_parameter("left_tomato_z_spin_offset_deg").value
         )
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
         self.side = str(self.get_parameter("side").value).lower()
         self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
         self.use_current_tf = bool(self.get_parameter("use_current_tf").value)
@@ -353,20 +354,21 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         ]
         entries = []
         for index, spec in enumerate(tomato_specs):
-            tomato_pos = self.object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            base_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
             if bool(spec["target"]):
-                tomato_pos = self.object_position.copy()
-            branch_start = self._branch_start_for_down_angle(main_start, main_end, tomato_pos, 45.0)
-            stem_axis = target_stem_axis(tomato_pos)
-            z_spin_deg = self.tomato_z_spin_deg
+                base_tomato_pos = self.base_object_position.copy()
+            tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
+            branch_start = self._branch_start_for_down_angle(main_start, main_end, base_tomato_pos, 45.0)
+            base_stem_axis = target_stem_axis(base_tomato_pos)
+            stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
-            if is_left:
-                z_spin_deg += self.left_tomato_z_spin_offset_deg
+            z_spin_deg = self._local_tomato_z_spin_deg(branch_start, tomato_pos)
             entries.append(
                 {
                     "index": index,
                     "target": bool(spec["target"]),
                     "position": tomato_pos,
+                    "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,
                     "side": "left" if is_left else "right",
@@ -375,8 +377,8 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         return entries
 
     def _base_to_tomato_transform(self, entry: dict[str, object]) -> np.ndarray:
-        tomato_x, tomato_y, tomato_z = self._tomato_frame_axes_for(
-            entry["stem_axis"],
+        tomato_x, tomato_y, tomato_z = self._spun_tomato_frame_axes_for(
+            entry.get("base_stem_axis", entry["stem_axis"]),
             float(entry["z_spin_deg"]),
         )
         transform = np.eye(4)
@@ -385,10 +387,10 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         return transform
 
     def _vine_points(self):
-        main_start = self.object_position + np.array(
+        main_start = self.base_object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.object_position + np.array(
+        main_end = self.base_object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end

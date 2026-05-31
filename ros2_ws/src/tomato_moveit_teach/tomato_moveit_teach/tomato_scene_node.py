@@ -21,9 +21,11 @@ class TomatoSceneNode(Node):
         super().__init__("tomato_scene_node")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("tomato_frame", "tomato_tf")
+        self.declare_parameter("main_vine_frame", "main_vine_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
-        self.declare_parameter("tomato_z_spin_deg", -40.0)
+        self.declare_parameter("tomato_z_spin_deg", 0.0)
+        self.declare_parameter("taught_tomato_z_spin_deg", -40.0)
         self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
         self.declare_parameter("show_target_tomato_only", False)
         self.declare_parameter("show_other_tomatoes", True)
@@ -45,9 +47,12 @@ class TomatoSceneNode(Node):
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)
-        self.object_position = np.array(self.get_parameter("object_position").value, dtype=float)
+        self.main_vine_frame = str(self.get_parameter("main_vine_frame").value)
+        self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
+        self.object_position = self.base_object_position.copy()
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
+        self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.left_tomato_z_spin_offset_deg = float(self.get_parameter("left_tomato_z_spin_offset_deg").value)
         self.show_target_tomato_only = bool(self.get_parameter("show_target_tomato_only").value)
         self.show_other_tomatoes = bool(self.get_parameter("show_other_tomatoes").value)
@@ -56,8 +61,12 @@ class TomatoSceneNode(Node):
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
-        self.stem_axis = target_stem_axis(self.object_position)
-        self.main_start, self.main_end, self.branch_start, self.calyx_tip = self._vine_points()
+        self.main_start, self.main_end = self._main_vine_points()
+        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
+        self.base_stem_axis = target_stem_axis(self.base_object_position)
+        self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
+        self.branch_start, self.calyx_tip = self._target_vine_points()
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
         self.tomato_entries = self._tomato_layout_entries()
         self._planning_scene_applied = False
         self.target_harvested = False
@@ -74,7 +83,8 @@ class TomatoSceneNode(Node):
         self.scene_timer = self.create_timer(1.0, self.publish_planning_scene_diff)
         self.get_logger().info(
             f"Publishing {self.tomato_frame} at {self.object_position.tolist()} in {self.base_frame}, "
-            f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}"
+            f"main_vine_frame={self.main_vine_frame}, tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
+            f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}"
         )
 
     def publish_scene(self) -> None:
@@ -92,8 +102,25 @@ class TomatoSceneNode(Node):
         transform.transform.rotation.y = qy
         transform.transform.rotation.z = qz
         transform.transform.rotation.w = qw
-        self.tf_broadcaster.sendTransform(transform)
+        self.tf_broadcaster.sendTransform([transform, self._main_vine_transform(now)])
         self.marker_pub.publish(self._markers(now))
+
+    def _main_vine_transform(self, stamp) -> TransformStamped:
+        transform = TransformStamped()
+        transform.header.stamp = stamp
+        transform.header.frame_id = self.base_frame
+        transform.child_frame_id = self.main_vine_frame
+        center = (self.main_start + self.main_end) * 0.5
+        main_x_axis, main_y_axis, main_z_axis = self._main_vine_frame_axes()
+        qx, qy, qz, qw = quaternion_from_matrix(np.column_stack((main_x_axis, main_y_axis, main_z_axis)))
+        transform.transform.translation.x = float(center[0])
+        transform.transform.translation.y = float(center[1])
+        transform.transform.translation.z = float(center[2])
+        transform.transform.rotation.x = qx
+        transform.transform.rotation.y = qy
+        transform.transform.rotation.z = qz
+        transform.transform.rotation.w = qw
+        return transform
 
     def remove_target_tomato(self, _request, response):
         self.target_harvested = True
@@ -412,17 +439,20 @@ class TomatoSceneNode(Node):
         marker.action = Marker.DELETE
         return marker
 
-    def _vine_points(self):
-        main_start = self.object_position + np.array(
+    def _main_vine_points(self):
+        main_start = self.base_object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.object_position + np.array(
+        main_end = self.base_object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
-        node_z = float(self.object_position[2] + self.object_radius * 1.25)
-        branch_start = self._point_on_segment_at_z(main_start, main_end, node_z)
+        return main_start, main_end
+
+    def _target_vine_points(self):
+        node_z = float(self.base_object_position[2] + self.object_radius * 1.25)
+        branch_start = self._point_on_segment_at_z(self.main_start, self.main_end, node_z)
         calyx_tip = self.object_position + self.stem_axis * (self.object_radius * 1.26 + 0.01)
-        return main_start, main_end, branch_start, calyx_tip
+        return branch_start, calyx_tip
 
     def _tomato_layout_entries(self):
         tomato_specs = [
@@ -437,11 +467,13 @@ class TomatoSceneNode(Node):
         ]
         entries = []
         for index, spec in enumerate(tomato_specs):
-            tomato_pos = self.object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            base_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
             if bool(spec["target"]):
-                tomato_pos = self.object_position.copy()
-            branch_start = self._branch_start_for_down_angle(self.main_start, self.main_end, tomato_pos, 45.0)
-            stem_axis = target_stem_axis(tomato_pos)
+                base_tomato_pos = self.base_object_position.copy()
+            tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
+            branch_start = self._branch_start_for_down_angle(self.main_start, self.main_end, base_tomato_pos, 45.0)
+            base_stem_axis = target_stem_axis(base_tomato_pos)
+            stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             calyx_tip = tomato_pos + stem_axis * (self.object_radius * 1.26 + 0.01)
             branch_vector = calyx_tip - branch_start
             branch_distance = float(np.linalg.norm(branch_vector))
@@ -454,9 +486,7 @@ class TomatoSceneNode(Node):
                 max(branch_distance, 0.0) * 0.65,
             )
             branch_elbow = calyx_tip - branch_direction * straight_stem_length
-            z_spin_deg = self.tomato_z_spin_deg
-            if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
-                z_spin_deg += self.left_tomato_z_spin_offset_deg
+            z_spin_deg = self._local_tomato_z_spin_deg(branch_start, tomato_pos)
             entries.append(
                 {
                     "index": index,
@@ -465,6 +495,7 @@ class TomatoSceneNode(Node):
                     "branch_start": branch_start,
                     "branch_elbow": branch_elbow,
                     "calyx_tip": calyx_tip,
+                    "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,
                 }
@@ -488,6 +519,7 @@ class TomatoSceneNode(Node):
                     )
                 continue
             tomato_pos = np.array(entry["position"], dtype=float)
+            base_stem_axis = np.array(entry["base_stem_axis"], dtype=float)
             stem_axis = np.array(entry["stem_axis"], dtype=float)
             z_spin_deg = float(entry["z_spin_deg"])
             branch_start = np.array(entry["branch_start"], dtype=float)
@@ -545,7 +577,7 @@ class TomatoSceneNode(Node):
                         "other_calyx_leaf",
                         leaf_index,
                         tomato_pos,
-                        stem_axis,
+                        base_stem_axis,
                         z_spin_deg,
                     )
                 )
@@ -631,8 +663,8 @@ class TomatoSceneNode(Node):
             "target_calyx_leaf",
             leaf_index,
             self.object_position,
-            self.stem_axis,
-            self.tomato_z_spin_deg,
+            self.base_stem_axis,
+            self.target_z_spin_deg,
         )
 
     def _leaf_marker_for(self, marker_id, stamp, ns, leaf_index, object_position, stem_axis, z_spin_deg) -> Marker:
@@ -664,6 +696,39 @@ class TomatoSceneNode(Node):
         marker.color.b = 0.08
         marker.color.a = 1.0
         return marker
+
+    def _main_vine_axis(self) -> np.ndarray:
+        axis = self.main_end - self.main_start
+        axis /= np.linalg.norm(axis)
+        return axis
+
+    def _main_vine_spin_matrix(self, z_spin_deg=None) -> np.ndarray:
+        axis = self._main_vine_axis()
+        angle = math.radians(self.tomato_z_spin_deg if z_spin_deg is None else float(z_spin_deg))
+        c = math.cos(angle)
+        s = math.sin(angle)
+        axis_cross = np.array(
+            [
+                [0.0, -axis[2], axis[1]],
+                [axis[2], 0.0, -axis[0]],
+                [-axis[1], axis[0], 0.0],
+            ],
+            dtype=float,
+        )
+        return c * np.eye(3) + s * axis_cross + (1.0 - c) * np.outer(axis, axis)
+
+    def _spin_vector_around_main_vine(self, vector, z_spin_deg=None) -> np.ndarray:
+        return self._main_vine_spin_matrix(z_spin_deg) @ np.array(vector, dtype=float)
+
+    def _spin_point_around_main_vine(self, point, z_spin_deg=None) -> np.ndarray:
+        point = np.array(point, dtype=float)
+        return self.main_start + self._spin_vector_around_main_vine(point - self.main_start, z_spin_deg)
+
+    def _local_tomato_z_spin_deg(self, branch_start, tomato_pos) -> float:
+        z_spin_deg = self.taught_tomato_z_spin_deg
+        if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
+            z_spin_deg += self.left_tomato_z_spin_offset_deg
+        return z_spin_deg
 
     def _point_on_segment_at_z(self, start, end, z_value):
         start = np.array(start, dtype=float)
@@ -715,7 +780,15 @@ class TomatoSceneNode(Node):
         return float(np.dot(tomato_side, robot_left)) > 0.0
 
     def _tomato_frame_axes(self):
-        return self._tomato_frame_axes_for(self.stem_axis, self.tomato_z_spin_deg)
+        return self._spun_tomato_frame_axes_for(self.base_stem_axis, self.target_z_spin_deg)
+
+    def _main_vine_frame_axes(self):
+        return self._tomato_frame_axes_for(self.main_end - self.main_start, self.tomato_z_spin_deg)
+
+    def _spun_tomato_frame_axes_for(self, base_stem_axis, z_spin_deg):
+        base_axes = np.column_stack(self._tomato_frame_axes_for(base_stem_axis, z_spin_deg))
+        spun_axes = self._main_vine_spin_matrix() @ base_axes
+        return spun_axes[:, 0], spun_axes[:, 1], spun_axes[:, 2]
 
     def _tomato_frame_axes_for(self, stem_axis, z_spin_deg):
         tomato_z_axis = np.array(stem_axis, dtype=float)

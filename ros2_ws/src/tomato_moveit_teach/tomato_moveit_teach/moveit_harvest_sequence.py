@@ -2,6 +2,7 @@ import math
 
 import numpy as np
 import rclpy
+from rclpy.duration import Duration
 from geometry_msgs.msg import Pose
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
@@ -15,6 +16,7 @@ from moveit_msgs.msg import (
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from rclpy.executors import ExternalShutdownException
 from std_srvs.srv import Trigger
+from tf2_ros import Buffer, TransformException, TransformListener
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
 from tomato_moveit_teach.moveit_grasp_planner import MoveItGraspPlanner
@@ -66,6 +68,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", False)
+        self.declare_parameter("post_grasp_position_tolerance", 0.02)
+        self.declare_parameter("post_grasp_orientation_tolerance_deg", 20.0)
+        self.declare_parameter("post_grasp_tf_timeout", 2.0)
         self.declare_parameter("clear_target_tomato_collision", True)
         self.declare_parameter("allow_target_tomato_touch", True)
         self.declare_parameter("target_collision_id", "target_tomato")
@@ -85,11 +90,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.left_tomato_z_spin_offset_deg = float(
             self.get_parameter("left_tomato_z_spin_offset_deg").value
         )
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
         self.side = str(self.get_parameter("side").value).lower()
         self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
         self.harvested_tomato_ids: set[str] = set()
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
         self.scene_param_client = self.create_client(
             SetParameters,
             str(self.get_parameter("tomato_scene_set_parameters_service").value),
@@ -145,7 +153,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 f"grasp_xyz=({target_pose.position.x:.4f}, {target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
             )
             self._prepare_tomato_for_grasp(object_id)
-            success = self._plan_to_pose(target_pose)
+            plan_success = self._plan_to_pose(target_pose)
+            success = plan_success and self._verify_reached_pose(target_pose)
             results.append((entry, success))
             if success:
                 self.harvested_tomato_ids.add(object_id)
@@ -155,7 +164,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 )
             else:
                 self._sync_scene_tomato_lists(self.harvested_tomato_ids)
-                self.get_logger().error(f"Harvest failed before reaching ideal grasp pose for {object_id}.")
+                self.get_logger().error(f"Harvest failed before confirming ideal grasp pose for {object_id}.")
                 if not continue_on_failure:
                     break
 
@@ -210,6 +219,65 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"{relative_rotation[2]:.4f}, {relative_rotation[3]:.4f})"
         )
         return transform_matrix(relative_translation, relative_rotation)
+
+    def _verify_reached_pose(self, target_pose: Pose) -> bool:
+        timeout = float(self.get_parameter("post_grasp_tf_timeout").value)
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame,
+                self.target_link,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=timeout),
+            )
+        except TransformException as exc:
+            self.get_logger().error(f"Could not verify reached grasp pose from TF: {exc}")
+            return False
+
+        actual_position = np.array(
+            [
+                transform.transform.translation.x,
+                transform.transform.translation.y,
+                transform.transform.translation.z,
+            ],
+            dtype=float,
+        )
+        actual_quaternion = [
+            transform.transform.rotation.x,
+            transform.transform.rotation.y,
+            transform.transform.rotation.z,
+            transform.transform.rotation.w,
+        ]
+        target_position = np.array(
+            [target_pose.position.x, target_pose.position.y, target_pose.position.z],
+            dtype=float,
+        )
+        target_quaternion = [
+            target_pose.orientation.x,
+            target_pose.orientation.y,
+            target_pose.orientation.z,
+            target_pose.orientation.w,
+        ]
+        actual_rotation = matrix_from_quaternion(actual_quaternion)
+        target_rotation = matrix_from_quaternion(target_quaternion)
+        rotation_delta = target_rotation.T @ actual_rotation
+        trace_value = float(np.clip((np.trace(rotation_delta) - 1.0) * 0.5, -1.0, 1.0))
+        position_error = float(np.linalg.norm(actual_position - target_position))
+        orientation_error = float(math.degrees(math.acos(trace_value)))
+        position_tolerance = float(self.get_parameter("post_grasp_position_tolerance").value)
+        orientation_tolerance = float(self.get_parameter("post_grasp_orientation_tolerance_deg").value)
+
+        self.get_logger().info(
+            "Reached grasp pose check: "
+            f"position_error={position_error:.4f}m/{position_tolerance:.4f}m, "
+            f"orientation_error={orientation_error:.2f}deg/{orientation_tolerance:.2f}deg"
+        )
+        if position_error > position_tolerance:
+            self.get_logger().error("Reached grasp pose position error is too large; tomato will not be removed.")
+            return False
+        if orientation_error > orientation_tolerance:
+            self.get_logger().error("Reached grasp pose orientation error is too large; tomato will not be removed.")
+            return False
+        return True
 
     def _prepare_tomato_for_grasp(self, object_id: str) -> None:
         suppressed = set(self.harvested_tomato_ids)
@@ -366,20 +434,21 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         ]
         entries = []
         for index, spec in enumerate(tomato_specs):
-            tomato_pos = self.object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            base_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
             if bool(spec["target"]):
-                tomato_pos = self.object_position.copy()
-            branch_start = self._branch_start_for_down_angle(main_start, main_end, tomato_pos, 45.0)
-            stem_axis = target_stem_axis(tomato_pos)
-            z_spin_deg = self.tomato_z_spin_deg
+                base_tomato_pos = self.base_object_position.copy()
+            tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
+            branch_start = self._branch_start_for_down_angle(main_start, main_end, base_tomato_pos, 45.0)
+            base_stem_axis = target_stem_axis(base_tomato_pos)
+            stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
-            if is_left:
-                z_spin_deg += self.left_tomato_z_spin_offset_deg
+            z_spin_deg = self._local_tomato_z_spin_deg(branch_start, tomato_pos)
             entries.append(
                 {
                     "index": index,
                     "target": bool(spec["target"]),
                     "position": tomato_pos,
+                    "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,
                     "side": "left" if is_left else "right",
@@ -388,8 +457,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return entries
 
     def _base_to_tomato_transform(self, entry: dict[str, object]) -> np.ndarray:
-        tomato_x, tomato_y, tomato_z = self._tomato_frame_axes_for(
-            entry["stem_axis"],
+        tomato_x, tomato_y, tomato_z = self._spun_tomato_frame_axes_for(
+            entry.get("base_stem_axis", entry["stem_axis"]),
             float(entry["z_spin_deg"]),
         )
         transform = np.eye(4)
@@ -398,10 +467,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return transform
 
     def _vine_points(self):
-        main_start = self.object_position + np.array(
+        main_start = self.base_object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.object_position + np.array(
+        main_end = self.base_object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end

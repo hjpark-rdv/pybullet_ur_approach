@@ -3,6 +3,7 @@ import math
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
+from rcl_interfaces.msg import ParameterDescriptor
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     BoundingVolume,
@@ -36,7 +37,9 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("target_link", "grasp_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
-        self.declare_parameter("tomato_z_spin_deg", -40.0)
+        numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
+        self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
+        self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("position_tolerance", 0.008)
         self.declare_parameter("orientation_tolerance_deg", 14.0)
         self.declare_parameter("allowed_planning_time", 8.0)
@@ -53,12 +56,25 @@ class MoveItGraspPlanner(Node):
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.group_name = str(self.get_parameter("group_name").value)
         self.target_link = str(self.get_parameter("target_link").value)
-        self.object_position = np.array(self.get_parameter("object_position").value, dtype=float)
+        self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
+        self.object_position = self.base_object_position.copy()
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
+        self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
+        self.main_start, self.main_end = self._vine_points()
+        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
+        self.base_stem_axis = target_stem_axis(self.base_object_position)
+        self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
+        self.branch_start = self._branch_start_for_down_angle(
+            self.main_start,
+            self.main_end,
+            self.base_object_position,
+            45.0,
+        )
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
 
         self.client = ActionClient(self, MoveGroup, str(self.get_parameter("move_group_action").value))
 
@@ -309,8 +325,108 @@ class MoveItGraspPlanner(Node):
         pose.orientation.w = 1.0
         return pose
 
+    def _vine_points(self):
+        main_start = self.base_object_position + np.array(
+            [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
+        )
+        main_end = self.base_object_position + np.array(
+            [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
+        )
+        return main_start, main_end
+
+    def _main_vine_axis(self) -> np.ndarray:
+        axis = self.main_end - self.main_start
+        axis /= np.linalg.norm(axis)
+        return axis
+
+    def _main_vine_spin_matrix(self, z_spin_deg=None) -> np.ndarray:
+        axis = self._main_vine_axis()
+        angle = math.radians(self.tomato_z_spin_deg if z_spin_deg is None else float(z_spin_deg))
+        c = math.cos(angle)
+        s = math.sin(angle)
+        axis_cross = np.array(
+            [
+                [0.0, -axis[2], axis[1]],
+                [axis[2], 0.0, -axis[0]],
+                [-axis[1], axis[0], 0.0],
+            ],
+            dtype=float,
+        )
+        return c * np.eye(3) + s * axis_cross + (1.0 - c) * np.outer(axis, axis)
+
+    def _spin_vector_around_main_vine(self, vector, z_spin_deg=None) -> np.ndarray:
+        return self._main_vine_spin_matrix(z_spin_deg) @ np.array(vector, dtype=float)
+
+    def _spin_point_around_main_vine(self, point, z_spin_deg=None) -> np.ndarray:
+        point = np.array(point, dtype=float)
+        return self.main_start + self._spin_vector_around_main_vine(point - self.main_start, z_spin_deg)
+
+    def _point_on_segment_at_z(self, start, end, z_value):
+        start = np.array(start, dtype=float)
+        end = np.array(end, dtype=float)
+        z_delta = float(end[2] - start[2])
+        if abs(z_delta) < 1e-6:
+            return (start + end) * 0.5
+        t = float(np.clip((z_value - start[2]) / z_delta, 0.0, 1.0))
+        return (1.0 - t) * start + t * end
+
+    def _branch_start_for_down_angle(self, main_start, main_end, tomato_pos, down_angle_deg):
+        start = np.array(main_start, dtype=float)
+        end = np.array(main_end, dtype=float)
+        tomato_pos = np.array(tomato_pos, dtype=float)
+        z_min = float(min(start[2], end[2]))
+        z_max = float(max(start[2], end[2]))
+        slope = math.tan(math.radians(float(down_angle_deg)))
+
+        def residual(z_value: float) -> float:
+            point = self._point_on_segment_at_z(start, end, z_value)
+            horizontal_distance = float(np.linalg.norm(point[:2] - tomato_pos[:2]))
+            return float(point[2] - tomato_pos[2] - horizontal_distance * slope)
+
+        low = max(z_min, float(tomato_pos[2]))
+        high = z_max
+        if residual(low) >= 0.0:
+            return self._point_on_segment_at_z(start, end, low)
+        if residual(high) <= 0.0:
+            return self._point_on_segment_at_z(start, end, high)
+        for _ in range(32):
+            mid = (low + high) * 0.5
+            if residual(mid) < 0.0:
+                low = mid
+            else:
+                high = mid
+        return self._point_on_segment_at_z(start, end, (low + high) * 0.5)
+
+    def _is_left_of_vine_from_robot(self, branch_anchor, tomato_pos) -> bool:
+        anchor_xy = np.array(branch_anchor[:2], dtype=float)
+        tomato_xy = np.array(tomato_pos[:2], dtype=float)
+        view_forward = anchor_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            view_forward = tomato_xy.copy()
+        if float(np.linalg.norm(view_forward)) < 1e-6:
+            return False
+        view_forward /= np.linalg.norm(view_forward)
+        robot_left = np.array([-view_forward[1], view_forward[0]], dtype=float)
+        tomato_side = tomato_xy - anchor_xy
+        return float(np.dot(tomato_side, robot_left)) > 0.0
+
+    def _local_tomato_z_spin_deg(self, branch_start, tomato_pos) -> float:
+        z_spin_deg = self.taught_tomato_z_spin_deg
+        if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
+            z_spin_deg += float(getattr(self, "left_tomato_z_spin_offset_deg", 0.0))
+        return z_spin_deg
+
     def _tomato_frame_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        tomato_z_axis = target_stem_axis(self.object_position)
+        return self._spun_tomato_frame_axes_for(self.base_stem_axis, self.target_z_spin_deg)
+
+    def _spun_tomato_frame_axes_for(self, base_stem_axis, z_spin_deg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        base_axes = np.column_stack(self._tomato_frame_axes_for(base_stem_axis, z_spin_deg))
+        spun_axes = self._main_vine_spin_matrix() @ base_axes
+        return spun_axes[:, 0], spun_axes[:, 1], spun_axes[:, 2]
+
+    def _tomato_frame_axes_for(self, stem_axis, z_spin_deg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        tomato_z_axis = np.array(stem_axis, dtype=float)
+        tomato_z_axis /= np.linalg.norm(tomato_z_axis)
         x_hint = np.array([1.0, 0.0, 0.0], dtype=float)
         if abs(float(np.dot(tomato_z_axis, x_hint))) > 0.95:
             x_hint = np.array([0.0, 1.0, 0.0], dtype=float)
@@ -319,7 +435,7 @@ class MoveItGraspPlanner(Node):
         tomato_x_axis = np.cross(tomato_y_axis, tomato_z_axis)
         tomato_x_axis /= np.linalg.norm(tomato_x_axis)
 
-        spin_rad = math.radians(self.tomato_z_spin_deg)
+        spin_rad = math.radians(float(z_spin_deg))
         spun_x_axis = math.cos(spin_rad) * tomato_x_axis + math.sin(spin_rad) * tomato_y_axis
         spun_y_axis = -math.sin(spin_rad) * tomato_x_axis + math.cos(spin_rad) * tomato_y_axis
         spun_x_axis /= np.linalg.norm(spun_x_axis)

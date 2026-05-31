@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ros2_cmd="${repo_dir}/ros2_ws/ros2_humble_py310.sh"
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  cat <<'EOF'
+Usage:
+  ./run_tomato_harvest_test.sh [side] [tomato_z_spin_deg] [max_tomatoes] [continue_on_failure] [taught_tomato_z_spin_deg] [extra ros args...]
+
+Defaults:
+  side=both
+  tomato_z_spin_deg=0
+  max_tomatoes=0
+  continue_on_failure=true
+  taught_tomato_z_spin_deg=-40
+
+Examples:
+  ./run_tomato_harvest_test.sh
+  ./run_tomato_harvest_test.sh right
+  ./run_tomato_harvest_test.sh left 20
+  ./run_tomato_harvest_test.sh both 30 1 false
+
+Environment overrides:
+  TOMATO_SIDE
+  TOMATO_Z_SPIN_DEG
+  MAX_TOMATOES
+  CONTINUE_ON_FAILURE
+  TAUGHT_TOMATO_Z_SPIN_DEG
+EOF
+  exit 0
+fi
+
+side="${1:-${TOMATO_SIDE:-both}}"
+tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-0}}"
+max_tomatoes="${3:-${MAX_TOMATOES:-0}}"
+continue_on_failure="${4:-${CONTINUE_ON_FAILURE:-true}}"
+taught_tomato_z_spin_deg="${5:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
+
+shift $(( $# >= 1 ? 1 : 0 ))
+shift $(( $# >= 1 ? 1 : 0 ))
+shift $(( $# >= 1 ? 1 : 0 ))
+shift $(( $# >= 1 ? 1 : 0 ))
+shift $(( $# >= 1 ? 1 : 0 ))
+
+cd "${repo_dir}/ros2_ws"
+exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
+  -p side:="${side}" \
+  -p tomato_z_spin_deg:="${tomato_z_spin_deg}" \
+  -p taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  -p max_tomatoes:="${max_tomatoes}" \
+  -p include_target_tomato:=true \
+  -p continue_on_failure:="${continue_on_failure}" \
+  "$@"
