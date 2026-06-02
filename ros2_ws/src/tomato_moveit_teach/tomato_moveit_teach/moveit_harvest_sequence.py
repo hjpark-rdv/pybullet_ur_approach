@@ -1,4 +1,5 @@
 import math
+import time
 
 import numpy as np
 import rclpy
@@ -74,6 +75,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("clear_target_tomato_collision", True)
         self.declare_parameter("allow_target_tomato_touch", True)
         self.declare_parameter("target_collision_id", "target_tomato")
+        self.declare_parameter("sync_scene_on_start", True)
+        self.declare_parameter("scene_update_wait_sec", 1.2)
         self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
         self.declare_parameter(
             "target_touch_links",
@@ -110,6 +113,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def run_sequence(self) -> bool:
         self.execute = True
+        self.harvested_tomato_ids.clear()
+        if bool(self.get_parameter("sync_scene_on_start").value):
+            self._sync_scene_for_current_run()
         if bool(self.get_parameter("use_taught_relative_grasp").value):
             return self._run_taught_relative_harvest_sequence()
 
@@ -120,6 +126,46 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info("Ideal gripper grasp pose reached; treating the tomato as harvested.")
         self.get_logger().info("Harvest sequence complete at grasp pose.")
         return True
+
+    def _sync_scene_for_current_run(self) -> None:
+        parameters = [
+            self._scene_double_parameter("tomato_z_spin_deg", self.tomato_z_spin_deg),
+            self._scene_double_parameter("taught_tomato_z_spin_deg", self.taught_tomato_z_spin_deg),
+            self._scene_string_array_parameter("harvested_tomato_ids", set()),
+            self._scene_string_array_parameter("suppressed_collision_ids", set()),
+        ]
+        if not self._set_scene_parameters(parameters, timeout_sec=5.0):
+            self.get_logger().warn(
+                "tomato_scene_node was not synchronized; RViz/planning scene may still show the previous tomato angle."
+            )
+            return
+
+        wait_sec = float(self.get_parameter("scene_update_wait_sec").value)
+        self.get_logger().info(
+            "Synchronized tomato_scene_node for this harvest run: "
+            f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
+            f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
+            f"waiting {wait_sec:.1f}s for RViz/PlanningScene update"
+        )
+        deadline = time.monotonic() + max(wait_sec, 0.0)
+        while time.monotonic() < deadline and rclpy.ok():
+            rclpy.spin_once(self, timeout_sec=min(0.1, max(deadline - time.monotonic(), 0.0)))
+
+    def _scene_double_parameter(self, name: str, value: float) -> Parameter:
+        parameter = Parameter()
+        parameter.name = name
+        parameter.value = ParameterValue()
+        parameter.value.type = ParameterType.PARAMETER_DOUBLE
+        parameter.value.double_value = float(value)
+        return parameter
+
+    def _scene_string_array_parameter(self, name: str, values: set[str]) -> Parameter:
+        parameter = Parameter()
+        parameter.name = name
+        parameter.value = ParameterValue()
+        parameter.value.type = ParameterType.PARAMETER_STRING_ARRAY
+        parameter.value.string_array_value = sorted(values)
+        return parameter
 
     def _run_taught_relative_harvest_sequence(self) -> bool:
         if self.side not in {"left", "right", "both"}:
@@ -295,24 +341,32 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self._publish_collision_removals(harvested)
 
     def _set_scene_string_array(self, name: str, values: set[str]) -> None:
-        if not self.scene_param_client.wait_for_service(timeout_sec=5.0):
+        parameter = self._scene_string_array_parameter(name, values)
+        if not self._set_scene_parameters([parameter], timeout_sec=5.0):
             self.get_logger().warn(f"tomato_scene_node parameter service was not found; {name} was not updated.")
-            return
 
-        parameter = Parameter()
-        parameter.name = name
-        parameter.value = ParameterValue()
-        parameter.value.type = ParameterType.PARAMETER_STRING_ARRAY
-        parameter.value.string_array_value = sorted(values)
+    def _set_scene_parameters(self, parameters: list[Parameter], timeout_sec: float = 2.0) -> bool:
+        if not self.scene_param_client.wait_for_service(timeout_sec=timeout_sec):
+            return False
 
         request = SetParameters.Request()
-        request.parameters = [parameter]
+        request.parameters = parameters
         future = self.scene_param_client.call_async(request)
         rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
         response = future.result()
-        if response is None or not response.results or not response.results[0].successful:
-            reason = "" if response is None or not response.results else response.results[0].reason
-            self.get_logger().warn(f"Could not update tomato_scene_node {name}: {reason}")
+        if response is None:
+            names = ", ".join(parameter.name for parameter in parameters)
+            self.get_logger().warn(f"Could not update tomato_scene_node parameters: {names}")
+            return False
+
+        success = True
+        for parameter, result in zip(parameters, response.results):
+            if not result.successful:
+                self.get_logger().warn(
+                    f"Could not update tomato_scene_node {parameter.name}: {result.reason}"
+                )
+                success = False
+        return success
 
     def _publish_collision_removals(self, object_ids: set[str]) -> None:
         if not object_ids:

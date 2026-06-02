@@ -22,6 +22,11 @@ Examples:
   ./run_tomato_harvest_test.sh left 20
   ./run_tomato_harvest_test.sh both 30 1 false
 
+Notes:
+  Keep RViz/MoveIt running once, for example with ./run_tomato_rviz.sh 0.
+  This command updates the active tomato_scene_node to tomato_z_spin_deg before harvesting,
+  so you can try different angles without restarting RViz.
+
 Environment overrides:
   TOMATO_SIDE
   TOMATO_Z_SPIN_DEG

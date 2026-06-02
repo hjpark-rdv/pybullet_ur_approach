@@ -3,7 +3,7 @@ import math
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point, Pose, TransformStamped
-from rcl_interfaces.msg import ParameterDescriptor, ParameterType
+from rcl_interfaces.msg import ParameterDescriptor, ParameterType, SetParametersResult
 from moveit_msgs.msg import CollisionObject, PlanningScene
 from moveit_msgs.srv import ApplyPlanningScene
 from rclpy.executors import ExternalShutdownException
@@ -23,10 +23,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("tomato_frame", "tomato_tf")
         self.declare_parameter("main_vine_frame", "main_vine_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
-        self.declare_parameter("object_radius", 0.036)
-        self.declare_parameter("tomato_z_spin_deg", 0.0)
-        self.declare_parameter("taught_tomato_z_spin_deg", -40.0)
-        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
+        numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
+        self.declare_parameter("object_radius", 0.036, numeric_descriptor)
+        self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
+        self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0, numeric_descriptor)
         self.declare_parameter("show_target_tomato_only", False)
         self.declare_parameter("show_other_tomatoes", True)
         self.declare_parameter("publish_planning_scene", True)
@@ -61,13 +62,7 @@ class TomatoSceneNode(Node):
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
-        self.main_start, self.main_end = self._main_vine_points()
-        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
-        self.base_stem_axis = target_stem_axis(self.base_object_position)
-        self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
-        self.branch_start, self.calyx_tip = self._target_vine_points()
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
-        self.tomato_entries = self._tomato_layout_entries()
+        self._recompute_layout()
         self._planning_scene_applied = False
         self.target_harvested = False
         self._target_collision_removal_applied = not (
@@ -79,6 +74,7 @@ class TomatoSceneNode(Node):
         self.planning_scene_pub = self.create_publisher(PlanningScene, "planning_scene", 10)
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.remove_target_service = self.create_service(Trigger, "remove_target_tomato", self.remove_target_tomato)
+        self.add_on_set_parameters_callback(self._on_parameters_changed)
         self.timer = self.create_timer(0.05, self.publish_scene)
         self.scene_timer = self.create_timer(1.0, self.publish_planning_scene_diff)
         self.get_logger().info(
@@ -86,6 +82,84 @@ class TomatoSceneNode(Node):
             f"main_vine_frame={self.main_vine_frame}, tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
             f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}"
         )
+
+    def _on_parameters_changed(self, parameters) -> SetParametersResult:
+        layout_changed = False
+        harvest_state_changed = False
+        next_harvested: set[str] | None = None
+        try:
+            for parameter in parameters:
+                if parameter.name == "object_position":
+                    self.base_object_position = np.array(parameter.value, dtype=float)
+                    layout_changed = True
+                elif parameter.name == "object_radius":
+                    self.object_radius = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "tomato_z_spin_deg":
+                    self.tomato_z_spin_deg = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "taught_tomato_z_spin_deg":
+                    self.taught_tomato_z_spin_deg = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "left_tomato_z_spin_offset_deg":
+                    self.left_tomato_z_spin_offset_deg = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "show_target_tomato_only":
+                    self.show_target_tomato_only = bool(parameter.value)
+                elif parameter.name == "show_other_tomatoes":
+                    self.show_other_tomatoes = bool(parameter.value)
+                elif parameter.name == "publish_planning_scene":
+                    self.publish_planning_scene = bool(parameter.value)
+                elif parameter.name == "include_other_tomato_collision":
+                    self.include_other_tomato_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_target_tomato_collision":
+                    self.include_target_tomato_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_target_branch_collision":
+                    self.include_target_branch_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_ground_collision":
+                    self.include_ground_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "harvested_tomato_ids":
+                    next_harvested = {str(object_id) for object_id in parameter.value if str(object_id)}
+                    harvest_state_changed = True
+                elif parameter.name == "suppressed_collision_ids":
+                    harvest_state_changed = True
+        except (TypeError, ValueError) as exc:
+            return SetParametersResult(successful=False, reason=str(exc))
+
+        if layout_changed:
+            self._recompute_layout()
+            self._planning_scene_applied = False
+            harvest_state_changed = True
+            self.get_logger().info(
+                "Updated tomato scene layout: "
+                f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
+                f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
+                f"target_xyz=({self.object_position[0]:.4f}, "
+                f"{self.object_position[1]:.4f}, {self.object_position[2]:.4f})"
+            )
+
+        if harvest_state_changed:
+            harvested = self._harvested_tomato_ids() if next_harvested is None else next_harvested
+            self.target_harvested = "target_tomato" in harvested
+            self._target_collision_removal_applied = not (
+                self.include_target_tomato_collision or self.include_target_branch_collision
+            )
+            self._planning_scene_applied = False
+
+        return SetParametersResult(successful=True)
+
+    def _recompute_layout(self) -> None:
+        self.main_start, self.main_end = self._main_vine_points()
+        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
+        self.base_stem_axis = target_stem_axis(self.base_object_position)
+        self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
+        self.branch_start, self.calyx_tip = self._target_vine_points()
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
+        self.tomato_entries = self._tomato_layout_entries()
 
     def publish_scene(self) -> None:
         now = self.get_clock().now().to_msg()
