@@ -65,10 +65,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("relative_translation", [0.009, -0.022, 0.0])
         self.declare_parameter("relative_rotation_xyzw", [-0.519, 0.484, 0.494, 0.502])
         self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0)
-        self.declare_parameter("side", "right")
+        self.declare_parameter("side", "both")
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("max_tomatoes", 0)
-        self.declare_parameter("continue_on_failure", False)
+        self.declare_parameter("continue_on_failure", True)
         self.declare_parameter("post_grasp_position_tolerance", 0.01)
         self.declare_parameter("post_grasp_orientation_tolerance_deg", 5.0)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
@@ -76,10 +76,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("allow_target_tomato_touch", True)
         self.declare_parameter("target_collision_id", "target_tomato")
         self.declare_parameter("use_right_rule_grasp_pose", True)
+        self.declare_parameter("use_side_spin_rule_grasp_pose", True)
+        self.declare_parameter("right_gripper_spin_deg", 0.0)
+        self.declare_parameter("left_gripper_spin_deg", 180.0)
+        self.declare_parameter("use_gripper_spin_search", True)
+        self.declare_parameter("gripper_spin_step_deg", 30.0)
+        self.declare_parameter("max_gripper_spin_candidates", 0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
         self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
+        self.declare_parameter("joint_state_set_parameters_service", "/home_joint_state_publisher/set_parameters")
         self.declare_parameter(
             "target_touch_links",
             [
@@ -106,6 +113,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.scene_param_client = self.create_client(
             SetParameters,
             str(self.get_parameter("tomato_scene_set_parameters_service").value),
+        )
+        self.joint_state_param_client = self.create_client(
+            SetParameters,
+            str(self.get_parameter("joint_state_set_parameters_service").value),
         )
         self.planning_scene_pub = self.create_publisher(PlanningScene, "planning_scene", 10)
         self.remove_target_client = self.create_client(
@@ -190,23 +201,24 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self.get_logger().error(f"No tomato entries matched side={self.side!r}.")
             return False
 
+        use_side_spin_rule_grasp = bool(self.get_parameter("use_side_spin_rule_grasp_pose").value)
         use_right_rule_grasp = bool(self.get_parameter("use_right_rule_grasp_pose").value)
-        relative_transform = None if use_right_rule_grasp else self._relative_grasp_transform()
+        relative_transform = None if (use_side_spin_rule_grasp or use_right_rule_grasp) else self._relative_grasp_transform()
         continue_on_failure = bool(self.get_parameter("continue_on_failure").value)
         results = []
 
         for rank, entry in enumerate(entries, start=1):
             object_id = self._entry_collision_id(entry)
-            use_rule_grasp = use_right_rule_grasp and str(entry["side"]) == "right"
+            use_rule_grasp = use_side_spin_rule_grasp or (use_right_rule_grasp and str(entry["side"]) == "right")
             self.get_logger().info(
-                f"Harvesting {'right rule' if use_rule_grasp else 'taught'} grasp target "
+                f"Harvesting {'side-spin rule' if use_rule_grasp else 'taught'} grasp target "
                 f"side={entry['side']} rank={rank}/{len(entries)} index={entry['index']} "
                 f"object_id={object_id} "
                 f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f})"
             )
             self._prepare_tomato_for_grasp(object_id)
             if use_rule_grasp:
-                success = self._try_right_rule_grasp(entry)
+                success = self._try_side_spin_rule_grasp(entry)
             else:
                 if relative_transform is None:
                     relative_transform = self._relative_grasp_transform()
@@ -241,34 +253,100 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(f"Harvested count: {success_count}/{len(entries)}")
         return bool(results) and success_count == len(entries)
 
-    def _try_right_rule_grasp(self, entry: dict[str, object]) -> bool:
+    def _try_side_spin_rule_grasp(self, entry: dict[str, object]) -> bool:
         tomato_transform = self._base_to_tomato_transform(entry)
         object_position = tomato_transform[:3, 3]
         tomato_rotation = tomato_transform[:3, :3]
-        approach_signs = [1.0, -1.0] if bool(self.get_parameter("try_both_approach_sides").value) else [1.0]
+        approach_signs = [self._tomato_y_back_approach_sign()]
 
-        for approach_sign in approach_signs:
-            candidate = self._tomato_rule_grasp_candidate(object_position, tomato_rotation, approach_sign)
-            target_pose = candidate["pose"]
-            self.get_logger().info(
-                "Right rule grasp candidate "
-                f"approach_sign={approach_sign:+.0f} "
-                f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
-                f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
-                f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
-                f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
-                f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
-                f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
-                f"blue_align_deg={candidate['blue_alignment_angle_deg']:.2f}"
-            )
-            rejection_reasons = self._right_rule_rejection_reasons(candidate)
-            if rejection_reasons:
-                self.get_logger().warn("Skipping right rule candidate because " + "; ".join(rejection_reasons))
-                continue
-            if self._plan_to_pose(target_pose) and self._verify_reached_pose(target_pose):
-                return True
+        for spin_index, gripper_spin_deg in enumerate(self._gripper_spin_candidates_for_entry(entry), start=1):
+            gripper_spin_rad = math.radians(gripper_spin_deg)
+            self._set_runtime_gripper_spin_deg(gripper_spin_deg)
+
+            for approach_sign in approach_signs:
+                candidate = self._tomato_rule_grasp_candidate(
+                    object_position,
+                    tomato_rotation,
+                    approach_sign,
+                    gripper_spin_rad,
+                )
+                target_pose = candidate["pose"]
+                self.get_logger().info(
+                    "Side-spin rule grasp candidate "
+                    f"side={entry['side']} "
+                    f"spin_candidate={spin_index} "
+                    f"planned_gripper_spin={gripper_spin_deg:.1f}deg "
+                    f"tomato_y_back_approach_sign={approach_sign:+.0f} "
+                    f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
+                    f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
+                    f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
+                    f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
+                    f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
+                    f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
+                    f"blue_align_deg={candidate['blue_alignment_angle_deg']:.2f}"
+                )
+                rejection_reasons = self._right_rule_rejection_reasons(candidate)
+                if rejection_reasons:
+                    self.get_logger().warn("Skipping side-spin rule candidate because " + "; ".join(rejection_reasons))
+                    continue
+                if self._plan_to_pose(target_pose) and self._verify_reached_pose(target_pose):
+                    return True
 
         return False
+
+    def _gripper_spin_deg_for_entry(self, entry: dict[str, object]) -> float:
+        if str(entry["side"]) == "left":
+            return float(self.get_parameter("left_gripper_spin_deg").value)
+        return float(self.get_parameter("right_gripper_spin_deg").value)
+
+    def _gripper_spin_candidates_for_entry(self, entry: dict[str, object]) -> list[float]:
+        preferred_spin_deg = self._normalize_angle_deg(self._gripper_spin_deg_for_entry(entry))
+        if not bool(self.get_parameter("use_gripper_spin_search").value):
+            return [preferred_spin_deg]
+
+        step_deg = abs(float(self.get_parameter("gripper_spin_step_deg").value))
+        if step_deg <= 0.0:
+            step_deg = 30.0
+        max_candidates = int(self.get_parameter("max_gripper_spin_candidates").value)
+        max_unique = max(1, int(math.ceil(360.0 / step_deg)))
+
+        candidates: list[float] = []
+        seen: set[int] = set()
+
+        def add(angle_deg: float) -> None:
+            normalized = self._normalize_angle_deg(angle_deg)
+            key = int(round(normalized * 1000.0))
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(normalized)
+
+        add(preferred_spin_deg)
+        for offset_index in range(1, max_unique + 1):
+            offset = step_deg * offset_index
+            add(preferred_spin_deg + offset)
+            add(preferred_spin_deg - offset)
+            if len(candidates) >= max_unique:
+                break
+
+        if max_candidates > 0:
+            candidates = candidates[:max_candidates]
+
+        self.get_logger().info(
+            "Gripper spin search candidates "
+            f"side={entry['side']} preferred={preferred_spin_deg:.1f}deg "
+            f"step={step_deg:.1f}deg count={len(candidates)}: "
+            + ", ".join(f"{angle:.1f}" for angle in candidates)
+        )
+        return candidates
+
+    def _normalize_angle_deg(self, angle_deg: float) -> float:
+        normalized = math.fmod(float(angle_deg), 360.0)
+        if normalized < 0.0:
+            normalized += 360.0
+        if math.isclose(normalized, 360.0, abs_tol=1e-9):
+            return 0.0
+        return normalized
 
     def _right_rule_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
         reasons: list[str] = []
@@ -424,9 +502,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
     def _base_suppressed_collision_ids(self) -> set[str]:
         if not bool(self.get_parameter("disable_tomato_collision_for_rule_test").value):
             return set()
-        if not bool(self.get_parameter("use_right_rule_grasp_pose").value):
+        if not (
+            bool(self.get_parameter("use_side_spin_rule_grasp_pose").value)
+            or bool(self.get_parameter("use_right_rule_grasp_pose").value)
+        ):
             return set()
-        if str(getattr(self, "side", "right")) not in {"right", "both"}:
+        if str(getattr(self, "side", "both")) not in {"left", "right", "both"}:
             return set()
         return self._all_tomato_collision_ids()
 
@@ -465,6 +546,30 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 )
                 success = False
         return success
+
+    def _set_runtime_gripper_spin_deg(self, gripper_spin_deg: float) -> None:
+        parameter = self._scene_double_parameter("gripper_z_rot_deg", gripper_spin_deg)
+        if not self.joint_state_param_client.wait_for_service(timeout_sec=3.0):
+            self.get_logger().warn(
+                "home_joint_state_publisher parameter service was not found; "
+                f"gripper_z_rot_deg={gripper_spin_deg:.1f} was not applied."
+            )
+            return
+
+        request = SetParameters.Request()
+        request.parameters = [parameter]
+        future = self.joint_state_param_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.results or not response.results[0].successful:
+            reason = ""
+            if response is not None and response.results:
+                reason = response.results[0].reason
+            self.get_logger().warn(
+                f"Could not update gripper_z_rot_deg={gripper_spin_deg:.1f}. {reason}".strip()
+            )
+            return
+        self.get_logger().info(f"Applied runtime gripper spin outside MoveIt plan: {gripper_spin_deg:.1f}deg")
 
     def _publish_collision_removals(self, object_ids: set[str]) -> None:
         if not object_ids:
