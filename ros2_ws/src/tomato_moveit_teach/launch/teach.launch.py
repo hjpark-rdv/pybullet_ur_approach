@@ -211,6 +211,12 @@ def launch_setup(context, *args, **kwargs):
     object_radius = float(LaunchConfiguration("object_radius").perform(context))
     tomato_z_spin_deg = float(LaunchConfiguration("tomato_z_spin_deg").perform(context))
     taught_tomato_z_spin_deg = float(LaunchConfiguration("taught_tomato_z_spin_deg").perform(context))
+    right_tomato_z_spin_offset_deg = float(
+        LaunchConfiguration("right_tomato_z_spin_offset_deg").perform(context)
+    )
+    left_tomato_z_spin_offset_deg = float(
+        LaunchConfiguration("left_tomato_z_spin_offset_deg").perform(context)
+    )
     output_path = str(Path(LaunchConfiguration("output_path").perform(context)).expanduser().resolve())
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
@@ -322,6 +328,8 @@ def launch_setup(context, *args, **kwargs):
                     "object_radius": object_radius,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
                     "taught_tomato_z_spin_deg": taught_tomato_z_spin_deg,
+                    "right_tomato_z_spin_offset_deg": right_tomato_z_spin_offset_deg,
+                    "left_tomato_z_spin_offset_deg": left_tomato_z_spin_offset_deg,
                     "show_target_tomato_only": show_target_tomato_only,
                     "show_other_tomatoes": not show_target_tomato_only,
                     "include_other_tomato_collision": not show_target_tomato_only,
@@ -389,6 +397,8 @@ def generate_launch_description():
             DeclareLaunchArgument("object_radius", default_value="0.036"),
             DeclareLaunchArgument("tomato_z_spin_deg", default_value="0.0"),
             DeclareLaunchArgument("taught_tomato_z_spin_deg", default_value="-40.0"),
+            DeclareLaunchArgument("right_tomato_z_spin_offset_deg", default_value="-30.0"),
+            DeclareLaunchArgument("left_tomato_z_spin_offset_deg", default_value="250.0"),
             DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),

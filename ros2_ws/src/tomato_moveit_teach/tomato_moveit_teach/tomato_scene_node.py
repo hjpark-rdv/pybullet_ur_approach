@@ -27,7 +27,8 @@ class TomatoSceneNode(Node):
         self.declare_parameter("object_radius", 0.036, numeric_descriptor)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
-        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0, numeric_descriptor)
+        self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0, numeric_descriptor)
         self.declare_parameter("show_target_tomato_only", False)
         self.declare_parameter("show_other_tomatoes", True)
         self.declare_parameter("publish_planning_scene", True)
@@ -54,6 +55,7 @@ class TomatoSceneNode(Node):
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
+        self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
         self.left_tomato_z_spin_offset_deg = float(self.get_parameter("left_tomato_z_spin_offset_deg").value)
         self.show_target_tomato_only = bool(self.get_parameter("show_target_tomato_only").value)
         self.show_other_tomatoes = bool(self.get_parameter("show_other_tomatoes").value)
@@ -101,6 +103,9 @@ class TomatoSceneNode(Node):
                 elif parameter.name == "taught_tomato_z_spin_deg":
                     self.taught_tomato_z_spin_deg = float(parameter.value)
                     layout_changed = True
+                elif parameter.name == "right_tomato_z_spin_offset_deg":
+                    self.right_tomato_z_spin_offset_deg = float(parameter.value)
+                    layout_changed = True
                 elif parameter.name == "left_tomato_z_spin_offset_deg":
                     self.left_tomato_z_spin_offset_deg = float(parameter.value)
                     layout_changed = True
@@ -138,6 +143,8 @@ class TomatoSceneNode(Node):
                 "Updated tomato scene layout: "
                 f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
                 f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
+                f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
+                f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
                 f"target_xyz=({self.object_position[0]:.4f}, "
                 f"{self.object_position[1]:.4f}, {self.object_position[2]:.4f})"
             )
@@ -163,21 +170,45 @@ class TomatoSceneNode(Node):
 
     def publish_scene(self) -> None:
         now = self.get_clock().now().to_msg()
+        transforms = [
+            self._tomato_transform(
+                now,
+                self.tomato_frame,
+                self.object_position,
+                self.base_stem_axis,
+                self.target_z_spin_deg,
+            ),
+            self._main_vine_transform(now),
+        ]
+        transforms.extend(
+            self._tomato_transform(
+                now,
+                f"tomato_{int(entry['index'])}_tf",
+                entry["position"],
+                entry["base_stem_axis"],
+                float(entry["z_spin_deg"]),
+            )
+            for entry in self.tomato_entries
+        )
+        self.tf_broadcaster.sendTransform(transforms)
+        self.marker_pub.publish(self._markers(now))
+
+    def _tomato_transform(self, stamp, child_frame_id: str, position, base_stem_axis, z_spin_deg) -> TransformStamped:
         transform = TransformStamped()
-        transform.header.stamp = now
+        transform.header.stamp = stamp
         transform.header.frame_id = self.base_frame
-        transform.child_frame_id = self.tomato_frame
-        transform.transform.translation.x = float(self.object_position[0])
-        transform.transform.translation.y = float(self.object_position[1])
-        transform.transform.translation.z = float(self.object_position[2])
-        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._tomato_frame_axes()
+        transform.child_frame_id = str(child_frame_id)
+        position = np.array(position, dtype=float)
+        transform.transform.translation.x = float(position[0])
+        transform.transform.translation.y = float(position[1])
+        transform.transform.translation.z = float(position[2])
+        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._spun_tomato_frame_axes_for(base_stem_axis, z_spin_deg)
         qx, qy, qz, qw = quaternion_from_matrix(np.column_stack((tomato_x_axis, tomato_y_axis, tomato_z_axis)))
         transform.transform.rotation.x = qx
         transform.transform.rotation.y = qy
         transform.transform.rotation.z = qz
         transform.transform.rotation.w = qw
-        self.tf_broadcaster.sendTransform([transform, self._main_vine_transform(now)])
-        self.marker_pub.publish(self._markers(now))
+        return transform
 
     def _main_vine_transform(self, stamp) -> TransformStamped:
         transform = TransformStamped()
@@ -802,6 +833,8 @@ class TomatoSceneNode(Node):
         z_spin_deg = self.taught_tomato_z_spin_deg
         if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
             z_spin_deg += self.left_tomato_z_spin_offset_deg
+        else:
+            z_spin_deg += self.right_tomato_z_spin_offset_deg
         return z_spin_deg
 
     def _point_on_segment_at_z(self, start, end, z_value):

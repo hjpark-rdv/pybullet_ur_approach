@@ -60,7 +60,7 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         super().__init__(node_name="moveit_right_tomato_pose_test")
         self.declare_parameter("reference_frame", "tomato_tf")
         self.declare_parameter("tool_frame", "grasp_tf")
-        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0)
         self.declare_parameter("side", "right")
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("use_current_tf", True)

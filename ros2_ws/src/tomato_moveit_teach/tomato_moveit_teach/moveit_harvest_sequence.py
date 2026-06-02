@@ -64,7 +64,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("use_taught_relative_grasp", True)
         self.declare_parameter("relative_translation", [0.009, -0.022, 0.0])
         self.declare_parameter("relative_rotation_xyzw", [-0.519, 0.484, 0.494, 0.502])
-        self.declare_parameter("left_tomato_z_spin_offset_deg", 90.0)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0)
         self.declare_parameter("side", "right")
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("max_tomatoes", 0)
@@ -131,6 +131,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         parameters = [
             self._scene_double_parameter("tomato_z_spin_deg", self.tomato_z_spin_deg),
             self._scene_double_parameter("taught_tomato_z_spin_deg", self.taught_tomato_z_spin_deg),
+            self._scene_double_parameter("right_tomato_z_spin_offset_deg", self.right_tomato_z_spin_offset_deg),
+            self._scene_double_parameter("left_tomato_z_spin_offset_deg", self.left_tomato_z_spin_offset_deg),
             self._scene_string_array_parameter("harvested_tomato_ids", set()),
             self._scene_string_array_parameter("suppressed_collision_ids", set()),
         ]
@@ -145,6 +147,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "Synchronized tomato_scene_node for this harvest run: "
             f"tomato_z_spin_deg={self.tomato_z_spin_deg:.1f}, "
             f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
+            f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
+            f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
             f"waiting {wait_sec:.1f}s for RViz/PlanningScene update"
         )
         deadline = time.monotonic() + max(wait_sec, 0.0)

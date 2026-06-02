@@ -40,6 +40,7 @@ class MoveItGraspPlanner(Node):
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
+        self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
         self.declare_parameter("position_tolerance", 0.008)
         self.declare_parameter("orientation_tolerance_deg", 14.0)
         self.declare_parameter("allowed_planning_time", 8.0)
@@ -61,6 +62,7 @@ class MoveItGraspPlanner(Node):
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
+        self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
@@ -414,6 +416,8 @@ class MoveItGraspPlanner(Node):
         z_spin_deg = self.taught_tomato_z_spin_deg
         if self._is_left_of_vine_from_robot(branch_start, tomato_pos):
             z_spin_deg += float(getattr(self, "left_tomato_z_spin_offset_deg", 0.0))
+        else:
+            z_spin_deg += float(getattr(self, "right_tomato_z_spin_offset_deg", 0.0))
         return z_spin_deg
 
     def _tomato_frame_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
