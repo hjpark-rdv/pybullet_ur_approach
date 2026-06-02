@@ -42,7 +42,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
         self.declare_parameter("position_tolerance", 0.008)
-        self.declare_parameter("orientation_tolerance_deg", 14.0)
+        self.declare_parameter("orientation_tolerance_deg", 3.0)
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
         self.declare_parameter("velocity_scale", 0.35)
@@ -50,6 +50,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("execute", False)
         self.declare_parameter("try_both_approach_sides", True)
         self.declare_parameter("target_tolerance", 0.008)
+        self.declare_parameter("rule_axis_tolerance_deg", 2.0)
         self.declare_parameter("blue_alignment_tolerance_deg", 12.0)
         self.declare_parameter("min_grasp_tf_z_above_center", 0.005)
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
@@ -200,6 +201,9 @@ class MoveItGraspPlanner(Node):
         return constraints
 
     def _candidate_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
+        if bool(candidate.get("rule_grasp", False)):
+            return self._rule_grasp_rejection_reasons(candidate)
+
         reasons: list[str] = []
         target_tolerance = float(self.get_parameter("target_tolerance").value)
         x_axis_tolerance = min(target_tolerance, self.object_radius * 0.15)
@@ -244,11 +248,54 @@ class MoveItGraspPlanner(Node):
             )
         return reasons
 
+    def _rule_grasp_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
+        reasons: list[str] = []
+        target_tolerance = float(self.get_parameter("target_tolerance").value)
+        axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
+        blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
+
+        if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
+            reasons.append(
+                f"rod is not parallel to tomato Z "
+                f"({candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
+            )
+        if float(candidate["gripper_tomato_y_parallel_angle_deg"]) > axis_tolerance:
+            reasons.append(
+                f"gripper is not parallel to tomato Y "
+                f"({candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
+            )
+        if float(candidate["blue_alignment_angle_deg"]) > blue_alignment_tolerance:
+            reasons.append(
+                f"blue finger is not facing the calyx "
+                f"({candidate['blue_alignment_angle_deg']:.2f}deg > {blue_alignment_tolerance:.2f}deg)"
+            )
+        if float(candidate["blue_contact_error"]) > target_tolerance:
+            reasons.append(
+                f"blue fingertip contact error is too large "
+                f"({candidate['blue_contact_error']:.4f} > {target_tolerance:.4f})"
+            )
+        if float(candidate["orange_contact_error"]) > target_tolerance:
+            reasons.append(
+                f"orange fingertip contact error is too large "
+                f"({candidate['orange_contact_error']:.4f} > {target_tolerance:.4f})"
+            )
+        return reasons
+
     def _target_pose_candidate(self, approach_sign: float) -> dict[str, object]:
         tomato_x, tomato_y, tomato_z = self._tomato_frame_axes()
         tomato_rotation = np.column_stack((tomato_x, tomato_y, tomato_z))
+        return self._tomato_rule_grasp_candidate(self.object_position, tomato_rotation, approach_sign)
+
+    def _tomato_rule_grasp_candidate(
+        self,
+        object_position: np.ndarray,
+        tomato_rotation: np.ndarray,
+        approach_sign: float,
+    ) -> dict[str, object]:
+        tomato_y = tomato_rotation[:, 1]
+        tomato_z = tomato_rotation[:, 2]
         gripper_x = -tomato_z
-        gripper_z = float(approach_sign) * tomato_x
+        gripper_z = float(approach_sign) * tomato_y
         gripper_y = np.cross(gripper_z, gripper_x)
         gripper_y /= np.linalg.norm(gripper_y)
         gripper_z = np.cross(gripper_x, gripper_y)
@@ -256,7 +303,8 @@ class MoveItGraspPlanner(Node):
         rotation = np.column_stack((gripper_x, gripper_y, gripper_z))
         qx, qy, qz, qw = quaternion_from_matrix(rotation)
 
-        target_position = self.object_position - gripper_z * (FINGERTIP_Z - GRASP_Z)
+        object_position = np.array(object_position, dtype=float)
+        target_position = object_position - gripper_z * (FINGERTIP_Z - GRASP_Z)
         pose = Pose()
         pose.position.x = float(target_position[0])
         pose.position.y = float(target_position[1])
@@ -266,9 +314,17 @@ class MoveItGraspPlanner(Node):
         pose.orientation.z = qz
         pose.orientation.w = qw
 
-        metrics = self._candidate_metrics(target_position, rotation, tomato_rotation)
+        metrics = self._candidate_metrics(target_position, rotation, tomato_rotation, object_position)
+        local_gripper_rotation = tomato_rotation.T @ rotation
+        rod_parallel = abs(float(np.dot(local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0]))))
+        gripper_y_parallel = abs(float(np.dot(local_gripper_rotation[:, 2], np.array([0.0, 1.0, 0.0]))))
+        rod_parallel = float(np.clip(rod_parallel, -1.0, 1.0))
+        gripper_y_parallel = float(np.clip(gripper_y_parallel, -1.0, 1.0))
         return {
             "pose": pose,
+            "rule_grasp": True,
+            "rod_tomato_z_parallel_angle_deg": float(math.degrees(math.acos(rod_parallel))),
+            "gripper_tomato_y_parallel_angle_deg": float(math.degrees(math.acos(gripper_y_parallel))),
             **metrics,
         }
 
@@ -277,20 +333,24 @@ class MoveItGraspPlanner(Node):
         grasp_tf_position: np.ndarray,
         gripper_rotation: np.ndarray,
         tomato_rotation: np.ndarray,
+        object_position: np.ndarray | None = None,
     ) -> dict[str, object]:
+        if object_position is None:
+            object_position = self.object_position
+        object_position = np.array(object_position, dtype=float)
         tool_tip_offset = np.array([0.0, 0.0, -GRASP_Z], dtype=float)
         tool_tip_position = grasp_tf_position + gripper_rotation @ tool_tip_offset
-        tool_tip_local = tomato_rotation.T @ (tool_tip_position - self.object_position)
+        tool_tip_local = tomato_rotation.T @ (tool_tip_position - object_position)
         tool_tip_target_local = np.array([tool_tip_local[0], 0.0, 0.0], dtype=float)
-        tool_tip_target_position = self.object_position + tomato_rotation @ tool_tip_target_local
+        tool_tip_target_position = object_position + tomato_rotation @ tool_tip_target_local
 
         blue_tip_offset, orange_tip_offset = self._grasp_tf_to_inner_fingertip_offsets()
         blue_tip_position = grasp_tf_position + gripper_rotation @ blue_tip_offset
         orange_tip_position = grasp_tf_position + gripper_rotation @ orange_tip_offset
 
         contact_half_span = self._tomato_contact_half_span()
-        blue_contact_target = self.object_position + tomato_rotation @ np.array([0.0, 0.0, contact_half_span])
-        orange_contact_target = self.object_position + tomato_rotation @ np.array([0.0, 0.0, -contact_half_span])
+        blue_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, contact_half_span])
+        orange_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, -contact_half_span])
         local_gripper_rotation = tomato_rotation.T @ gripper_rotation
         blue_alignment = float(np.dot(-local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0])))
         blue_alignment = float(np.clip(blue_alignment, -1.0, 1.0))
@@ -298,8 +358,8 @@ class MoveItGraspPlanner(Node):
         return {
             "tool_tip_position": tool_tip_position,
             "tool_tip_target_position": tool_tip_target_position,
-            "tool_tip_z_above_center": float(tool_tip_position[2] - self.object_position[2]),
-            "grasp_tf_z_above_center": float(grasp_tf_position[2] - self.object_position[2]),
+            "tool_tip_z_above_center": float(tool_tip_position[2] - object_position[2]),
+            "grasp_tf_z_above_center": float(grasp_tf_position[2] - object_position[2]),
             "tool_tip_target_error": float(np.linalg.norm(tool_tip_position - tool_tip_target_position)),
             "tool_tip_x_axis_offset": float(np.linalg.norm(tool_tip_local[1:])),
             "blue_contact_error": float(np.linalg.norm(blue_tip_position - blue_contact_target)),

@@ -69,12 +69,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", False)
-        self.declare_parameter("post_grasp_position_tolerance", 0.02)
-        self.declare_parameter("post_grasp_orientation_tolerance_deg", 20.0)
+        self.declare_parameter("post_grasp_position_tolerance", 0.01)
+        self.declare_parameter("post_grasp_orientation_tolerance_deg", 5.0)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
         self.declare_parameter("clear_target_tomato_collision", True)
         self.declare_parameter("allow_target_tomato_touch", True)
         self.declare_parameter("target_collision_id", "target_tomato")
+        self.declare_parameter("use_right_rule_grasp_pose", True)
+        self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
         self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
@@ -134,7 +136,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("right_tomato_z_spin_offset_deg", self.right_tomato_z_spin_offset_deg),
             self._scene_double_parameter("left_tomato_z_spin_offset_deg", self.left_tomato_z_spin_offset_deg),
             self._scene_string_array_parameter("harvested_tomato_ids", set()),
-            self._scene_string_array_parameter("suppressed_collision_ids", set()),
+            self._scene_string_array_parameter("suppressed_collision_ids", self._base_suppressed_collision_ids()),
         ]
         if not self._set_scene_parameters(parameters, timeout_sec=5.0):
             self.get_logger().warn(
@@ -188,23 +190,34 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self.get_logger().error(f"No tomato entries matched side={self.side!r}.")
             return False
 
-        relative_transform = self._relative_grasp_transform()
+        use_right_rule_grasp = bool(self.get_parameter("use_right_rule_grasp_pose").value)
+        relative_transform = None if use_right_rule_grasp else self._relative_grasp_transform()
         continue_on_failure = bool(self.get_parameter("continue_on_failure").value)
         results = []
 
         for rank, entry in enumerate(entries, start=1):
             object_id = self._entry_collision_id(entry)
-            target_pose = pose_from_matrix(self._base_to_tomato_transform(entry) @ relative_transform)
+            use_rule_grasp = use_right_rule_grasp and str(entry["side"]) == "right"
             self.get_logger().info(
-                "Harvesting taught grasp target "
+                f"Harvesting {'right rule' if use_rule_grasp else 'taught'} grasp target "
                 f"side={entry['side']} rank={rank}/{len(entries)} index={entry['index']} "
                 f"object_id={object_id} "
-                f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f}) "
-                f"grasp_xyz=({target_pose.position.x:.4f}, {target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+                f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f})"
             )
             self._prepare_tomato_for_grasp(object_id)
-            plan_success = self._plan_to_pose(target_pose)
-            success = plan_success and self._verify_reached_pose(target_pose)
+            if use_rule_grasp:
+                success = self._try_right_rule_grasp(entry)
+            else:
+                if relative_transform is None:
+                    relative_transform = self._relative_grasp_transform()
+                target_pose = pose_from_matrix(self._base_to_tomato_transform(entry) @ relative_transform)
+                self.get_logger().info(
+                    "Taught grasp target pose "
+                    f"grasp_xyz=({target_pose.position.x:.4f}, "
+                    f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+                )
+                plan_success = self._plan_to_pose(target_pose)
+                success = plan_success and self._verify_reached_pose(target_pose)
             results.append((entry, success))
             if success:
                 self.harvested_tomato_ids.add(object_id)
@@ -226,6 +239,68 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(f"Harvest sequence summary: {summary}")
         self.get_logger().info(f"Harvested count: {success_count}/{len(entries)}")
         return bool(results) and success_count == len(entries)
+
+    def _try_right_rule_grasp(self, entry: dict[str, object]) -> bool:
+        tomato_transform = self._base_to_tomato_transform(entry)
+        object_position = tomato_transform[:3, 3]
+        tomato_rotation = tomato_transform[:3, :3]
+        approach_signs = [1.0, -1.0] if bool(self.get_parameter("try_both_approach_sides").value) else [1.0]
+
+        for approach_sign in approach_signs:
+            candidate = self._tomato_rule_grasp_candidate(object_position, tomato_rotation, approach_sign)
+            target_pose = candidate["pose"]
+            self.get_logger().info(
+                "Right rule grasp candidate "
+                f"approach_sign={approach_sign:+.0f} "
+                f"grasp_xyz=({target_pose.position.x:.4f}, "
+                f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
+                f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
+                f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
+                f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
+                f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
+                f"blue_align_deg={candidate['blue_alignment_angle_deg']:.2f}"
+            )
+            rejection_reasons = self._right_rule_rejection_reasons(candidate)
+            if rejection_reasons:
+                self.get_logger().warn("Skipping right rule candidate because " + "; ".join(rejection_reasons))
+                continue
+            if self._plan_to_pose(target_pose) and self._verify_reached_pose(target_pose):
+                return True
+
+        return False
+
+    def _right_rule_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
+        reasons: list[str] = []
+        target_tolerance = float(self.get_parameter("target_tolerance").value)
+        axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
+        blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
+
+        if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
+            reasons.append(
+                f"rod is not parallel to tomato Z "
+                f"({candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
+            )
+        if float(candidate["gripper_tomato_y_parallel_angle_deg"]) > axis_tolerance:
+            reasons.append(
+                f"gripper is not parallel to tomato Y "
+                f"({candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
+            )
+        if float(candidate["blue_alignment_angle_deg"]) > blue_alignment_tolerance:
+            reasons.append(
+                f"blue finger is not facing the calyx "
+                f"({candidate['blue_alignment_angle_deg']:.2f}deg > {blue_alignment_tolerance:.2f}deg)"
+            )
+        if float(candidate["blue_contact_error"]) > target_tolerance:
+            reasons.append(
+                f"blue fingertip contact error is too large "
+                f"({candidate['blue_contact_error']:.4f} > {target_tolerance:.4f})"
+            )
+        if float(candidate["orange_contact_error"]) > target_tolerance:
+            reasons.append(
+                f"orange fingertip contact error is too large "
+                f"({candidate['orange_contact_error']:.4f} > {target_tolerance:.4f})"
+            )
+        return reasons
 
     def _approach_to_grasp(self) -> dict[str, object] | None:
         self.get_logger().info("Waiting for MoveIt move_group action server...")
@@ -330,7 +405,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return True
 
     def _prepare_tomato_for_grasp(self, object_id: str) -> None:
-        suppressed = set(self.harvested_tomato_ids)
+        suppressed = self._base_suppressed_collision_ids() | set(self.harvested_tomato_ids)
         suppressed.add(object_id)
         self._set_scene_string_array("suppressed_collision_ids", suppressed)
         self._publish_collision_removals(suppressed)
@@ -341,8 +416,26 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _sync_scene_tomato_lists(self, harvested: set[str]) -> None:
         self._set_scene_string_array("harvested_tomato_ids", harvested)
-        self._set_scene_string_array("suppressed_collision_ids", harvested)
-        self._publish_collision_removals(harvested)
+        suppressed = self._base_suppressed_collision_ids() | set(harvested)
+        self._set_scene_string_array("suppressed_collision_ids", suppressed)
+        self._publish_collision_removals(suppressed)
+
+    def _base_suppressed_collision_ids(self) -> set[str]:
+        if not bool(self.get_parameter("disable_tomato_collision_for_rule_test").value):
+            return set()
+        if not bool(self.get_parameter("use_right_rule_grasp_pose").value):
+            return set()
+        if str(getattr(self, "side", "right")) not in {"right", "both"}:
+            return set()
+        return self._all_tomato_collision_ids()
+
+    def _all_tomato_collision_ids(self) -> set[str]:
+        ids = {"target_tomato"}
+        for entry in self._tomato_layout_entries():
+            if bool(entry["target"]):
+                continue
+            ids.add(f"other_tomato_{int(entry['index'])}")
+        return ids
 
     def _set_scene_string_array(self, name: str, values: set[str]) -> None:
         parameter = self._scene_string_array_parameter(name, values)
