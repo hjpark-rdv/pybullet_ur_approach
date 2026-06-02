@@ -2,12 +2,14 @@ import math
 
 import numpy as np
 import rclpy
+from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Pose
 from rcl_interfaces.msg import ParameterDescriptor
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     BoundingVolume,
     Constraints,
+    JointConstraint,
     MoveItErrorCodes,
     OrientationConstraint,
     PositionConstraint,
@@ -33,6 +35,7 @@ class MoveItGraspPlanner(Node):
         super().__init__(node_name)
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("move_group_action", "/move_action")
+        self.declare_parameter("trajectory_controller_action", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("group_name", "ur5_harvest")
         self.declare_parameter("target_link", "tool_tip_link")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
@@ -61,6 +64,18 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("tool_tilt_y_deg", -45.0)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
+        self.declare_parameter("use_trajectory_naturalness_filter", True)
+        self.declare_parameter("max_trajectory_waypoint_jump_deg", 90.0)
+        self.declare_parameter("max_trajectory_joint_path_deg", 240.0)
+        self.declare_parameter("max_trajectory_total_path_deg", 620.0)
+        self.declare_parameter("max_trajectory_start_goal_joint_delta_deg", 170.0)
+        self.declare_parameter("max_shoulder_pan_path_deg", 130.0)
+        self.declare_parameter("max_wrist_path_deg", 220.0)
+        self.declare_parameter("trajectory_total_motion_weight", 1.0)
+        self.declare_parameter("trajectory_max_joint_motion_weight", 2.0)
+        self.declare_parameter("trajectory_max_waypoint_jump_weight", 4.0)
+        self.declare_parameter("trajectory_start_goal_motion_weight", 1.0)
+        self.declare_parameter("trajectory_planning_time_weight", 0.05)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.group_name = str(self.get_parameter("group_name").value)
@@ -92,6 +107,11 @@ class MoveItGraspPlanner(Node):
         self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
 
         self.client = ActionClient(self, MoveGroup, str(self.get_parameter("move_group_action").value))
+        self.trajectory_client = ActionClient(
+            self,
+            FollowJointTrajectory,
+            str(self.get_parameter("trajectory_controller_action").value),
+        )
 
     def _tomato_y_back_approach_sign(self) -> float:
         return 1.0 if float(self.get_parameter("tomato_y_back_approach_sign").value) >= 0.0 else -1.0
@@ -132,6 +152,38 @@ class MoveItGraspPlanner(Node):
         return False
 
     def _plan_to_pose(self, target_pose: Pose) -> bool:
+        return bool(self._move_group_to_pose(target_pose)["success"])
+
+    def _move_group_to_pose(self, target_pose: Pose, plan_only: bool | None = None) -> dict[str, object]:
+        return self._move_group_to_constraints(self._pose_constraint(target_pose), plan_only, "pose")
+
+    def _move_group_to_joint_positions(
+        self,
+        joint_positions: dict[str, float],
+        tolerance: float = 0.01,
+        plan_only: bool | None = None,
+    ) -> dict[str, object]:
+        constraints = Constraints()
+        constraints.name = "joint_goal"
+        for joint_name, joint_position in joint_positions.items():
+            joint_constraint = JointConstraint()
+            joint_constraint.joint_name = str(joint_name)
+            joint_constraint.position = float(joint_position)
+            joint_constraint.tolerance_above = float(tolerance)
+            joint_constraint.tolerance_below = float(tolerance)
+            joint_constraint.weight = 1.0
+            constraints.joint_constraints.append(joint_constraint)
+        return self._move_group_to_constraints(constraints, plan_only, "joint")
+
+    def _move_group_to_constraints(
+        self,
+        constraints: Constraints,
+        plan_only: bool | None = None,
+        goal_label: str = "target",
+    ) -> dict[str, object]:
+        if plan_only is None:
+            plan_only = not self.execute
+
         goal = MoveGroup.Goal()
         goal.request.group_name = self.group_name
         goal.request.pipeline_id = "ompl"
@@ -148,9 +200,9 @@ class MoveItGraspPlanner(Node):
         goal.request.workspace_parameters.max_corner.x = 1.0
         goal.request.workspace_parameters.max_corner.y = 1.0
         goal.request.workspace_parameters.max_corner.z = 1.3
-        goal.request.goal_constraints.append(self._pose_constraint(target_pose))
+        goal.request.goal_constraints.append(constraints)
 
-        goal.planning_options.plan_only = not self.execute
+        goal.planning_options.plan_only = bool(plan_only)
         goal.planning_options.replan = True
         goal.planning_options.replan_attempts = 2
         goal.planning_options.replan_delay = 0.2
@@ -160,25 +212,203 @@ class MoveItGraspPlanner(Node):
         goal_handle = future.result()
         if goal_handle is None or not goal_handle.accepted:
             self.get_logger().error("MoveIt rejected the planning goal.")
-            return False
+            return {"success": False, "error_code": None, "trajectory": None, "planning_time": 0.0}
 
         result_future = goal_handle.get_result_async()
         rclpy.spin_until_future_complete(self, result_future)
         action_result = result_future.result()
         if action_result is None:
             self.get_logger().error("MoveIt returned no result.")
-            return False
+            return {"success": False, "error_code": None, "trajectory": None, "planning_time": 0.0}
 
         result = action_result.result
-        trajectory = result.executed_trajectory if self.execute else result.planned_trajectory
+        trajectory = result.planned_trajectory if plan_only else result.executed_trajectory
+        if not trajectory.joint_trajectory.points and result.planned_trajectory.joint_trajectory.points:
+            trajectory = result.planned_trajectory
         point_count = len(trajectory.joint_trajectory.points)
         joint_names = ", ".join(trajectory.joint_trajectory.joint_names)
         success = result.error_code.val == MoveItErrorCodes.SUCCESS
         self.get_logger().info(
             f"MoveIt result success={success} error_code={result.error_code.val} "
-            f"planning_time={result.planning_time:.3f}s points={point_count} joints=[{joint_names}]"
+            f"goal={goal_label} plan_only={bool(plan_only)} planning_time={result.planning_time:.3f}s "
+            f"points={point_count} joints=[{joint_names}]"
+        )
+        return {
+            "success": success,
+            "error_code": result.error_code.val,
+            "trajectory": trajectory,
+            "planning_time": float(result.planning_time),
+            "point_count": point_count,
+            "joint_names": list(trajectory.joint_trajectory.joint_names),
+        }
+
+    def _execute_joint_trajectory(self, trajectory) -> bool:
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            self.get_logger().error("Cannot execute an empty trajectory.")
+            return False
+        if not self.trajectory_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().error("FollowJointTrajectory action server was not found.")
+            return False
+
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory.joint_trajectory
+        future = self.trajectory_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future)
+        goal_handle = future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            self.get_logger().error("Trajectory controller rejected the selected trajectory.")
+            return False
+
+        result_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future)
+        action_result = result_future.result()
+        if action_result is None:
+            self.get_logger().error("Trajectory controller returned no result.")
+            return False
+        result = action_result.result
+        success = result.error_code == FollowJointTrajectory.Result.SUCCESSFUL
+        self.get_logger().info(
+            f"Trajectory execution success={success} error_code={result.error_code} "
+            f"message={result.error_string!r}"
         )
         return success
+
+    def _trajectory_naturalness_metrics(self, trajectory, planning_time: float = 0.0) -> dict[str, object]:
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        points = list(trajectory.joint_trajectory.points)
+        if not joint_names or not points:
+            return {
+                "valid": False,
+                "reason": "empty trajectory",
+                "joint_names": joint_names,
+                "point_count": len(points),
+                "score": float("inf"),
+            }
+
+        positions = []
+        for point in points:
+            if len(point.positions) != len(joint_names):
+                continue
+            positions.append([float(value) for value in point.positions])
+        if not positions:
+            return {
+                "valid": False,
+                "reason": "trajectory has no complete position points",
+                "joint_names": joint_names,
+                "point_count": len(points),
+                "score": float("inf"),
+            }
+
+        position_array = np.array(positions, dtype=float)
+        step_deltas = np.diff(position_array, axis=0) if len(position_array) > 1 else np.zeros((0, len(joint_names)))
+        abs_steps = np.abs(step_deltas)
+        joint_path_motion = np.sum(abs_steps, axis=0) if len(abs_steps) else np.zeros(len(joint_names))
+        start_goal_delta = np.abs(position_array[-1] - position_array[0])
+        total_path_motion = float(np.sum(joint_path_motion))
+        max_joint_path_motion = float(np.max(joint_path_motion)) if len(joint_path_motion) else 0.0
+        max_waypoint_jump = float(np.max(abs_steps)) if len(abs_steps) else 0.0
+        max_start_goal_delta = float(np.max(start_goal_delta)) if len(start_goal_delta) else 0.0
+
+        path_by_joint = {name: float(value) for name, value in zip(joint_names, joint_path_motion)}
+        start_goal_by_joint = {name: float(value) for name, value in zip(joint_names, start_goal_delta)}
+        score = (
+            float(self.get_parameter("trajectory_total_motion_weight").value) * total_path_motion
+            + float(self.get_parameter("trajectory_max_joint_motion_weight").value) * max_joint_path_motion
+            + float(self.get_parameter("trajectory_max_waypoint_jump_weight").value) * max_waypoint_jump
+            + float(self.get_parameter("trajectory_start_goal_motion_weight").value) * max_start_goal_delta
+            + float(self.get_parameter("trajectory_planning_time_weight").value) * float(planning_time)
+        )
+        return {
+            "valid": True,
+            "joint_names": joint_names,
+            "point_count": len(points),
+            "score": float(score),
+            "planning_time": float(planning_time),
+            "total_path_motion": total_path_motion,
+            "max_joint_path_motion": max_joint_path_motion,
+            "max_waypoint_jump": max_waypoint_jump,
+            "max_start_goal_delta": max_start_goal_delta,
+            "path_by_joint": path_by_joint,
+            "start_goal_by_joint": start_goal_by_joint,
+        }
+
+    def _trajectory_naturalness_rejection_reasons(self, metrics: dict[str, object]) -> list[str]:
+        if not bool(metrics.get("valid", False)):
+            return [str(metrics.get("reason", "invalid trajectory"))]
+        if not bool(self.get_parameter("use_trajectory_naturalness_filter").value):
+            return []
+
+        reasons: list[str] = []
+        max_jump = math.radians(float(self.get_parameter("max_trajectory_waypoint_jump_deg").value))
+        max_joint_path = math.radians(float(self.get_parameter("max_trajectory_joint_path_deg").value))
+        max_total_path = math.radians(float(self.get_parameter("max_trajectory_total_path_deg").value))
+        max_start_goal = math.radians(float(self.get_parameter("max_trajectory_start_goal_joint_delta_deg").value))
+        max_shoulder_pan = math.radians(float(self.get_parameter("max_shoulder_pan_path_deg").value))
+        max_wrist_path = math.radians(float(self.get_parameter("max_wrist_path_deg").value))
+
+        if float(metrics["max_waypoint_jump"]) > max_jump:
+            reasons.append(
+                "waypoint joint jump is too large "
+                f"({math.degrees(float(metrics['max_waypoint_jump'])):.1f}deg > {math.degrees(max_jump):.1f}deg)"
+            )
+        if float(metrics["max_joint_path_motion"]) > max_joint_path:
+            reasons.append(
+                "single joint path motion is too large "
+                f"({math.degrees(float(metrics['max_joint_path_motion'])):.1f}deg > "
+                f"{math.degrees(max_joint_path):.1f}deg)"
+            )
+        if float(metrics["total_path_motion"]) > max_total_path:
+            reasons.append(
+                "total joint path motion is too large "
+                f"({math.degrees(float(metrics['total_path_motion'])):.1f}deg > "
+                f"{math.degrees(max_total_path):.1f}deg)"
+            )
+        if float(metrics["max_start_goal_delta"]) > max_start_goal:
+            reasons.append(
+                "start-goal joint delta is too large "
+                f"({math.degrees(float(metrics['max_start_goal_delta'])):.1f}deg > "
+                f"{math.degrees(max_start_goal):.1f}deg)"
+            )
+
+        path_by_joint = metrics.get("path_by_joint", {})
+        if isinstance(path_by_joint, dict):
+            shoulder_pan_path = float(path_by_joint.get("shoulder_pan_joint", 0.0))
+            if shoulder_pan_path > max_shoulder_pan:
+                reasons.append(
+                    "shoulder_pan path motion is too large "
+                    f"({math.degrees(shoulder_pan_path):.1f}deg > {math.degrees(max_shoulder_pan):.1f}deg)"
+                )
+            for joint_name in ("wrist_1_joint", "wrist_2_joint", "wrist_3_joint"):
+                wrist_path = float(path_by_joint.get(joint_name, 0.0))
+                if wrist_path > max_wrist_path:
+                    reasons.append(
+                        f"{joint_name} path motion is too large "
+                        f"({math.degrees(wrist_path):.1f}deg > {math.degrees(max_wrist_path):.1f}deg)"
+                    )
+        return reasons
+
+    def _trajectory_naturalness_summary(self, metrics: dict[str, object]) -> str:
+        if not bool(metrics.get("valid", False)):
+            return str(metrics.get("reason", "invalid trajectory"))
+        path_by_joint = metrics.get("path_by_joint", {})
+        shoulder = 0.0
+        wrist_max = 0.0
+        if isinstance(path_by_joint, dict):
+            shoulder = math.degrees(float(path_by_joint.get("shoulder_pan_joint", 0.0)))
+            wrist_max = max(
+                math.degrees(float(path_by_joint.get(joint_name, 0.0)))
+                for joint_name in ("wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
+            )
+        return (
+            f"score={float(metrics['score']):.3f} "
+            f"points={int(metrics['point_count'])} "
+            f"total_path={math.degrees(float(metrics['total_path_motion'])):.1f}deg "
+            f"max_joint_path={math.degrees(float(metrics['max_joint_path_motion'])):.1f}deg "
+            f"max_jump={math.degrees(float(metrics['max_waypoint_jump'])):.1f}deg "
+            f"start_goal_max={math.degrees(float(metrics['max_start_goal_delta'])):.1f}deg "
+            f"shoulder_pan_path={shoulder:.1f}deg "
+            f"wrist_max_path={wrist_max:.1f}deg"
+        )
 
     def _feedback(self, feedback_msg) -> None:
         state = getattr(feedback_msg.feedback, "state", "")

@@ -36,6 +36,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("include_target_tomato_collision", False)
         self.declare_parameter("include_target_branch_collision", False)
         self.declare_parameter("include_ground_collision", True)
+        self.declare_parameter("include_ceiling_collision", True)
+        self.declare_parameter("ceiling_z", 0.80, numeric_descriptor)
+        self.declare_parameter("ceiling_thickness", 0.040, numeric_descriptor)
+        self.declare_parameter("ceiling_width", 1.60, numeric_descriptor)
+        self.declare_parameter("ceiling_depth", 1.60, numeric_descriptor)
         self.declare_parameter("include_rear_wall_collision", True)
         self.declare_parameter("rear_wall_distance", 0.10, numeric_descriptor)
         self.declare_parameter("rear_wall_thickness", 0.035, numeric_descriptor)
@@ -74,6 +79,11 @@ class TomatoSceneNode(Node):
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
+        self.include_ceiling_collision = bool(self.get_parameter("include_ceiling_collision").value)
+        self.ceiling_z = float(self.get_parameter("ceiling_z").value)
+        self.ceiling_thickness = float(self.get_parameter("ceiling_thickness").value)
+        self.ceiling_width = float(self.get_parameter("ceiling_width").value)
+        self.ceiling_depth = float(self.get_parameter("ceiling_depth").value)
         self.include_rear_wall_collision = bool(self.get_parameter("include_rear_wall_collision").value)
         self.rear_wall_distance = float(self.get_parameter("rear_wall_distance").value)
         self.rear_wall_thickness = float(self.get_parameter("rear_wall_thickness").value)
@@ -146,6 +156,21 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "include_ground_collision":
                     self.include_ground_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_ceiling_collision":
+                    self.include_ceiling_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "ceiling_z":
+                    self.ceiling_z = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "ceiling_thickness":
+                    self.ceiling_thickness = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "ceiling_width":
+                    self.ceiling_width = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "ceiling_depth":
+                    self.ceiling_depth = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "include_rear_wall_collision":
                     self.include_rear_wall_collision = bool(parameter.value)
@@ -359,6 +384,9 @@ class TomatoSceneNode(Node):
             objects.extend(self._other_tomato_collision_objects())
         if self.include_ground_collision:
             objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.019], [1.6, 1.6, 0.030]))
+        if self.include_ceiling_collision:
+            ceiling_position, ceiling_size = self._ceiling_pose_and_size()
+            objects.append(self._box_collision_object("ceiling_guard", ceiling_position, ceiling_size))
         if self.include_rear_wall_collision:
             wall_position, wall_size, wall_orientation = self._rear_wall_pose_and_size()
             objects.append(
@@ -483,6 +511,7 @@ class TomatoSceneNode(Node):
             self._append_target_only_markers(markers, stamp)
             self._append_rear_wall_marker(markers, stamp)
             self._append_robot_rear_wall_marker(markers, stamp)
+            self._append_ceiling_marker(markers, stamp)
             return markers
 
         markers.markers.append(
@@ -490,6 +519,7 @@ class TomatoSceneNode(Node):
         )
         self._append_rear_wall_marker(markers, stamp)
         self._append_robot_rear_wall_marker(markers, stamp)
+        self._append_ceiling_marker(markers, stamp)
 
         target_harvested = self.target_harvested or "target_tomato" in self._harvested_tomato_ids()
         if target_harvested:
@@ -696,6 +726,40 @@ class TomatoSceneNode(Node):
         marker.color.g = 0.55
         marker.color.b = 0.95
         marker.color.a = 0.24
+        markers.markers.append(marker)
+
+    def _ceiling_pose_and_size(self) -> tuple[np.ndarray, list[float]]:
+        ceiling_position = np.array(
+            [0.0, 0.0, self.ceiling_z + self.ceiling_thickness * 0.5],
+            dtype=float,
+        )
+        ceiling_size = [
+            float(self.ceiling_width),
+            float(self.ceiling_depth),
+            float(self.ceiling_thickness),
+        ]
+        return ceiling_position, ceiling_size
+
+    def _append_ceiling_marker(self, markers: MarkerArray, stamp) -> None:
+        if not self.include_ceiling_collision:
+            markers.markers.append(self._delete_marker(0, stamp, "ceiling_guard"))
+            return
+        ceiling_position, ceiling_size = self._ceiling_pose_and_size()
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = "ceiling_guard"
+        marker.id = 0
+        marker.type = Marker.CUBE
+        marker.action = Marker.ADD
+        marker.pose = self._pose(ceiling_position)
+        marker.scale.x = ceiling_size[0]
+        marker.scale.y = ceiling_size[1]
+        marker.scale.z = ceiling_size[2]
+        marker.color.r = 0.95
+        marker.color.g = 0.78
+        marker.color.b = 0.12
+        marker.color.a = 0.20
         markers.markers.append(marker)
 
     def _main_vine_points(self):

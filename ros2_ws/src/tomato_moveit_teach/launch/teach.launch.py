@@ -232,6 +232,15 @@ def launch_setup(context, *args, **kwargs):
         "true",
         "yes",
     }
+    include_ceiling_collision = LaunchConfiguration("include_ceiling_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    ceiling_z = float(LaunchConfiguration("ceiling_z").perform(context))
+    ceiling_thickness = float(LaunchConfiguration("ceiling_thickness").perform(context))
+    ceiling_width = float(LaunchConfiguration("ceiling_width").perform(context))
+    ceiling_depth = float(LaunchConfiguration("ceiling_depth").perform(context))
     include_rear_wall_collision = LaunchConfiguration("include_rear_wall_collision").perform(context).lower() in {
         "1",
         "true",
@@ -358,6 +367,11 @@ def launch_setup(context, *args, **kwargs):
                     "show_other_tomatoes": not show_target_tomato_only,
                     "include_other_tomato_collision": not show_target_tomato_only,
                     "include_ground_collision": include_ground_collision,
+                    "include_ceiling_collision": include_ceiling_collision,
+                    "ceiling_z": ceiling_z,
+                    "ceiling_thickness": ceiling_thickness,
+                    "ceiling_width": ceiling_width,
+                    "ceiling_depth": ceiling_depth,
                     "include_rear_wall_collision": include_rear_wall_collision,
                     "rear_wall_distance": rear_wall_distance,
                     "rear_wall_thickness": rear_wall_thickness,
@@ -442,6 +456,11 @@ def generate_launch_description():
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
+            DeclareLaunchArgument("include_ceiling_collision", default_value="true"),
+            DeclareLaunchArgument("ceiling_z", default_value="0.80"),
+            DeclareLaunchArgument("ceiling_thickness", default_value="0.040"),
+            DeclareLaunchArgument("ceiling_width", default_value="1.60"),
+            DeclareLaunchArgument("ceiling_depth", default_value="1.60"),
             DeclareLaunchArgument("include_rear_wall_collision", default_value="true"),
             DeclareLaunchArgument("rear_wall_distance", default_value="0.10"),
             DeclareLaunchArgument("rear_wall_thickness", default_value="0.035"),
