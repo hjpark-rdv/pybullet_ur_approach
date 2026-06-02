@@ -36,6 +36,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("include_target_tomato_collision", False)
         self.declare_parameter("include_target_branch_collision", False)
         self.declare_parameter("include_ground_collision", True)
+        self.declare_parameter("include_rear_wall_collision", True)
+        self.declare_parameter("rear_wall_distance", 0.10, numeric_descriptor)
+        self.declare_parameter("rear_wall_thickness", 0.035, numeric_descriptor)
+        self.declare_parameter("rear_wall_width", 0.75, numeric_descriptor)
+        self.declare_parameter("rear_wall_height", 1.10, numeric_descriptor)
         self.declare_parameter(
             "suppressed_collision_ids",
             [""],
@@ -64,6 +69,11 @@ class TomatoSceneNode(Node):
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
+        self.include_rear_wall_collision = bool(self.get_parameter("include_rear_wall_collision").value)
+        self.rear_wall_distance = float(self.get_parameter("rear_wall_distance").value)
+        self.rear_wall_thickness = float(self.get_parameter("rear_wall_thickness").value)
+        self.rear_wall_width = float(self.get_parameter("rear_wall_width").value)
+        self.rear_wall_height = float(self.get_parameter("rear_wall_height").value)
         self._recompute_layout()
         self._planning_scene_applied = False
         self.target_harvested = False
@@ -126,6 +136,21 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "include_ground_collision":
                     self.include_ground_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_rear_wall_collision":
+                    self.include_rear_wall_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rear_wall_distance":
+                    self.rear_wall_distance = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rear_wall_thickness":
+                    self.rear_wall_thickness = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rear_wall_width":
+                    self.rear_wall_width = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rear_wall_height":
+                    self.rear_wall_height = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "harvested_tomato_ids":
                     next_harvested = {str(object_id) for object_id in parameter.value if str(object_id)}
@@ -309,6 +334,16 @@ class TomatoSceneNode(Node):
             objects.extend(self._other_tomato_collision_objects())
         if self.include_ground_collision:
             objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.019], [1.6, 1.6, 0.030]))
+        if self.include_rear_wall_collision:
+            wall_position, wall_size, wall_orientation = self._rear_wall_pose_and_size()
+            objects.append(
+                self._box_collision_object(
+                    "tomato_rear_guard_wall",
+                    wall_position,
+                    wall_size,
+                    wall_orientation,
+                )
+            )
         for object_id in sorted(harvested):
             objects.append(self._remove_collision_object(object_id))
         for object_id in sorted(suppressed):
@@ -373,7 +408,7 @@ class TomatoSceneNode(Node):
         obj.operation = CollisionObject.REMOVE
         return obj
 
-    def _box_collision_object(self, object_id: str, position, size) -> CollisionObject:
+    def _box_collision_object(self, object_id: str, position, size, orientation=None) -> CollisionObject:
         obj = CollisionObject()
         obj.header.frame_id = self.base_frame
         obj.id = object_id
@@ -381,7 +416,7 @@ class TomatoSceneNode(Node):
         primitive.type = SolidPrimitive.BOX
         primitive.dimensions = [float(value) for value in size]
         obj.primitives.append(primitive)
-        obj.primitive_poses.append(self._pose(position))
+        obj.primitive_poses.append(self._pose(position, orientation))
         obj.operation = CollisionObject.ADD
         return obj
 
@@ -418,11 +453,13 @@ class TomatoSceneNode(Node):
         markers = MarkerArray()
         if self.show_target_tomato_only:
             self._append_target_only_markers(markers, stamp)
+            self._append_rear_wall_marker(markers, stamp)
             return markers
 
         markers.markers.append(
             self._cylinder_marker(2, stamp, "main_vine", self.main_start, self.main_end, self.object_radius * 0.15)
         )
+        self._append_rear_wall_marker(markers, stamp)
 
         target_harvested = self.target_harvested or "target_tomato" in self._harvested_tomato_ids()
         if target_harvested:
@@ -543,6 +580,59 @@ class TomatoSceneNode(Node):
         marker.id = marker_id
         marker.action = Marker.DELETE
         return marker
+
+    def _rear_wall_pose_and_size(self) -> tuple[np.ndarray, list[float], tuple[float, float, float, float]]:
+        points = [np.array(entry["position"], dtype=float) for entry in self.tomato_entries]
+        points.extend([np.array(self.main_start, dtype=float), np.array(self.main_end, dtype=float)])
+        points_array = np.array(points, dtype=float)
+        crop_center_xy = np.mean(points_array[:, :2], axis=0)
+        rear_normal_xy = crop_center_xy.copy()
+        normal_norm = float(np.linalg.norm(rear_normal_xy))
+        if normal_norm < 1e-6:
+            rear_normal_xy = np.array([1.0, 0.0], dtype=float)
+        else:
+            rear_normal_xy /= normal_norm
+        tangent_xy = np.array([-rear_normal_xy[1], rear_normal_xy[0]], dtype=float)
+
+        projections = points_array[:, :2] @ rear_normal_xy
+        tangent_projections = points_array[:, :2] @ tangent_xy
+        wall_projection = float(np.max(projections) + self.rear_wall_distance + self.rear_wall_thickness * 0.5)
+        tangent_projection = float(np.mean(tangent_projections))
+        wall_xy = rear_normal_xy * wall_projection + tangent_xy * tangent_projection
+
+        wall_position = np.array([wall_xy[0], wall_xy[1], self.rear_wall_height * 0.5 - 0.05], dtype=float)
+        wall_size = [
+            float(self.rear_wall_thickness),
+            float(self.rear_wall_width),
+            float(self.rear_wall_height),
+        ]
+        wall_x = np.array([rear_normal_xy[0], rear_normal_xy[1], 0.0], dtype=float)
+        wall_y = np.array([tangent_xy[0], tangent_xy[1], 0.0], dtype=float)
+        wall_z = np.array([0.0, 0.0, 1.0], dtype=float)
+        wall_orientation = quaternion_from_matrix(np.column_stack((wall_x, wall_y, wall_z)))
+        return wall_position, wall_size, wall_orientation
+
+    def _append_rear_wall_marker(self, markers: MarkerArray, stamp) -> None:
+        if not self.include_rear_wall_collision:
+            markers.markers.append(self._delete_marker(0, stamp, "tomato_rear_guard_wall"))
+            return
+        wall_position, wall_size, wall_orientation = self._rear_wall_pose_and_size()
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = "tomato_rear_guard_wall"
+        marker.id = 0
+        marker.type = Marker.CUBE
+        marker.action = Marker.ADD
+        marker.pose = self._pose(wall_position, wall_orientation)
+        marker.scale.x = wall_size[0]
+        marker.scale.y = wall_size[1]
+        marker.scale.z = wall_size[2]
+        marker.color.r = 0.42
+        marker.color.g = 0.02
+        marker.color.b = 0.95
+        marker.color.a = 0.26
+        markers.markers.append(marker)
 
     def _main_vine_points(self):
         main_start = self.base_object_position + np.array(

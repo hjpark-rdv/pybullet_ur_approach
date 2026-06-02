@@ -81,6 +81,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("left_gripper_spin_deg", 180.0)
         self.declare_parameter("use_gripper_spin_search", True)
         self.declare_parameter("gripper_spin_step_deg", 30.0)
+        self.declare_parameter("min_gripper_spin_deg", 0.0)
+        self.declare_parameter("max_gripper_spin_deg", 180.0)
         self.declare_parameter("max_gripper_spin_candidates", 0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
@@ -279,6 +281,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     f"tomato_y_back_approach_sign={approach_sign:+.0f} "
                     f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
                     f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
+                    f"tool0_z_minus_gripper_link_z={candidate['tool0_z_minus_gripper_link_z']:.4f}, "
                     f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
                     f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
                     f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
@@ -296,11 +299,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _gripper_spin_deg_for_entry(self, entry: dict[str, object]) -> float:
         if str(entry["side"]) == "left":
-            return float(self.get_parameter("left_gripper_spin_deg").value)
-        return float(self.get_parameter("right_gripper_spin_deg").value)
+            return self._clamp_gripper_spin_deg(float(self.get_parameter("left_gripper_spin_deg").value))
+        return self._clamp_gripper_spin_deg(float(self.get_parameter("right_gripper_spin_deg").value))
 
     def _gripper_spin_candidates_for_entry(self, entry: dict[str, object]) -> list[float]:
-        preferred_spin_deg = self._normalize_angle_deg(self._gripper_spin_deg_for_entry(entry))
+        min_spin_deg = float(self.get_parameter("min_gripper_spin_deg").value)
+        max_spin_deg = float(self.get_parameter("max_gripper_spin_deg").value)
+        if min_spin_deg > max_spin_deg:
+            min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
+        preferred_spin_deg = self._clamp_gripper_spin_deg(self._gripper_spin_deg_for_entry(entry))
         if not bool(self.get_parameter("use_gripper_spin_search").value):
             return [preferred_spin_deg]
 
@@ -308,18 +315,21 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if step_deg <= 0.0:
             step_deg = 30.0
         max_candidates = int(self.get_parameter("max_gripper_spin_candidates").value)
-        max_unique = max(1, int(math.ceil(360.0 / step_deg)))
+        span = max_spin_deg - min_spin_deg
+        max_unique = max(1, int(math.floor(span / step_deg)) + 1)
 
         candidates: list[float] = []
         seen: set[int] = set()
 
         def add(angle_deg: float) -> None:
-            normalized = self._normalize_angle_deg(angle_deg)
-            key = int(round(normalized * 1000.0))
+            if angle_deg < min_spin_deg - 1e-9 or angle_deg > max_spin_deg + 1e-9:
+                return
+            clamped = self._clamp_gripper_spin_deg(angle_deg)
+            key = int(round(clamped * 1000.0))
             if key in seen:
                 return
             seen.add(key)
-            candidates.append(normalized)
+            candidates.append(clamped)
 
         add(preferred_spin_deg)
         for offset_index in range(1, max_unique + 1):
@@ -335,25 +345,31 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(
             "Gripper spin search candidates "
             f"side={entry['side']} preferred={preferred_spin_deg:.1f}deg "
+            f"range=[{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg "
             f"step={step_deg:.1f}deg count={len(candidates)}: "
             + ", ".join(f"{angle:.1f}" for angle in candidates)
         )
         return candidates
 
-    def _normalize_angle_deg(self, angle_deg: float) -> float:
-        normalized = math.fmod(float(angle_deg), 360.0)
-        if normalized < 0.0:
-            normalized += 360.0
-        if math.isclose(normalized, 360.0, abs_tol=1e-9):
-            return 0.0
-        return normalized
+    def _clamp_gripper_spin_deg(self, angle_deg: float) -> float:
+        min_spin_deg = float(self.get_parameter("min_gripper_spin_deg").value)
+        max_spin_deg = float(self.get_parameter("max_gripper_spin_deg").value)
+        if min_spin_deg > max_spin_deg:
+            min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
+        return float(np.clip(float(angle_deg), min_spin_deg, max_spin_deg))
 
     def _right_rule_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
         reasons: list[str] = []
         target_tolerance = float(self.get_parameter("target_tolerance").value)
         axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
+        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
 
+        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
+            reasons.append(
+                f"tool0 is below tool_gripper_link in world Z "
+                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
+            )
         if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
             reasons.append(
                 f"rod is not parallel to tomato Z "
@@ -548,6 +564,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return success
 
     def _set_runtime_gripper_spin_deg(self, gripper_spin_deg: float) -> None:
+        gripper_spin_deg = self._clamp_gripper_spin_deg(gripper_spin_deg)
         parameter = self._scene_double_parameter("gripper_z_rot_deg", gripper_spin_deg)
         if not self.joint_state_param_client.wait_for_service(timeout_sec=3.0):
             self.get_logger().warn(

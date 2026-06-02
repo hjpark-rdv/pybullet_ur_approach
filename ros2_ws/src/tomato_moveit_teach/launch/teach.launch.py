@@ -232,6 +232,15 @@ def launch_setup(context, *args, **kwargs):
         "true",
         "yes",
     }
+    include_rear_wall_collision = LaunchConfiguration("include_rear_wall_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    rear_wall_distance = float(LaunchConfiguration("rear_wall_distance").perform(context))
+    rear_wall_thickness = float(LaunchConfiguration("rear_wall_thickness").perform(context))
+    rear_wall_width = float(LaunchConfiguration("rear_wall_width").perform(context))
+    rear_wall_height = float(LaunchConfiguration("rear_wall_height").perform(context))
     show_target_tomato_only = LaunchConfiguration("show_target_tomato_only").perform(context).lower() in {
         "1",
         "true",
@@ -246,7 +255,7 @@ def launch_setup(context, *args, **kwargs):
         "wrist_3_joint",
         "tool_gripper_z_joint",
     ]
-    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0, gripper_z_rot]
+    joint_positions = [0.0, -2.05, 2.10, -1.72, -1.5708, 0.0, gripper_z_rot]
 
     robot_description = {
         "robot_description": load_robot_description(
@@ -340,6 +349,11 @@ def launch_setup(context, *args, **kwargs):
                     "show_other_tomatoes": not show_target_tomato_only,
                     "include_other_tomato_collision": not show_target_tomato_only,
                     "include_ground_collision": include_ground_collision,
+                    "include_rear_wall_collision": include_rear_wall_collision,
+                    "rear_wall_distance": rear_wall_distance,
+                    "rear_wall_thickness": rear_wall_thickness,
+                    "rear_wall_width": rear_wall_width,
+                    "rear_wall_height": rear_wall_height,
                 }
             ],
             output="screen",
@@ -414,6 +428,11 @@ def generate_launch_description():
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
+            DeclareLaunchArgument("include_rear_wall_collision", default_value="true"),
+            DeclareLaunchArgument("rear_wall_distance", default_value="0.10"),
+            DeclareLaunchArgument("rear_wall_thickness", default_value="0.035"),
+            DeclareLaunchArgument("rear_wall_width", default_value="0.75"),
+            DeclareLaunchArgument("rear_wall_height", default_value="1.10"),
             DeclareLaunchArgument("show_target_tomato_only", default_value="false"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),

@@ -27,11 +27,13 @@ class HomeJointStatePublisher(Node):
                 "wrist_3_joint",
             ],
         )
-        self.declare_parameter("joint_positions", [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0])
+        self.declare_parameter("joint_positions", [0.0, -2.05, 2.10, -1.72, -1.5708, 0.0])
         self.declare_parameter("controller_action_name", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("output_path", "/root/pybullet_ur_approach/taught_grasps_moveit.json")
         self.declare_parameter("gripper_spin_joint_name", "tool_gripper_z_joint")
         self.declare_parameter("gripper_z_rot_deg", 0.0)
+        self.declare_parameter("min_gripper_z_rot_deg", 0.0)
+        self.declare_parameter("max_gripper_z_rot_deg", 180.0)
         self.joint_names = [str(name) for name in self.get_parameter("joint_names").value]
         self.joint_positions = [float(pos) for pos in self.get_parameter("joint_positions").value]
         self.position_by_joint = dict(zip(self.joint_names, self.joint_positions))
@@ -63,6 +65,11 @@ class HomeJointStatePublisher(Node):
     def _set_gripper_spin_deg(self, angle_deg: float) -> None:
         if self.gripper_spin_joint_name not in self.position_by_joint:
             return
+        min_angle_deg = float(self.get_parameter("min_gripper_z_rot_deg").value)
+        max_angle_deg = float(self.get_parameter("max_gripper_z_rot_deg").value)
+        if min_angle_deg > max_angle_deg:
+            min_angle_deg, max_angle_deg = max_angle_deg, min_angle_deg
+        angle_deg = min(max(float(angle_deg), min_angle_deg), max_angle_deg)
         self.position_by_joint[self.gripper_spin_joint_name] = math.radians(angle_deg)
         self.get_logger().info(
             f"{self.gripper_spin_joint_name} set to {angle_deg:.2f}deg "

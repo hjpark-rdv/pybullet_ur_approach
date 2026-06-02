@@ -55,6 +55,10 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("blue_alignment_tolerance_deg", 12.0)
         self.declare_parameter("min_grasp_tf_z_above_center", 0.005)
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
+        self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
+        self.declare_parameter("tool_length", 0.15)
+        self.declare_parameter("tool_tilt_x_deg", 0.0)
+        self.declare_parameter("tool_tilt_y_deg", -45.0)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
 
@@ -69,6 +73,9 @@ class MoveItGraspPlanner(Node):
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
+        self.tool_length = float(self.get_parameter("tool_length").value)
+        self.tool_tilt_x_rad = math.radians(float(self.get_parameter("tool_tilt_x_deg").value))
+        self.tool_tilt_y_rad = math.radians(float(self.get_parameter("tool_tilt_y_deg").value))
         self.gripper_x_roll_rad = math.radians(float(self.get_parameter("gripper_x_roll_deg").value))
         self.gripper_z_rot_rad = math.radians(float(self.get_parameter("gripper_z_rot_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
@@ -106,6 +113,7 @@ class MoveItGraspPlanner(Node):
                 f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
                 f"tool_tip_z_above_center={candidate['tool_tip_z_above_center']:.4f}, "
                 f"grasp_tf_z_above_center={candidate['grasp_tf_z_above_center']:.4f}, "
+                f"tool0_z_minus_gripper_link_z={candidate['tool0_z_minus_gripper_link_z']:.4f}, "
                 f"x_axis_offset={candidate['tool_tip_x_axis_offset']:.4f}, "
                 f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
                 f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
@@ -218,7 +226,13 @@ class MoveItGraspPlanner(Node):
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
         min_grasp_z = float(self.get_parameter("min_grasp_tf_z_above_center").value)
         min_tool_tip_z = float(self.get_parameter("min_tool_tip_z_above_center").value)
+        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
 
+        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
+            reasons.append(
+                f"tool0 is below tool_gripper_link in world Z "
+                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
+            )
         if float(candidate["grasp_tf_z_above_center"]) < min_grasp_z:
             reasons.append(
                 f"grasp_tf is below required world-Z height "
@@ -261,7 +275,13 @@ class MoveItGraspPlanner(Node):
         target_tolerance = float(self.get_parameter("target_tolerance").value)
         axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
+        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
 
+        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
+            reasons.append(
+                f"tool0 is below tool_gripper_link in world Z "
+                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
+            )
         if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
             reasons.append(
                 f"rod is not parallel to tomato Z "
@@ -316,7 +336,7 @@ class MoveItGraspPlanner(Node):
         target_position = object_position - gripper_z * (FINGERTIP_Z - GRASP_Z)
         pose = self._plan_pose_from_grasp(target_position, rotation, gripper_spin_rad)
 
-        metrics = self._candidate_metrics(target_position, rotation, tomato_rotation, object_position)
+        metrics = self._candidate_metrics(target_position, rotation, tomato_rotation, object_position, gripper_spin_rad)
         local_gripper_rotation = tomato_rotation.T @ rotation
         rod_parallel = abs(float(np.dot(local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0]))))
         gripper_y_parallel = abs(float(np.dot(local_gripper_rotation[:, 2], np.array([0.0, 1.0, 0.0]))))
@@ -393,13 +413,44 @@ class MoveItGraspPlanner(Node):
             dtype=float,
         )
 
+    def _tool_tilt_matrix(self) -> np.ndarray:
+        cx = math.cos(self.tool_tilt_x_rad)
+        sx = math.sin(self.tool_tilt_x_rad)
+        cy = math.cos(self.tool_tilt_y_rad)
+        sy = math.sin(self.tool_tilt_y_rad)
+        rx = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, cx, -sx],
+                [0.0, sx, cx],
+            ],
+            dtype=float,
+        )
+        ry = np.array(
+            [
+                [cy, 0.0, sy],
+                [0.0, 1.0, 0.0],
+                [-sy, 0.0, cy],
+            ],
+            dtype=float,
+        )
+        return ry @ rx
+
+    def _tool_tip_offset_from_tool0(self) -> np.ndarray:
+        tool_tip_x = self.tool_length * math.cos(self.tool_tilt_y_rad)
+        tool_tip_z = -self.tool_length * math.sin(self.tool_tilt_y_rad)
+        return np.array([tool_tip_x, 0.0, tool_tip_z], dtype=float)
+
     def _candidate_metrics(
         self,
         grasp_tf_position: np.ndarray,
         gripper_rotation: np.ndarray,
         tomato_rotation: np.ndarray,
         object_position: np.ndarray | None = None,
+        gripper_spin_rad: float | None = None,
     ) -> dict[str, object]:
+        if gripper_spin_rad is None:
+            gripper_spin_rad = self.gripper_z_rot_rad
         if object_position is None:
             object_position = self.object_position
         object_position = np.array(object_position, dtype=float)
@@ -419,10 +470,20 @@ class MoveItGraspPlanner(Node):
         local_gripper_rotation = tomato_rotation.T @ gripper_rotation
         blue_alignment = float(np.dot(-local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0])))
         blue_alignment = float(np.clip(blue_alignment, -1.0, 1.0))
+        tool_gripper_link_position, tool_tip_rotation = self._spin_link_pose_from_grasp(
+            grasp_tf_position,
+            gripper_rotation,
+        )
+        tool_tip_rotation = tool_tip_rotation @ self._gripper_z_spin_matrix(gripper_spin_rad).T
+        tool0_rotation = tool_tip_rotation @ self._tool_tilt_matrix().T
+        tool0_position = tool_gripper_link_position - tool0_rotation @ self._tool_tip_offset_from_tool0()
 
         return {
             "tool_tip_position": tool_tip_position,
+            "tool0_position": tool0_position,
+            "tool_gripper_link_position": tool_gripper_link_position,
             "tool_tip_target_position": tool_tip_target_position,
+            "tool0_z_minus_gripper_link_z": float(tool0_position[2] - tool_gripper_link_position[2]),
             "tool_tip_z_above_center": float(tool_tip_position[2] - object_position[2]),
             "grasp_tf_z_above_center": float(grasp_tf_position[2] - object_position[2]),
             "tool_tip_target_error": float(np.linalg.norm(tool_tip_position - tool_tip_target_position)),

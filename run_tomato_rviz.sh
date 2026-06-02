@@ -22,6 +22,11 @@ Environment overrides:
   TOMATO_Z_SPIN_DEG
   TAUGHT_TOMATO_Z_SPIN_DEG
   INCLUDE_GROUND_COLLISION
+  INCLUDE_REAR_WALL_COLLISION
+  REAR_WALL_DISTANCE
+  REAR_WALL_THICKNESS
+  REAR_WALL_WIDTH
+  REAR_WALL_HEIGHT
   SHOW_TARGET_TOMATO_ONLY
 EOF
   exit 0
@@ -30,6 +35,11 @@ fi
 tomato_z_spin_deg="${1:-${TOMATO_Z_SPIN_DEG:-0}}"
 taught_tomato_z_spin_deg="${2:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
 include_ground_collision="${INCLUDE_GROUND_COLLISION:-true}"
+include_rear_wall_collision="${INCLUDE_REAR_WALL_COLLISION:-true}"
+rear_wall_distance="${REAR_WALL_DISTANCE:-0.10}"
+rear_wall_thickness="${REAR_WALL_THICKNESS:-0.035}"
+rear_wall_width="${REAR_WALL_WIDTH:-0.75}"
+rear_wall_height="${REAR_WALL_HEIGHT:-1.10}"
 show_target_tomato_only="${SHOW_TARGET_TOMATO_ONLY:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -41,5 +51,10 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
   include_ground_collision:="${include_ground_collision}" \
+  include_rear_wall_collision:="${include_rear_wall_collision}" \
+  rear_wall_distance:="${rear_wall_distance}" \
+  rear_wall_thickness:="${rear_wall_thickness}" \
+  rear_wall_width:="${rear_wall_width}" \
+  rear_wall_height:="${rear_wall_height}" \
   show_target_tomato_only:="${show_target_tomato_only}" \
   "$@"

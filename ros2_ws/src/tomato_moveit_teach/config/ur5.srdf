@@ -12,18 +12,18 @@
 
   <group_state name="home" group="ur5_arm">
     <joint name="shoulder_pan_joint" value="0.0"/>
-    <joint name="shoulder_lift_joint" value="-1.2"/>
-    <joint name="elbow_joint" value="1.35"/>
-    <joint name="wrist_1_joint" value="-1.65"/>
+    <joint name="shoulder_lift_joint" value="-2.05"/>
+    <joint name="elbow_joint" value="2.10"/>
+    <joint name="wrist_1_joint" value="-1.72"/>
     <joint name="wrist_2_joint" value="-1.5708"/>
     <joint name="wrist_3_joint" value="0.0"/>
   </group_state>
 
   <group_state name="home" group="ur5_harvest">
     <joint name="shoulder_pan_joint" value="0.0"/>
-    <joint name="shoulder_lift_joint" value="-1.2"/>
-    <joint name="elbow_joint" value="1.35"/>
-    <joint name="wrist_1_joint" value="-1.65"/>
+    <joint name="shoulder_lift_joint" value="-2.05"/>
+    <joint name="elbow_joint" value="2.10"/>
+    <joint name="wrist_1_joint" value="-1.72"/>
     <joint name="wrist_2_joint" value="-1.5708"/>
     <joint name="wrist_3_joint" value="0.0"/>
   </group_state>
