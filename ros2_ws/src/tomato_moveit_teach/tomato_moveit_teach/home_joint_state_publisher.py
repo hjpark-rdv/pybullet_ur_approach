@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from control_msgs.action import FollowJointTrajectory
+from rcl_interfaces.msg import SetParametersResult
 import rclpy
 from rclpy.action import ActionServer
 from rclpy.executors import ExternalShutdownException
@@ -29,9 +30,13 @@ class HomeJointStatePublisher(Node):
         self.declare_parameter("joint_positions", [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0])
         self.declare_parameter("controller_action_name", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("output_path", "/root/pybullet_ur_approach/taught_grasps_moveit.json")
+        self.declare_parameter("gripper_spin_joint_name", "tool_gripper_z_joint")
+        self.declare_parameter("gripper_z_rot_deg", 0.0)
         self.joint_names = [str(name) for name in self.get_parameter("joint_names").value]
         self.joint_positions = [float(pos) for pos in self.get_parameter("joint_positions").value]
         self.position_by_joint = dict(zip(self.joint_names, self.joint_positions))
+        self.gripper_spin_joint_name = str(self.get_parameter("gripper_spin_joint_name").value)
+        self._set_gripper_spin_deg(float(self.get_parameter("gripper_z_rot_deg").value))
         self.output_path = Path(str(self.get_parameter("output_path").value)).expanduser()
         self.publisher = self.create_publisher(JointState, "joint_states", 10)
         self.timer = self.create_timer(0.05, self.publish_joint_state)
@@ -42,7 +47,27 @@ class HomeJointStatePublisher(Node):
             self.execute_trajectory,
         )
         self.save_service = self.create_service(Trigger, "save_current_joints", self.save_current_joints)
-        self.get_logger().info("Publishing UR5 joint_states and accepting fake FollowJointTrajectory goals")
+        self.add_on_set_parameters_callback(self._on_parameters_changed)
+        self.get_logger().info("Publishing UR5/tool joint_states and accepting fake FollowJointTrajectory goals")
+
+    def _on_parameters_changed(self, parameters) -> SetParametersResult:
+        for parameter in parameters:
+            if parameter.name == "gripper_z_rot_deg":
+                try:
+                    self._set_gripper_spin_deg(float(parameter.value))
+                except (TypeError, ValueError) as exc:
+                    return SetParametersResult(successful=False, reason=str(exc))
+        self.publish_joint_state()
+        return SetParametersResult(successful=True)
+
+    def _set_gripper_spin_deg(self, angle_deg: float) -> None:
+        if self.gripper_spin_joint_name not in self.position_by_joint:
+            return
+        self.position_by_joint[self.gripper_spin_joint_name] = math.radians(angle_deg)
+        self.get_logger().info(
+            f"{self.gripper_spin_joint_name} set to {angle_deg:.2f}deg "
+            f"({self.position_by_joint[self.gripper_spin_joint_name]:.4f}rad)"
+        )
 
     def publish_joint_state(self) -> None:
         msg = JointState()

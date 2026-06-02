@@ -5,8 +5,10 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import rclpy
 from moveit_msgs.msg import DisplayTrajectory
+from rcl_interfaces.msg import ParameterDescriptor, ParameterType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix
@@ -30,7 +32,11 @@ class PlannedJointSaver(Node):
                 "wrist_3_joint",
             ],
         )
-        self.declare_parameter("gripper_joint_names", [])
+        self.declare_parameter(
+            "gripper_joint_names",
+            ["tool_gripper_z_joint"],
+            ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
+        )
 
         self.output_path = Path(str(self.get_parameter("output_path").value)).expanduser()
         self.reference_frame = str(self.get_parameter("reference_frame").value)
@@ -41,11 +47,18 @@ class PlannedJointSaver(Node):
         self.required_joint_names = self.robot_joint_names + self.gripper_joint_names
         self.chain = self._build_chain(self.reference_frame, self.tool_frame)
         self.latest_plan = None
+        self.latest_joint_positions: dict[str, float] = {}
 
         self.subscription = self.create_subscription(
             DisplayTrajectory,
             "display_planned_path",
             self.display_planned_path_callback,
+            10,
+        )
+        self.joint_state_subscription = self.create_subscription(
+            JointState,
+            "joint_states",
+            self.joint_state_callback,
             10,
         )
         self.save_service = self.create_service(Trigger, "save_taught_grasp", self.save_planned_joints)
@@ -74,6 +87,10 @@ class PlannedJointSaver(Node):
         }
         self.get_logger().info("Latest planned goal joints are ready to save")
 
+    def joint_state_callback(self, msg: JointState) -> None:
+        for name, position in zip(msg.name, msg.position):
+            self.latest_joint_positions[str(name)] = float(position)
+
     def save_planned_joints(self, _request, response):
         if self.latest_plan is None:
             response.success = False
@@ -81,6 +98,10 @@ class PlannedJointSaver(Node):
             return response
 
         joint_positions = dict(zip(self.latest_plan["joint_names"], self.latest_plan["joint_positions"]))
+        for name in self.gripper_joint_names:
+            if name not in joint_positions and name in self.latest_joint_positions:
+                joint_positions[name] = self.latest_joint_positions[name]
+
         missing_joint_names = [name for name in self.required_joint_names if name not in joint_positions]
         if missing_joint_names:
             response.success = False

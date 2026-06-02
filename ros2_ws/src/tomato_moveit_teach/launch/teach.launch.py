@@ -108,10 +108,12 @@ def append_tool_gripper(
   </joint>
 
   <link name="tool_gripper_spin_link"/>
-  <joint name="tool_gripper_z_joint" type="fixed">
+  <joint name="tool_gripper_z_joint" type="continuous">
     <parent link="tool0"/>
     <child link="tool_gripper_spin_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} {gripper_z_rot_rad:.12f}"/>
+    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <axis xyz="0 0 1"/>
+    <limit effort="1.0" velocity="3.14159265359"/>
   </joint>
 
   <link name="tool_gripper_link">
@@ -223,7 +225,8 @@ def launch_setup(context, *args, **kwargs):
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
     tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
     gripper_x_roll_deg = float(LaunchConfiguration("gripper_x_roll_deg").perform(context))
-    gripper_z_rot = float(LaunchConfiguration("gripper_z_rot_deg").perform(context)) * 3.141592653589793 / 180.0
+    gripper_z_rot_deg = float(LaunchConfiguration("gripper_z_rot_deg").perform(context))
+    gripper_z_rot = gripper_z_rot_deg * 3.141592653589793 / 180.0
     include_ground_collision = LaunchConfiguration("include_ground_collision").perform(context).lower() in {
         "1",
         "true",
@@ -241,8 +244,9 @@ def launch_setup(context, *args, **kwargs):
         "wrist_1_joint",
         "wrist_2_joint",
         "wrist_3_joint",
+        "tool_gripper_z_joint",
     ]
-    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0]
+    joint_positions = [0.0, -1.2, 1.35, -1.65, -1.5708, 0.0, gripper_z_rot]
 
     robot_description = {
         "robot_description": load_robot_description(
@@ -307,6 +311,8 @@ def launch_setup(context, *args, **kwargs):
                     "output_path": output_path,
                     "joint_names": joint_names,
                     "joint_positions": joint_positions,
+                    "gripper_spin_joint_name": "tool_gripper_z_joint",
+                    "gripper_z_rot_deg": gripper_z_rot_deg,
                 }
             ],
             output="screen",
@@ -359,6 +365,7 @@ def launch_setup(context, *args, **kwargs):
                     "output_path": output_path,
                     "reference_frame": "base_link",
                     "tool_frame": "grasp_tf",
+                    "gripper_joint_names": ["tool_gripper_z_joint"],
                 }
             ],
             output="screen",

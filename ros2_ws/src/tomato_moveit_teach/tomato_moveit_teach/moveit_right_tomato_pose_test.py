@@ -151,12 +151,13 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
         for rank, entry in enumerate(entries, start=1):
             base_to_tomato = self._base_to_tomato_transform(entry)
             base_to_grasp = base_to_tomato @ relative_transform
-            target_pose = pose_from_matrix(base_to_grasp)
+            target_pose = self._plan_pose_from_grasp(base_to_grasp[:3, 3], base_to_grasp[:3, :3])
             self.get_logger().info(
                 "Testing taught relative grasp on "
                 f"side={entry['side']} rank={rank} index={entry['index']} "
                 f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f}) "
-                f"grasp_xyz=({target_pose.position.x:.4f}, {target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+                f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
+                f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
             )
             if self.clear_tested_tomato_collision:
                 self._remove_tested_tomato_collision(entry)

@@ -34,7 +34,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("move_group_action", "/move_action")
         self.declare_parameter("group_name", "ur5_harvest")
-        self.declare_parameter("target_link", "grasp_tf")
+        self.declare_parameter("target_link", "tool_tip_link")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
@@ -54,6 +54,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("blue_alignment_tolerance_deg", 12.0)
         self.declare_parameter("min_grasp_tf_z_above_center", 0.005)
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
+        self.declare_parameter("gripper_x_roll_deg", 90.0)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.group_name = str(self.get_parameter("group_name").value)
@@ -66,6 +67,7 @@ class MoveItGraspPlanner(Node):
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
+        self.gripper_x_roll_rad = math.radians(float(self.get_parameter("gripper_x_roll_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
         self.main_start, self.main_end = self._vine_points()
         self.object_position = self._spin_point_around_main_vine(self.base_object_position)
@@ -301,18 +303,9 @@ class MoveItGraspPlanner(Node):
         gripper_z = np.cross(gripper_x, gripper_y)
         gripper_z /= np.linalg.norm(gripper_z)
         rotation = np.column_stack((gripper_x, gripper_y, gripper_z))
-        qx, qy, qz, qw = quaternion_from_matrix(rotation)
-
         object_position = np.array(object_position, dtype=float)
         target_position = object_position - gripper_z * (FINGERTIP_Z - GRASP_Z)
-        pose = Pose()
-        pose.position.x = float(target_position[0])
-        pose.position.y = float(target_position[1])
-        pose.position.z = float(target_position[2])
-        pose.orientation.x = qx
-        pose.orientation.y = qy
-        pose.orientation.z = qz
-        pose.orientation.w = qw
+        pose = self._plan_pose_from_grasp(target_position, rotation)
 
         metrics = self._candidate_metrics(target_position, rotation, tomato_rotation, object_position)
         local_gripper_rotation = tomato_rotation.T @ rotation
@@ -322,11 +315,43 @@ class MoveItGraspPlanner(Node):
         gripper_y_parallel = float(np.clip(gripper_y_parallel, -1.0, 1.0))
         return {
             "pose": pose,
+            "grasp_pose": self._pose_from_position_rotation(target_position, rotation),
             "rule_grasp": True,
             "rod_tomato_z_parallel_angle_deg": float(math.degrees(math.acos(rod_parallel))),
             "gripper_tomato_y_parallel_angle_deg": float(math.degrees(math.acos(gripper_y_parallel))),
             **metrics,
         }
+
+    def _plan_pose_from_grasp(self, grasp_tf_position: np.ndarray, gripper_rotation: np.ndarray) -> Pose:
+        if self.target_link == "tool_tip_link":
+            tool_tip_position = grasp_tf_position - gripper_rotation @ np.array([0.0, 0.0, GRASP_Z], dtype=float)
+            tool_tip_rotation = gripper_rotation @ self._gripper_x_roll_matrix().T
+            return self._pose_from_position_rotation(tool_tip_position, tool_tip_rotation)
+        return self._pose_from_position_rotation(grasp_tf_position, gripper_rotation)
+
+    def _pose_from_position_rotation(self, position: np.ndarray, rotation: np.ndarray) -> Pose:
+        qx, qy, qz, qw = quaternion_from_matrix(rotation)
+        pose = Pose()
+        pose.position.x = float(position[0])
+        pose.position.y = float(position[1])
+        pose.position.z = float(position[2])
+        pose.orientation.x = qx
+        pose.orientation.y = qy
+        pose.orientation.z = qz
+        pose.orientation.w = qw
+        return pose
+
+    def _gripper_x_roll_matrix(self) -> np.ndarray:
+        c = math.cos(self.gripper_x_roll_rad)
+        s = math.sin(self.gripper_x_roll_rad)
+        return np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, c, -s],
+                [0.0, s, c],
+            ],
+            dtype=float,
+        )
 
     def _candidate_metrics(
         self,

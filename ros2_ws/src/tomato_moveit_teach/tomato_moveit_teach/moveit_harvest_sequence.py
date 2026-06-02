@@ -210,10 +210,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             else:
                 if relative_transform is None:
                     relative_transform = self._relative_grasp_transform()
-                target_pose = pose_from_matrix(self._base_to_tomato_transform(entry) @ relative_transform)
+                base_to_grasp = self._base_to_tomato_transform(entry) @ relative_transform
+                target_pose = self._plan_pose_from_grasp(base_to_grasp[:3, 3], base_to_grasp[:3, :3])
                 self.get_logger().info(
                     "Taught grasp target pose "
-                    f"grasp_xyz=({target_pose.position.x:.4f}, "
+                    f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
                     f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
                 )
                 plan_success = self._plan_to_pose(target_pose)
@@ -252,7 +253,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self.get_logger().info(
                 "Right rule grasp candidate "
                 f"approach_sign={approach_sign:+.0f} "
-                f"grasp_xyz=({target_pose.position.x:.4f}, "
+                f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
                 f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
                 f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
                 f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
