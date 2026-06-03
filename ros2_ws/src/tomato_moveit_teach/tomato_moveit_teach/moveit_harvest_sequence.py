@@ -92,9 +92,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("grasp_twist_steps_per_segment", 45)
         self.declare_parameter("select_best_trajectory_candidate", True)
         self.declare_parameter("plan_retries_per_grasp_candidate", 8)
+        self.declare_parameter("use_excellent_trajectory_early_exit", False)
         self.declare_parameter("excellent_trajectory_score_threshold", 15.0)
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
+        self.declare_parameter("home_plan_retries", 8)
         self.declare_parameter(
             "home_joint_names",
             [
@@ -129,7 +131,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.left_tomato_z_spin_offset_deg = float(
             self.get_parameter("left_tomato_z_spin_offset_deg").value
         )
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
         self.side = str(self.get_parameter("side").value).lower()
         self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
         self.harvested_tomato_ids: set[str] = set()
@@ -204,27 +206,48 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             + f", gripper_spin={gripper_spin_note}"
         )
 
-        plan_result = self._move_group_to_joint_positions(
-            home_joints,
-            tolerance=float(self.get_parameter("home_joint_tolerance").value),
-            plan_only=True,
-        )
-        if not bool(plan_result["success"]):
-            self.get_logger().error(f"Could not plan home trajectory at harvest {phase}.")
+        valid_records: list[tuple[dict[str, object], dict[str, object], int]] = []
+        home_plan_retries = max(1, int(self.get_parameter("home_plan_retries").value))
+        for retry_index in range(1, home_plan_retries + 1):
+            plan_result = self._move_group_to_joint_positions(
+                home_joints,
+                tolerance=float(self.get_parameter("home_joint_tolerance").value),
+                plan_only=True,
+            )
+            if not bool(plan_result["success"]):
+                self.get_logger().warn(
+                    f"Could not plan home trajectory at harvest {phase} "
+                    f"retry={retry_index}/{home_plan_retries}."
+                )
+                continue
+
+            trajectory_metrics = self._trajectory_naturalness_metrics(
+                plan_result["trajectory"],
+                float(plan_result["planning_time"]),
+            )
+            self.get_logger().info(
+                f"Home trajectory candidate phase={phase} retry={retry_index}/{home_plan_retries} "
+                f"{self._trajectory_naturalness_summary(trajectory_metrics)}"
+            )
+            rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
+            if rejection_reasons:
+                self.get_logger().warn("Skipping home trajectory because " + "; ".join(rejection_reasons))
+                continue
+            valid_records.append((plan_result, trajectory_metrics, retry_index))
+
+        if not valid_records:
+            self.get_logger().error(f"Could not plan a valid home trajectory at harvest {phase}.")
             return False
 
-        trajectory_metrics = self._trajectory_naturalness_metrics(
-            plan_result["trajectory"],
-            float(plan_result["planning_time"]),
+        plan_result, trajectory_metrics, retry_index = min(
+            valid_records,
+            key=lambda record: float(record[1]["score"]),
         )
         self.get_logger().info(
-            f"Home trajectory candidate phase={phase} "
-            f"{self._trajectory_naturalness_summary(trajectory_metrics)}"
+            f"Selected home trajectory phase={phase} retry={retry_index}/{home_plan_retries} "
+            f"{self._trajectory_naturalness_summary(trajectory_metrics)} "
+            f"from {len(valid_records)} valid candidate(s)"
         )
-        rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
-        if rejection_reasons:
-            self.get_logger().error("Skipping home trajectory because " + "; ".join(rejection_reasons))
-            return False
 
         if not self.execute:
             return True
@@ -324,6 +347,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 )
                 plan_success = self._plan_to_pose(target_pose)
                 success = plan_success and self._verify_reached_pose(target_pose)
+            reached_grasp = success
             if success:
                 success = self._complete_grasp_by_returning_home_then_harvest(object_id)
             results.append((entry, success))
@@ -332,6 +356,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             else:
                 self._sync_scene_tomato_lists(self.harvested_tomato_ids)
                 self.get_logger().error(f"Harvest failed before completing grasp -> home -> harvest for {object_id}.")
+                if reached_grasp:
+                    self.get_logger().error(
+                        "Stopping remaining harvest targets because the robot reached a grasp pose "
+                        "but could not return home cleanly."
+                    )
+                    break
                 if not continue_on_failure:
                     break
 
@@ -371,6 +401,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         gripper_x_signs = [-1.0, 1.0]
         select_best = bool(self.get_parameter("select_best_trajectory_candidate").value)
         plan_retries = max(1, int(self.get_parameter("plan_retries_per_grasp_candidate").value))
+        use_early_exit = bool(self.get_parameter("use_excellent_trajectory_early_exit").value)
         excellent_score_threshold = float(self.get_parameter("excellent_trajectory_score_threshold").value)
         valid_records: list[dict[str, object]] = []
 
@@ -455,7 +486,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         if not select_best:
                             return self._execute_selected_grasp_record(record)
                         if (
-                            excellent_score_threshold > 0.0
+                            use_early_exit
+                            and excellent_score_threshold > 0.0
                             and float(trajectory_metrics["score"]) <= excellent_score_threshold
                         ):
                             self.get_logger().info(
@@ -1060,11 +1092,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if bool(spec["target"]):
                 base_tomato_pos = self.base_object_position.copy()
             tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
-            branch_start = self._branch_start_for_down_angle(main_start, main_end, base_tomato_pos, 45.0)
+            base_branch_start = self._branch_start_for_down_angle(
+                main_start,
+                main_end,
+                base_tomato_pos,
+                45.0,
+            )
+            branch_start = self._spin_point_around_main_vine(base_branch_start)
             base_stem_axis = target_stem_axis(base_tomato_pos)
             stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
-            z_spin_deg = self._local_tomato_z_spin_deg(branch_start, tomato_pos)
+            z_spin_deg = self._local_tomato_z_spin_deg(base_branch_start, base_tomato_pos)
             entries.append(
                 {
                     "index": index,

@@ -113,13 +113,14 @@ class MoveItGraspPlanner(Node):
         self.object_position = self._spin_point_around_main_vine(self.base_object_position)
         self.base_stem_axis = target_stem_axis(self.base_object_position)
         self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
-        self.branch_start = self._branch_start_for_down_angle(
+        base_branch_start = self._branch_start_for_down_angle(
             self.main_start,
             self.main_end,
             self.base_object_position,
             45.0,
         )
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
+        self.branch_start = self._spin_point_around_main_vine(base_branch_start)
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
 
         self.client = ActionClient(self, MoveGroup, str(self.get_parameter("move_group_action").value))
         self.trajectory_client = ActionClient(

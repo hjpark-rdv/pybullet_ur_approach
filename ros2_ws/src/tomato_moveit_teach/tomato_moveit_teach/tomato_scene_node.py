@@ -274,7 +274,7 @@ class TomatoSceneNode(Node):
         self.base_stem_axis = target_stem_axis(self.base_object_position)
         self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
         self.branch_start, self.calyx_tip = self._target_vine_points()
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.object_position)
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
         self.tomato_entries = self._tomato_layout_entries()
 
     def publish_scene(self) -> None:
@@ -884,7 +884,13 @@ class TomatoSceneNode(Node):
             if bool(spec["target"]):
                 base_tomato_pos = self.base_object_position.copy()
             tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
-            branch_start = self._branch_start_for_down_angle(self.main_start, self.main_end, base_tomato_pos, 45.0)
+            base_branch_start = self._branch_start_for_down_angle(
+                self.main_start,
+                self.main_end,
+                base_tomato_pos,
+                45.0,
+            )
+            branch_start = self._spin_point_around_main_vine(base_branch_start)
             base_stem_axis = target_stem_axis(base_tomato_pos)
             stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             calyx_tip = tomato_pos + stem_axis * (self.object_radius * 1.26 + 0.01)
@@ -899,7 +905,7 @@ class TomatoSceneNode(Node):
                 max(branch_distance, 0.0) * 0.65,
             )
             branch_elbow = calyx_tip - branch_direction * straight_stem_length
-            z_spin_deg = self._local_tomato_z_spin_deg(branch_start, tomato_pos)
+            z_spin_deg = self._local_tomato_z_spin_deg(base_branch_start, base_tomato_pos)
             entries.append(
                 {
                     "index": index,
@@ -1081,7 +1087,7 @@ class TomatoSceneNode(Node):
         )
 
     def _leaf_marker_for(self, marker_id, stamp, ns, leaf_index, object_position, stem_axis, z_spin_deg) -> Marker:
-        basis_x, basis_y, axis = self._tomato_frame_axes_for(stem_axis, z_spin_deg)
+        basis_x, basis_y, axis = self._spun_tomato_frame_axes_for(stem_axis, z_spin_deg)
         object_position = np.array(object_position, dtype=float)
         angle = 2.0 * math.pi * leaf_index / 6.0
         radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
