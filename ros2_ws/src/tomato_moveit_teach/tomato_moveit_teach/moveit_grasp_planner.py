@@ -63,7 +63,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
         self.declare_parameter("tool_length", 0.15)
         self.declare_parameter("tool_tilt_x_deg", 0.0)
-        self.declare_parameter("tool_tilt_y_deg", -45.0)
+        self.declare_parameter("tool_tilt_y_deg", 0.0)
         self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)

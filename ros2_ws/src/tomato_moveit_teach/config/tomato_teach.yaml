@@ -5,6 +5,6 @@ base_frame: base_link
 tomato_frame: tomato_tf
 tool_frame: tool_tip_link
 tool_tilt_x_deg: 0.0
-tool_tilt_y_deg: -45.0
+tool_tilt_y_deg: 0.0
 gripper_x_roll_deg: 90.0
 output_path: /root/pybullet_ur_approach/taught_grasps_moveit.json

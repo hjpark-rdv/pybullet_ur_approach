@@ -287,7 +287,15 @@ def launch_setup(context, *args, **kwargs):
         "wrist_3_joint",
         "tool_gripper_z_joint",
     ]
-    joint_positions = [0.0, -2.05, 2.10, -1.72, -1.5708, 0.0, gripper_z_rot]
+    joint_positions = [
+        -1.1256962945600013,
+        -2.831517111944237,
+        2.305018035673961,
+        -1.1451427704090937,
+        -1.6116257997345218,
+        -2.2391028814854868,
+        gripper_z_rot,
+    ]
 
     robot_description = {
         "robot_description": load_robot_description(
@@ -474,10 +482,10 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
-            DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
+            DeclareLaunchArgument("tool_tilt_y_deg", default_value="0.0"),
             DeclareLaunchArgument("gripper_opening", default_value="0.0875"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
-            DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
+            DeclareLaunchArgument("gripper_z_rot_deg", default_value="180.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
             DeclareLaunchArgument("include_ceiling_collision", default_value="true"),
             DeclareLaunchArgument("ceiling_z", default_value="0.80"),

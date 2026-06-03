@@ -108,9 +108,19 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "wrist_3_joint",
             ],
         )
-        self.declare_parameter("home_joint_positions", [0.0, -2.05, 2.10, -1.72, -0.7854, 0.0])
+        self.declare_parameter(
+            "home_joint_positions",
+            [
+                -1.1256962945600013,
+                -2.831517111944237,
+                2.305018035673961,
+                -1.1451427704090937,
+                -1.6116257997345218,
+                -2.2391028814854868,
+            ],
+        )
         self.declare_parameter("home_joint_tolerance", 0.01)
-        self.declare_parameter("home_gripper_spin_deg", 0.0)
+        self.declare_parameter("home_gripper_spin_deg", 180.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
