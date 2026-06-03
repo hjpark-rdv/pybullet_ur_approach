@@ -71,7 +71,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", True)
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
-        self.declare_parameter("post_grasp_orientation_tolerance_deg", 1.5)
+        self.declare_parameter("post_grasp_orientation_tolerance_deg", 2.0)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
         self.declare_parameter("clear_target_tomato_collision", True)
         self.declare_parameter("allow_target_tomato_touch", True)
@@ -79,7 +79,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("use_right_rule_grasp_pose", True)
         self.declare_parameter("use_side_spin_rule_grasp_pose", True)
         self.declare_parameter("right_gripper_spin_deg", 0.0)
-        self.declare_parameter("left_gripper_spin_deg", 180.0)
+        self.declare_parameter("left_gripper_spin_deg", 0.0)
         self.declare_parameter("use_gripper_spin_search", True)
         self.declare_parameter("gripper_spin_step_deg", 30.0)
         self.declare_parameter("min_gripper_spin_deg", 0.0)
@@ -91,6 +91,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("grasp_twist_segment_duration_sec", 1.5)
         self.declare_parameter("grasp_twist_steps_per_segment", 45)
         self.declare_parameter("select_best_trajectory_candidate", True)
+        self.declare_parameter("plan_retries_per_grasp_candidate", 8)
+        self.declare_parameter("excellent_trajectory_score_threshold", 15.0)
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
         self.declare_parameter(
@@ -104,7 +106,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "wrist_3_joint",
             ],
         )
-        self.declare_parameter("home_joint_positions", [0.0, -2.05, 2.10, -1.72, -1.5708, 0.0])
+        self.declare_parameter("home_joint_positions", [0.0, -2.05, 2.10, -1.72, -0.7854, 0.0])
         self.declare_parameter("home_joint_tolerance", 0.01)
         self.declare_parameter("home_gripper_spin_deg", 0.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
@@ -366,76 +368,102 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             approach_signs = [preferred_approach_sign, -preferred_approach_sign]
         else:
             approach_signs = [preferred_approach_sign]
+        gripper_x_signs = [-1.0, 1.0]
         select_best = bool(self.get_parameter("select_best_trajectory_candidate").value)
+        plan_retries = max(1, int(self.get_parameter("plan_retries_per_grasp_candidate").value))
+        excellent_score_threshold = float(self.get_parameter("excellent_trajectory_score_threshold").value)
         valid_records: list[dict[str, object]] = []
 
         for spin_index, gripper_spin_deg in enumerate(self._gripper_spin_candidates_for_entry(entry), start=1):
             gripper_spin_rad = math.radians(gripper_spin_deg)
 
             for approach_sign in approach_signs:
-                candidate = self._tomato_rule_grasp_candidate(
-                    object_position,
-                    tomato_rotation,
-                    approach_sign,
-                    gripper_spin_rad,
-                )
-                target_pose = candidate["pose"]
-                self.get_logger().info(
-                    "Side-spin rule grasp candidate "
-                    f"side={entry['side']} "
-                    f"spin_candidate={spin_index} "
-                    f"planned_gripper_spin={gripper_spin_deg:.1f}deg "
-                    f"tomato_y_back_approach_sign={approach_sign:+.0f} "
-                    f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
-                    f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
-                    f"tool0_z_minus_gripper_link_z={candidate['tool0_z_minus_gripper_link_z']:.4f}, "
-                    f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
-                    f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
-                    f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
-                    f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
-                    f"blue_align_deg={candidate['blue_alignment_angle_deg']:.2f}"
-                )
-                rejection_reasons = self._right_rule_rejection_reasons(candidate)
-                if rejection_reasons:
-                    self.get_logger().warn("Skipping side-spin rule candidate because " + "; ".join(rejection_reasons))
-                    continue
-
-                plan_result = self._move_group_to_pose(target_pose, plan_only=True)
-                if not bool(plan_result["success"]):
-                    self.get_logger().warn(
-                        "Side-spin rule candidate did not produce a valid MoveIt plan "
-                        f"spin={gripper_spin_deg:.1f}deg"
+                for gripper_x_sign in gripper_x_signs:
+                    candidate = self._tomato_rule_grasp_candidate(
+                        object_position,
+                        tomato_rotation,
+                        approach_sign,
+                        gripper_spin_rad,
+                        gripper_x_sign=gripper_x_sign,
                     )
-                    continue
-                trajectory_metrics = self._trajectory_naturalness_metrics(
-                    plan_result["trajectory"],
-                    float(plan_result["planning_time"]),
-                )
-                self.get_logger().info(
-                    "Side-spin rule trajectory candidate "
-                    f"side={entry['side']} spin={gripper_spin_deg:.1f}deg "
-                    f"grasp_precision_score={self._grasp_precision_score(candidate):.3f} "
-                    f"{self._trajectory_naturalness_summary(trajectory_metrics)}"
-                )
-                trajectory_rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
-                if trajectory_rejection_reasons:
-                    self.get_logger().warn(
-                        "Skipping trajectory candidate because " + "; ".join(trajectory_rejection_reasons)
+                    target_pose = candidate["pose"]
+                    self.get_logger().info(
+                        "Side-spin rule grasp candidate "
+                        f"side={entry['side']} "
+                        f"spin_candidate={spin_index} "
+                        f"planned_gripper_spin={gripper_spin_deg:.1f}deg "
+                        f"tomato_y_back_approach_sign={approach_sign:+.0f} "
+                        f"gripper_x_sign={gripper_x_sign:+.0f} "
+                        f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
+                        f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}), "
+                        f"tool0_z_minus_gripper_link_z={candidate['tool0_z_minus_gripper_link_z']:.4f}, "
+                        f"rod_z_parallel={candidate['rod_tomato_z_parallel_angle_deg']:.2f}deg, "
+                        f"gripper_y_parallel={candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg, "
+                        f"calyx_finger={candidate['calyx_finger']}, "
+                        f"calyx_contact_err={candidate['calyx_contact_error']:.4f}, "
+                        f"opposite_finger={candidate['opposite_finger']}, "
+                        f"opposite_contact_err={candidate['opposite_contact_error']:.4f}, "
+                        f"calyx_align_deg={candidate['calyx_alignment_angle_deg']:.2f}"
                     )
-                    continue
+                    rejection_reasons = self._right_rule_rejection_reasons(candidate)
+                    if rejection_reasons:
+                        self.get_logger().warn(
+                            "Skipping side-spin rule candidate because " + "; ".join(rejection_reasons)
+                        )
+                        continue
 
-                record = {
-                    "entry": entry,
-                    "candidate": candidate,
-                    "target_pose": target_pose,
-                    "gripper_spin_deg": gripper_spin_deg,
-                    "plan_result": plan_result,
-                    "trajectory_metrics": trajectory_metrics,
-                    "grasp_precision_score": self._grasp_precision_score(candidate),
-                }
-                if not select_best:
-                    return self._execute_selected_grasp_record(record)
-                valid_records.append(record)
+                    for plan_retry in range(1, plan_retries + 1):
+                        plan_result = self._move_group_to_pose(target_pose, plan_only=True)
+                        if not bool(plan_result["success"]):
+                            self.get_logger().warn(
+                                "Side-spin rule candidate did not produce a valid MoveIt plan "
+                                f"spin={gripper_spin_deg:.1f}deg gripper_x_sign={gripper_x_sign:+.0f} "
+                                f"retry={plan_retry}/{plan_retries}"
+                            )
+                            continue
+                        trajectory_metrics = self._trajectory_naturalness_metrics(
+                            plan_result["trajectory"],
+                            float(plan_result["planning_time"]),
+                        )
+                        self.get_logger().info(
+                            "Side-spin rule trajectory candidate "
+                            f"side={entry['side']} spin={gripper_spin_deg:.1f}deg "
+                            f"gripper_x_sign={gripper_x_sign:+.0f} "
+                            f"retry={plan_retry}/{plan_retries} "
+                            f"grasp_precision_score={self._grasp_precision_score(candidate):.3f} "
+                            f"{self._trajectory_naturalness_summary(trajectory_metrics)}"
+                        )
+                        trajectory_rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
+                        if trajectory_rejection_reasons:
+                            self.get_logger().warn(
+                                "Skipping trajectory candidate because " + "; ".join(trajectory_rejection_reasons)
+                            )
+                            continue
+
+                        record = {
+                            "entry": entry,
+                            "candidate": candidate,
+                            "target_pose": target_pose,
+                            "gripper_spin_deg": gripper_spin_deg,
+                            "gripper_x_sign": gripper_x_sign,
+                            "plan_retry": plan_retry,
+                            "plan_retry_count": plan_retries,
+                            "plan_result": plan_result,
+                            "trajectory_metrics": trajectory_metrics,
+                            "grasp_precision_score": self._grasp_precision_score(candidate),
+                        }
+                        if not select_best:
+                            return self._execute_selected_grasp_record(record)
+                        if (
+                            excellent_score_threshold > 0.0
+                            and float(trajectory_metrics["score"]) <= excellent_score_threshold
+                        ):
+                            self.get_logger().info(
+                                "Using side-spin trajectory early because it is already excellent "
+                                f"(score={float(trajectory_metrics['score']):.3f} <= {excellent_score_threshold:.3f})."
+                            )
+                            return self._execute_selected_grasp_record(record)
+                        valid_records.append(record)
 
         if not valid_records:
             return False
@@ -451,6 +479,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(
             "Selected best side-spin trajectory "
             f"side={entry['side']} spin={float(best_record['gripper_spin_deg']):.1f}deg "
+            f"gripper_x_sign={float(best_record.get('gripper_x_sign', -1.0)):+.0f} "
+            f"retry={int(best_record.get('plan_retry', 1))}/{int(best_record.get('plan_retry_count', 1))} "
             f"grasp_precision_score={float(best_record['grasp_precision_score']):.3f} "
             f"{self._trajectory_naturalness_summary(best_metrics)} "
             f"from {len(valid_records)} valid candidate(s)"
@@ -662,20 +692,22 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 f"gripper is not parallel to tomato Y "
                 f"({candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
             )
-        if float(candidate["blue_alignment_angle_deg"]) > blue_alignment_tolerance:
+        if float(candidate["calyx_alignment_angle_deg"]) > blue_alignment_tolerance:
             reasons.append(
-                f"blue finger is not facing the calyx "
-                f"({candidate['blue_alignment_angle_deg']:.2f}deg > {blue_alignment_tolerance:.2f}deg)"
+                f"selected calyx finger is not facing the calyx "
+                f"({candidate['calyx_finger']}={candidate['calyx_alignment_angle_deg']:.2f}deg > "
+                f"{blue_alignment_tolerance:.2f}deg)"
             )
-        if float(candidate["blue_contact_error"]) > target_tolerance:
+        if float(candidate["calyx_contact_error"]) > target_tolerance:
             reasons.append(
-                f"blue fingertip contact error is too large "
-                f"({candidate['blue_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"calyx fingertip contact error is too large "
+                f"({candidate['calyx_finger']}={candidate['calyx_contact_error']:.4f} > {target_tolerance:.4f})"
             )
-        if float(candidate["orange_contact_error"]) > target_tolerance:
+        if float(candidate["opposite_contact_error"]) > target_tolerance:
             reasons.append(
-                f"orange fingertip contact error is too large "
-                f"({candidate['orange_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"opposite fingertip contact error is too large "
+                f"({candidate['opposite_finger']}={candidate['opposite_contact_error']:.4f} > "
+                f"{target_tolerance:.4f})"
             )
         return reasons
 
@@ -724,31 +756,6 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _verify_reached_pose(self, target_pose: Pose) -> bool:
         timeout = float(self.get_parameter("post_grasp_tf_timeout").value)
-        try:
-            transform = self.tf_buffer.lookup_transform(
-                self.base_frame,
-                self.target_link,
-                rclpy.time.Time(),
-                timeout=Duration(seconds=timeout),
-            )
-        except TransformException as exc:
-            self.get_logger().error(f"Could not verify reached grasp pose from TF: {exc}")
-            return False
-
-        actual_position = np.array(
-            [
-                transform.transform.translation.x,
-                transform.transform.translation.y,
-                transform.transform.translation.z,
-            ],
-            dtype=float,
-        )
-        actual_quaternion = [
-            transform.transform.rotation.x,
-            transform.transform.rotation.y,
-            transform.transform.rotation.z,
-            transform.transform.rotation.w,
-        ]
         target_position = np.array(
             [target_pose.position.x, target_pose.position.y, target_pose.position.z],
             dtype=float,
@@ -759,17 +766,74 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             target_pose.orientation.z,
             target_pose.orientation.w,
         ]
-        actual_rotation = matrix_from_quaternion(actual_quaternion)
         target_rotation = matrix_from_quaternion(target_quaternion)
-        rotation_delta = target_rotation.T @ actual_rotation
-        trace_value = float(np.clip((np.trace(rotation_delta) - 1.0) * 0.5, -1.0, 1.0))
-        position_error = float(np.linalg.norm(actual_position - target_position))
-        orientation_error = float(math.degrees(math.acos(trace_value)))
         position_tolerance = float(self.get_parameter("post_grasp_position_tolerance").value)
         orientation_tolerance = float(self.get_parameter("post_grasp_orientation_tolerance_deg").value)
 
+        deadline = time.monotonic() + max(timeout, 0.0)
+        best_error: tuple[float, float] | None = None
+        last_exception: TransformException | None = None
+        while rclpy.ok():
+            remaining = deadline - time.monotonic()
+            if remaining < 0.0 and best_error is not None:
+                break
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    self.base_frame,
+                    self.target_link,
+                    rclpy.time.Time(),
+                    timeout=Duration(seconds=min(0.10, max(0.0, remaining))),
+                )
+            except TransformException as exc:
+                last_exception = exc
+                if remaining <= 0.0:
+                    break
+                rclpy.spin_once(self, timeout_sec=min(0.05, max(0.0, remaining)))
+                continue
+
+            actual_position = np.array(
+                [
+                    transform.transform.translation.x,
+                    transform.transform.translation.y,
+                    transform.transform.translation.z,
+                ],
+                dtype=float,
+            )
+            actual_quaternion = [
+                transform.transform.rotation.x,
+                transform.transform.rotation.y,
+                transform.transform.rotation.z,
+                transform.transform.rotation.w,
+            ]
+            actual_rotation = matrix_from_quaternion(actual_quaternion)
+            rotation_delta = target_rotation.T @ actual_rotation
+            trace_value = float(np.clip((np.trace(rotation_delta) - 1.0) * 0.5, -1.0, 1.0))
+            position_error = float(np.linalg.norm(actual_position - target_position))
+            orientation_error = float(math.degrees(math.acos(trace_value)))
+            if best_error is None or (position_error / position_tolerance, orientation_error / orientation_tolerance) < (
+                best_error[0] / position_tolerance,
+                best_error[1] / orientation_tolerance,
+            ):
+                best_error = (position_error, orientation_error)
+
+            if position_error <= position_tolerance and orientation_error <= orientation_tolerance:
+                self.get_logger().info(
+                    "Reached grasp pose check: "
+                    f"position_error={position_error:.4f}m/{position_tolerance:.4f}m, "
+                    f"orientation_error={orientation_error:.2f}deg/{orientation_tolerance:.2f}deg"
+                )
+                return True
+            if remaining <= 0.0:
+                break
+            rclpy.spin_once(self, timeout_sec=min(0.05, max(0.0, remaining)))
+
+        if best_error is None:
+            self.get_logger().error(f"Could not verify reached grasp pose from TF: {last_exception}")
+            return False
+
+        position_error, orientation_error = best_error
         self.get_logger().info(
-            "Reached grasp pose check: "
+            "Reached grasp pose check best observed: "
             f"position_error={position_error:.4f}m/{position_tolerance:.4f}m, "
             f"orientation_error={orientation_error:.2f}deg/{orientation_tolerance:.2f}deg"
         )

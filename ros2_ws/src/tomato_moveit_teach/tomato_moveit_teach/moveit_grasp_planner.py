@@ -70,6 +70,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("use_start_relative_pose_joint_constraints", True)
         self.declare_parameter("start_relative_joint_state_timeout_sec", 0.5)
         self.declare_parameter("shoulder_pan_start_goal_constraint_deg", 120.0)
+        self.declare_parameter("wrist_1_start_goal_constraint_deg", 120.0)
         self.declare_parameter("wrist_2_start_goal_constraint_deg", 90.0)
         self.declare_parameter("start_relative_joint_constraint_weight", 1.0)
         self.declare_parameter("use_trajectory_naturalness_filter", True)
@@ -151,9 +152,11 @@ class MoveItGraspPlanner(Node):
                 f"grasp_tf_z_above_center={candidate['grasp_tf_z_above_center']:.4f}, "
                 f"tool0_z_minus_gripper_link_z={candidate['tool0_z_minus_gripper_link_z']:.4f}, "
                 f"x_axis_offset={candidate['tool_tip_x_axis_offset']:.4f}, "
-                f"blue_contact_err={candidate['blue_contact_error']:.4f}, "
-                f"orange_contact_err={candidate['orange_contact_error']:.4f}, "
-                f"blue_align_deg={candidate['blue_alignment_angle_deg']:.2f}, "
+                f"calyx_finger={candidate['calyx_finger']}, "
+                f"calyx_contact_err={candidate['calyx_contact_error']:.4f}, "
+                f"opposite_finger={candidate['opposite_finger']}, "
+                f"opposite_contact_err={candidate['opposite_contact_error']:.4f}, "
+                f"calyx_align_deg={candidate['calyx_alignment_angle_deg']:.2f}, "
                 f"execute={self.execute}"
             )
             rejection_reasons = self._candidate_rejection_reasons(candidate)
@@ -490,11 +493,17 @@ class MoveItGraspPlanner(Node):
         return float(
             float(candidate.get("tool_tip_target_error", 0.0)) / target_tolerance
             + float(candidate.get("tool_tip_x_axis_offset", 0.0)) / x_axis_tolerance
-            + contact_weight * float(candidate.get("blue_contact_error", 0.0)) / target_tolerance
-            + contact_weight * float(candidate.get("orange_contact_error", 0.0)) / target_tolerance
+            + contact_weight * float(candidate.get("calyx_contact_error", candidate.get("blue_contact_error", 0.0)))
+            / target_tolerance
+            + contact_weight * float(
+                candidate.get("opposite_contact_error", candidate.get("orange_contact_error", 0.0))
+            )
+            / target_tolerance
             + axis_weight * float(candidate.get("rod_tomato_z_parallel_angle_deg", 0.0)) / axis_tolerance
             + axis_weight * float(candidate.get("gripper_tomato_y_parallel_angle_deg", 0.0)) / axis_tolerance
-            + alignment_weight * float(candidate.get("blue_alignment_angle_deg", 0.0)) / blue_alignment_tolerance
+            + alignment_weight
+            * float(candidate.get("calyx_alignment_angle_deg", candidate.get("blue_alignment_angle_deg", 0.0)))
+            / blue_alignment_tolerance
         )
 
     def _feedback(self, feedback_msg) -> None:
@@ -553,6 +562,10 @@ class MoveItGraspPlanner(Node):
                 "wrist_2_joint",
                 float(self.get_parameter("wrist_2_start_goal_constraint_deg").value),
             ),
+            (
+                "wrist_1_joint",
+                float(self.get_parameter("wrist_1_start_goal_constraint_deg").value),
+            ),
         ]
         weight = float(self.get_parameter("start_relative_joint_constraint_weight").value)
         applied = []
@@ -610,20 +623,21 @@ class MoveItGraspPlanner(Node):
                 f"tool_tip is not on tomato X axis "
                 f"({candidate['tool_tip_x_axis_offset']:.4f} > {x_axis_tolerance:.4f})"
             )
-        if float(candidate["blue_alignment_angle_deg"]) > blue_alignment_tolerance:
+        if float(candidate["calyx_alignment_angle_deg"]) > blue_alignment_tolerance:
             reasons.append(
-                f"blue finger is not facing the calyx "
-                f"({candidate['blue_alignment_angle_deg']:.2f}deg > {blue_alignment_tolerance:.2f}deg)"
+                f"selected calyx finger is not facing the calyx "
+                f"({candidate['calyx_finger']}={candidate['calyx_alignment_angle_deg']:.2f}deg > "
+                f"{blue_alignment_tolerance:.2f}deg)"
             )
-        if float(candidate["blue_contact_error"]) > target_tolerance:
+        if float(candidate["calyx_contact_error"]) > target_tolerance:
             reasons.append(
-                f"blue fingertip contact error is too large "
-                f"({candidate['blue_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"calyx fingertip contact error is too large "
+                f"({candidate['calyx_finger']}={candidate['calyx_contact_error']:.4f} > {target_tolerance:.4f})"
             )
-        if float(candidate["orange_contact_error"]) > target_tolerance:
+        if float(candidate["opposite_contact_error"]) > target_tolerance:
             reasons.append(
-                f"orange fingertip contact error is too large "
-                f"({candidate['orange_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"opposite fingertip contact error is too large "
+                f"({candidate['opposite_finger']}={candidate['opposite_contact_error']:.4f} > {target_tolerance:.4f})"
             )
         return reasons
 
@@ -649,20 +663,21 @@ class MoveItGraspPlanner(Node):
                 f"gripper is not parallel to tomato Y "
                 f"({candidate['gripper_tomato_y_parallel_angle_deg']:.2f}deg > {axis_tolerance:.2f}deg)"
             )
-        if float(candidate["blue_alignment_angle_deg"]) > blue_alignment_tolerance:
+        if float(candidate["calyx_alignment_angle_deg"]) > blue_alignment_tolerance:
             reasons.append(
-                f"blue finger is not facing the calyx "
-                f"({candidate['blue_alignment_angle_deg']:.2f}deg > {blue_alignment_tolerance:.2f}deg)"
+                f"selected calyx finger is not facing the calyx "
+                f"({candidate['calyx_finger']}={candidate['calyx_alignment_angle_deg']:.2f}deg > "
+                f"{blue_alignment_tolerance:.2f}deg)"
             )
-        if float(candidate["blue_contact_error"]) > target_tolerance:
+        if float(candidate["calyx_contact_error"]) > target_tolerance:
             reasons.append(
-                f"blue fingertip contact error is too large "
-                f"({candidate['blue_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"calyx fingertip contact error is too large "
+                f"({candidate['calyx_finger']}={candidate['calyx_contact_error']:.4f} > {target_tolerance:.4f})"
             )
-        if float(candidate["orange_contact_error"]) > target_tolerance:
+        if float(candidate["opposite_contact_error"]) > target_tolerance:
             reasons.append(
-                f"orange fingertip contact error is too large "
-                f"({candidate['orange_contact_error']:.4f} > {target_tolerance:.4f})"
+                f"opposite fingertip contact error is too large "
+                f"({candidate['opposite_finger']}={candidate['opposite_contact_error']:.4f} > {target_tolerance:.4f})"
             )
         return reasons
 
@@ -677,12 +692,13 @@ class MoveItGraspPlanner(Node):
         tomato_rotation: np.ndarray,
         approach_sign: float,
         gripper_spin_rad: float | None = None,
+        gripper_x_sign: float = -1.0,
     ) -> dict[str, object]:
         if gripper_spin_rad is None:
             gripper_spin_rad = self.gripper_z_rot_rad
         tomato_y = tomato_rotation[:, 1]
         tomato_z = tomato_rotation[:, 2]
-        gripper_x = -tomato_z
+        gripper_x = float(gripper_x_sign) * tomato_z
         gripper_z = float(approach_sign) * tomato_y
         gripper_y = np.cross(gripper_z, gripper_x)
         gripper_y /= np.linalg.norm(gripper_y)
@@ -706,6 +722,7 @@ class MoveItGraspPlanner(Node):
             "object_position": object_position,
             "tomato_rotation": tomato_rotation,
             "approach_sign": float(approach_sign),
+            "gripper_x_sign": float(gripper_x_sign),
             "gripper_spin_deg": float(math.degrees(gripper_spin_rad)),
             "rod_tomato_z_parallel_angle_deg": float(math.degrees(math.acos(rod_parallel))),
             "gripper_tomato_y_parallel_angle_deg": float(math.degrees(math.acos(gripper_y_parallel))),
@@ -825,11 +842,45 @@ class MoveItGraspPlanner(Node):
         orange_tip_position = grasp_tf_position + gripper_rotation @ orange_tip_offset
 
         contact_half_span = self._tomato_contact_half_span()
-        blue_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, contact_half_span])
-        orange_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, -contact_half_span])
+        calyx_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, contact_half_span])
+        opposite_contact_target = object_position + tomato_rotation @ np.array([0.0, 0.0, -contact_half_span])
         local_gripper_rotation = tomato_rotation.T @ gripper_rotation
         blue_alignment = float(np.dot(-local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0])))
         blue_alignment = float(np.clip(blue_alignment, -1.0, 1.0))
+        orange_alignment = float(np.dot(local_gripper_rotation[:, 0], np.array([0.0, 0.0, 1.0])))
+        orange_alignment = float(np.clip(orange_alignment, -1.0, 1.0))
+        blue_alignment_angle = float(math.degrees(math.acos(blue_alignment)))
+        orange_alignment_angle = float(math.degrees(math.acos(orange_alignment)))
+        blue_calyx_contact_error = float(np.linalg.norm(blue_tip_position - calyx_contact_target))
+        orange_opposite_contact_error = float(np.linalg.norm(orange_tip_position - opposite_contact_target))
+        orange_calyx_contact_error = float(np.linalg.norm(orange_tip_position - calyx_contact_target))
+        blue_opposite_contact_error = float(np.linalg.norm(blue_tip_position - opposite_contact_target))
+        target_tolerance = max(float(self.get_parameter("target_tolerance").value), 1e-6)
+        alignment_tolerance = max(float(self.get_parameter("blue_alignment_tolerance_deg").value), 1e-6)
+        blue_calyx_score = max(
+            blue_calyx_contact_error / target_tolerance,
+            orange_opposite_contact_error / target_tolerance,
+            blue_alignment_angle / alignment_tolerance,
+        )
+        orange_calyx_score = max(
+            orange_calyx_contact_error / target_tolerance,
+            blue_opposite_contact_error / target_tolerance,
+            orange_alignment_angle / alignment_tolerance,
+        )
+        if orange_calyx_score < blue_calyx_score:
+            calyx_finger = "orange"
+            opposite_finger = "blue"
+            calyx_contact_error = orange_calyx_contact_error
+            opposite_contact_error = blue_opposite_contact_error
+            calyx_alignment_angle = orange_alignment_angle
+            calyx_assignment_score = orange_calyx_score
+        else:
+            calyx_finger = "blue"
+            opposite_finger = "orange"
+            calyx_contact_error = blue_calyx_contact_error
+            opposite_contact_error = orange_opposite_contact_error
+            calyx_alignment_angle = blue_alignment_angle
+            calyx_assignment_score = blue_calyx_score
         tool_gripper_link_position, tool_tip_rotation = self._spin_link_pose_from_grasp(
             grasp_tf_position,
             gripper_rotation,
@@ -848,10 +899,20 @@ class MoveItGraspPlanner(Node):
             "grasp_tf_z_above_center": float(grasp_tf_position[2] - object_position[2]),
             "tool_tip_target_error": float(np.linalg.norm(tool_tip_position - tool_tip_target_position)),
             "tool_tip_x_axis_offset": float(np.linalg.norm(tool_tip_local[1:])),
-            "blue_contact_error": float(np.linalg.norm(blue_tip_position - blue_contact_target)),
-            "orange_contact_error": float(np.linalg.norm(orange_tip_position - orange_contact_target)),
+            "blue_contact_error": blue_calyx_contact_error,
+            "orange_contact_error": orange_opposite_contact_error,
+            "blue_opposite_contact_error": blue_opposite_contact_error,
+            "orange_calyx_contact_error": orange_calyx_contact_error,
             "blue_alignment": blue_alignment,
-            "blue_alignment_angle_deg": float(math.degrees(math.acos(blue_alignment))),
+            "orange_alignment": orange_alignment,
+            "blue_alignment_angle_deg": blue_alignment_angle,
+            "orange_alignment_angle_deg": orange_alignment_angle,
+            "calyx_finger": calyx_finger,
+            "opposite_finger": opposite_finger,
+            "calyx_contact_error": calyx_contact_error,
+            "opposite_contact_error": opposite_contact_error,
+            "calyx_alignment_angle_deg": calyx_alignment_angle,
+            "calyx_assignment_score": calyx_assignment_score,
         }
 
     def _grasp_tf_to_inner_fingertip_offsets(self) -> tuple[np.ndarray, np.ndarray]:
