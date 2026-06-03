@@ -25,6 +25,7 @@ class TomatoSceneNode(Node):
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
         self.declare_parameter("object_radius", 0.036, numeric_descriptor)
+        self.declare_parameter("main_vine_visual_length_scale", 5.0, numeric_descriptor)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
@@ -73,6 +74,7 @@ class TomatoSceneNode(Node):
         self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_position = self.base_object_position.copy()
         self.object_radius = float(self.get_parameter("object_radius").value)
+        self.main_vine_visual_length_scale = float(self.get_parameter("main_vine_visual_length_scale").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
@@ -136,6 +138,9 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "object_radius":
                     self.object_radius = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "main_vine_visual_length_scale":
+                    self.main_vine_visual_length_scale = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "tomato_z_spin_deg":
                     self.tomato_z_spin_deg = float(parameter.value)
@@ -261,6 +266,10 @@ class TomatoSceneNode(Node):
 
     def _recompute_layout(self) -> None:
         self.main_start, self.main_end = self._main_vine_points()
+        self.main_visual_start, self.main_visual_end = self._scaled_main_vine_points(
+            self.main_start,
+            self.main_end,
+        )
         self.object_position = self._spin_point_around_main_vine(self.base_object_position)
         self.base_stem_axis = target_stem_axis(self.base_object_position)
         self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
@@ -378,8 +387,8 @@ class TomatoSceneNode(Node):
                 objects.append(
                     self._cylinder_collision_object(
                         "main_vine",
-                        self.main_start,
-                        self.main_end,
+                        self.main_visual_start,
+                        self.main_visual_end,
                         self.object_radius * 0.15,
                     )
                 )
@@ -544,7 +553,14 @@ class TomatoSceneNode(Node):
             return markers
 
         markers.markers.append(
-            self._cylinder_marker(2, stamp, "main_vine", self.main_start, self.main_end, self.object_radius * 0.15)
+            self._cylinder_marker(
+                2,
+                stamp,
+                "main_vine",
+                self.main_visual_start,
+                self.main_visual_end,
+                self.object_radius * 0.15,
+            )
         )
         self._append_rear_wall_marker(markers, stamp)
         self._append_robot_rear_wall_marker(markers, stamp)
@@ -836,6 +852,14 @@ class TomatoSceneNode(Node):
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end
+
+    def _scaled_main_vine_points(self, main_start, main_end):
+        start = np.array(main_start, dtype=float)
+        end = np.array(main_end, dtype=float)
+        center = (start + end) * 0.5
+        half_axis = (end - start) * 0.5
+        scale = max(float(self.main_vine_visual_length_scale), 1e-6)
+        return center - half_axis * scale, center + half_axis * scale
 
     def _target_vine_points(self):
         node_z = float(self.base_object_position[2] + self.object_radius * 1.25)

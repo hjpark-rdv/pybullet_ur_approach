@@ -67,6 +67,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0)
         self.declare_parameter("side", "both")
         self.declare_parameter("include_target_tomato", True)
+        self.declare_parameter("start_rank", 1)
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", True)
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
@@ -281,6 +282,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return False
 
         entries = self._selected_tomato_entries()
+        start_rank = max(1, int(self.get_parameter("start_rank").value))
+        if start_rank > 1:
+            entries = entries[start_rank - 1 :]
         max_tomatoes = int(self.get_parameter("max_tomatoes").value)
         if max_tomatoes > 0:
             entries = entries[:max_tomatoes]
@@ -357,13 +361,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         tomato_transform = self._base_to_tomato_transform(entry)
         object_position = tomato_transform[:3, 3]
         tomato_rotation = tomato_transform[:3, :3]
-        approach_signs = [self._tomato_y_back_approach_sign()]
+        preferred_approach_sign = self._tomato_y_back_approach_sign()
+        if bool(self.get_parameter("try_both_approach_sides").value):
+            approach_signs = [preferred_approach_sign, -preferred_approach_sign]
+        else:
+            approach_signs = [preferred_approach_sign]
         select_best = bool(self.get_parameter("select_best_trajectory_candidate").value)
         valid_records: list[dict[str, object]] = []
 
         for spin_index, gripper_spin_deg in enumerate(self._gripper_spin_candidates_for_entry(entry), start=1):
             gripper_spin_rad = math.radians(gripper_spin_deg)
-            self._set_runtime_gripper_spin_deg(gripper_spin_deg)
 
             for approach_sign in approach_signs:
                 candidate = self._tomato_rule_grasp_candidate(

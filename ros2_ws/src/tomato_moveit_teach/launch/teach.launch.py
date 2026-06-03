@@ -214,6 +214,7 @@ def launch_setup(context, *args, **kwargs):
         float(LaunchConfiguration("object_z").perform(context)),
     ]
     object_radius = float(LaunchConfiguration("object_radius").perform(context))
+    main_vine_visual_length_scale = float(LaunchConfiguration("main_vine_visual_length_scale").perform(context))
     tomato_z_spin_deg = float(LaunchConfiguration("tomato_z_spin_deg").perform(context))
     taught_tomato_z_spin_deg = float(LaunchConfiguration("taught_tomato_z_spin_deg").perform(context))
     right_tomato_z_spin_offset_deg = float(
@@ -373,6 +374,7 @@ def launch_setup(context, *args, **kwargs):
                     "tomato_frame": "tomato_tf",
                     "object_position": object_position,
                     "object_radius": object_radius,
+                    "main_vine_visual_length_scale": main_vine_visual_length_scale,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
                     "taught_tomato_z_spin_deg": taught_tomato_z_spin_deg,
                     "right_tomato_z_spin_offset_deg": right_tomato_z_spin_offset_deg,
@@ -463,6 +465,7 @@ def generate_launch_description():
             DeclareLaunchArgument("object_y", default_value="-0.175"),
             DeclareLaunchArgument("object_z", default_value="0.34"),
             DeclareLaunchArgument("object_radius", default_value="0.036"),
+            DeclareLaunchArgument("main_vine_visual_length_scale", default_value="5.0"),
             DeclareLaunchArgument("tomato_z_spin_deg", default_value="0.0"),
             DeclareLaunchArgument("taught_tomato_z_spin_deg", default_value="-40.0"),
             DeclareLaunchArgument("right_tomato_z_spin_offset_deg", default_value="-30.0"),

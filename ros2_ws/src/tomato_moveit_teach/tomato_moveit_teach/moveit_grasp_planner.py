@@ -15,8 +15,10 @@ from moveit_msgs.msg import (
     PositionConstraint,
 )
 from rclpy.action import ActionClient
+from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
@@ -51,7 +53,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("velocity_scale", 0.35)
         self.declare_parameter("acceleration_scale", 0.35)
         self.declare_parameter("execute", False)
-        self.declare_parameter("try_both_approach_sides", True)
+        self.declare_parameter("try_both_approach_sides", False)
         self.declare_parameter("tomato_y_back_approach_sign", 1.0)
         self.declare_parameter("target_tolerance", 0.003)
         self.declare_parameter("rule_axis_tolerance_deg", 1.0)
@@ -65,6 +67,11 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
+        self.declare_parameter("use_start_relative_pose_joint_constraints", True)
+        self.declare_parameter("start_relative_joint_state_timeout_sec", 0.5)
+        self.declare_parameter("shoulder_pan_start_goal_constraint_deg", 120.0)
+        self.declare_parameter("wrist_2_start_goal_constraint_deg", 90.0)
+        self.declare_parameter("start_relative_joint_constraint_weight", 1.0)
         self.declare_parameter("use_trajectory_naturalness_filter", True)
         self.declare_parameter("max_trajectory_waypoint_jump_deg", 90.0)
         self.declare_parameter("max_trajectory_joint_path_deg", 240.0)
@@ -72,6 +79,8 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("max_trajectory_start_goal_joint_delta_deg", 170.0)
         self.declare_parameter("max_shoulder_pan_path_deg", 130.0)
         self.declare_parameter("max_wrist_path_deg", 220.0)
+        self.declare_parameter("limit_wrist_2_from_start", True)
+        self.declare_parameter("max_wrist_2_start_delta_deg", 90.0)
         self.declare_parameter("trajectory_total_motion_weight", 1.0)
         self.declare_parameter("trajectory_max_joint_motion_weight", 2.0)
         self.declare_parameter("trajectory_max_waypoint_jump_weight", 4.0)
@@ -117,6 +126,8 @@ class MoveItGraspPlanner(Node):
             FollowJointTrajectory,
             str(self.get_parameter("trajectory_controller_action").value),
         )
+        self.latest_joint_positions: dict[str, float] = {}
+        self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
 
     def _tomato_y_back_approach_sign(self) -> float:
         return 1.0 if float(self.get_parameter("tomato_y_back_approach_sign").value) >= 0.0 else -1.0
@@ -161,6 +172,19 @@ class MoveItGraspPlanner(Node):
 
     def _move_group_to_pose(self, target_pose: Pose, plan_only: bool | None = None) -> dict[str, object]:
         return self._move_group_to_constraints(self._pose_constraint(target_pose), plan_only, "pose")
+
+    def _joint_state_callback(self, msg: JointState) -> None:
+        self.latest_joint_positions = {
+            str(name): float(position)
+            for name, position in zip(msg.name, msg.position)
+        }
+
+    def _wait_for_joint_positions(self) -> dict[str, float]:
+        timeout_sec = float(self.get_parameter("start_relative_joint_state_timeout_sec").value)
+        deadline = self.get_clock().now() + Duration(seconds=max(timeout_sec, 0.0))
+        while rclpy.ok() and not self.latest_joint_positions and self.get_clock().now() < deadline:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        return dict(self.latest_joint_positions)
 
     def _move_group_to_joint_positions(
         self,
@@ -316,6 +340,7 @@ class MoveItGraspPlanner(Node):
 
         path_by_joint = {name: float(value) for name, value in zip(joint_names, joint_path_motion)}
         start_goal_by_joint = {name: float(value) for name, value in zip(joint_names, start_goal_delta)}
+        reference_delta_by_joint = self._trajectory_reference_delta_by_joint(joint_names, position_array)
         score = (
             float(self.get_parameter("trajectory_total_motion_weight").value) * total_path_motion
             + float(self.get_parameter("trajectory_max_joint_motion_weight").value) * max_joint_path_motion
@@ -335,7 +360,29 @@ class MoveItGraspPlanner(Node):
             "max_start_goal_delta": max_start_goal_delta,
             "path_by_joint": path_by_joint,
             "start_goal_by_joint": start_goal_by_joint,
+            "reference_delta_by_joint": reference_delta_by_joint,
         }
+
+    def _trajectory_reference_delta_by_joint(
+        self,
+        joint_names: list[str],
+        position_array: np.ndarray,
+    ) -> dict[str, float]:
+        if "wrist_2_joint" not in joint_names or position_array.size == 0:
+            return {}
+        joint_index = joint_names.index("wrist_2_joint")
+        fallback_reference = float(position_array[0, joint_index])
+        reference = self._trajectory_reference_joint_position("wrist_2_joint", fallback_reference)
+        deltas = np.abs(position_array[:, joint_index] - reference)
+        return {"wrist_2_joint": float(np.max(deltas))}
+
+    def _trajectory_reference_joint_position(self, joint_name: str, fallback: float) -> float:
+        if self.has_parameter("home_joint_names") and self.has_parameter("home_joint_positions"):
+            joint_names = [str(name) for name in self.get_parameter("home_joint_names").value]
+            joint_positions = [float(position) for position in self.get_parameter("home_joint_positions").value]
+            if joint_name in joint_names and len(joint_names) == len(joint_positions):
+                return float(joint_positions[joint_names.index(joint_name)])
+        return float(fallback)
 
     def _trajectory_naturalness_rejection_reasons(self, metrics: dict[str, object]) -> list[str]:
         if not bool(metrics.get("valid", False)):
@@ -350,6 +397,7 @@ class MoveItGraspPlanner(Node):
         max_start_goal = math.radians(float(self.get_parameter("max_trajectory_start_goal_joint_delta_deg").value))
         max_shoulder_pan = math.radians(float(self.get_parameter("max_shoulder_pan_path_deg").value))
         max_wrist_path = math.radians(float(self.get_parameter("max_wrist_path_deg").value))
+        max_wrist_2_start_delta = math.radians(float(self.get_parameter("max_wrist_2_start_delta_deg").value))
 
         if float(metrics["max_waypoint_jump"]) > max_jump:
             reasons.append(
@@ -390,20 +438,34 @@ class MoveItGraspPlanner(Node):
                         f"{joint_name} path motion is too large "
                         f"({math.degrees(wrist_path):.1f}deg > {math.degrees(max_wrist_path):.1f}deg)"
                     )
+        if bool(self.get_parameter("limit_wrist_2_from_start").value):
+            reference_delta_by_joint = metrics.get("reference_delta_by_joint", {})
+            if isinstance(reference_delta_by_joint, dict):
+                wrist_2_start_delta = float(reference_delta_by_joint.get("wrist_2_joint", 0.0))
+                if wrist_2_start_delta > max_wrist_2_start_delta:
+                    reasons.append(
+                        "wrist_2_joint is too far from initial pose "
+                        f"({math.degrees(wrist_2_start_delta):.1f}deg > "
+                        f"{math.degrees(max_wrist_2_start_delta):.1f}deg)"
+                    )
         return reasons
 
     def _trajectory_naturalness_summary(self, metrics: dict[str, object]) -> str:
         if not bool(metrics.get("valid", False)):
             return str(metrics.get("reason", "invalid trajectory"))
         path_by_joint = metrics.get("path_by_joint", {})
+        reference_delta_by_joint = metrics.get("reference_delta_by_joint", {})
         shoulder = 0.0
         wrist_max = 0.0
+        wrist_2_start_delta = 0.0
         if isinstance(path_by_joint, dict):
             shoulder = math.degrees(float(path_by_joint.get("shoulder_pan_joint", 0.0)))
             wrist_max = max(
                 math.degrees(float(path_by_joint.get(joint_name, 0.0)))
                 for joint_name in ("wrist_1_joint", "wrist_2_joint", "wrist_3_joint")
             )
+        if isinstance(reference_delta_by_joint, dict):
+            wrist_2_start_delta = math.degrees(float(reference_delta_by_joint.get("wrist_2_joint", 0.0)))
         return (
             f"score={float(metrics['score']):.3f} "
             f"points={int(metrics['point_count'])} "
@@ -412,7 +474,8 @@ class MoveItGraspPlanner(Node):
             f"max_jump={math.degrees(float(metrics['max_waypoint_jump'])):.1f}deg "
             f"start_goal_max={math.degrees(float(metrics['max_start_goal_delta'])):.1f}deg "
             f"shoulder_pan_path={shoulder:.1f}deg "
-            f"wrist_max_path={wrist_max:.1f}deg"
+            f"wrist_max_path={wrist_max:.1f}deg "
+            f"wrist_2_from_start={wrist_2_start_delta:.1f}deg"
         )
 
     def _grasp_precision_score(self, candidate: dict[str, object]) -> float:
@@ -468,7 +531,47 @@ class MoveItGraspPlanner(Node):
         orientation.parameterization = OrientationConstraint.ROTATION_VECTOR
         orientation.weight = 1.0
         constraints.orientation_constraints.append(orientation)
+        self._append_start_relative_joint_constraints(constraints)
         return constraints
+
+    def _append_start_relative_joint_constraints(self, constraints: Constraints) -> None:
+        if not bool(self.get_parameter("use_start_relative_pose_joint_constraints").value):
+            return
+        joint_positions = self._wait_for_joint_positions()
+        if not joint_positions:
+            self.get_logger().warn(
+                "Skipping start-relative joint constraints because no /joint_states sample is available."
+            )
+            return
+
+        specs = [
+            (
+                "shoulder_pan_joint",
+                float(self.get_parameter("shoulder_pan_start_goal_constraint_deg").value),
+            ),
+            (
+                "wrist_2_joint",
+                float(self.get_parameter("wrist_2_start_goal_constraint_deg").value),
+            ),
+        ]
+        weight = float(self.get_parameter("start_relative_joint_constraint_weight").value)
+        applied = []
+        for joint_name, tolerance_deg in specs:
+            if joint_name not in joint_positions:
+                continue
+            joint_constraint = JointConstraint()
+            joint_constraint.joint_name = joint_name
+            joint_constraint.position = float(joint_positions[joint_name])
+            tolerance_rad = math.radians(max(float(tolerance_deg), 0.0))
+            joint_constraint.tolerance_above = tolerance_rad
+            joint_constraint.tolerance_below = tolerance_rad
+            joint_constraint.weight = weight
+            constraints.joint_constraints.append(joint_constraint)
+            applied.append(
+                f"{joint_name}={math.degrees(joint_constraint.position):.1f}deg +/-{float(tolerance_deg):.1f}deg"
+            )
+        if applied:
+            self.get_logger().info("Applied start-relative pose joint constraints: " + ", ".join(applied))
 
     def _candidate_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
         if bool(candidate.get("rule_grasp", False)):
