@@ -24,7 +24,7 @@ from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axi
 
 PALM_DEPTH = 0.012
 FINGER_LEN = 0.075
-OPENING = 0.095
+OPENING = 0.0875
 FINGER_THICKNESS = 0.007
 GRASP_Z = PALM_DEPTH + FINGER_LEN * 0.62
 FINGERTIP_Z = PALM_DEPTH + FINGER_LEN
@@ -44,8 +44,8 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
-        self.declare_parameter("position_tolerance", 0.008)
-        self.declare_parameter("orientation_tolerance_deg", 3.0)
+        self.declare_parameter("position_tolerance", 0.003)
+        self.declare_parameter("orientation_tolerance_deg", 1.0)
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
         self.declare_parameter("velocity_scale", 0.35)
@@ -53,15 +53,16 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("execute", False)
         self.declare_parameter("try_both_approach_sides", True)
         self.declare_parameter("tomato_y_back_approach_sign", 1.0)
-        self.declare_parameter("target_tolerance", 0.008)
-        self.declare_parameter("rule_axis_tolerance_deg", 2.0)
-        self.declare_parameter("blue_alignment_tolerance_deg", 12.0)
+        self.declare_parameter("target_tolerance", 0.003)
+        self.declare_parameter("rule_axis_tolerance_deg", 1.0)
+        self.declare_parameter("blue_alignment_tolerance_deg", 6.0)
         self.declare_parameter("min_grasp_tf_z_above_center", 0.005)
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
         self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
         self.declare_parameter("tool_length", 0.15)
         self.declare_parameter("tool_tilt_x_deg", 0.0)
         self.declare_parameter("tool_tilt_y_deg", -45.0)
+        self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
         self.declare_parameter("use_trajectory_naturalness_filter", True)
@@ -76,6 +77,9 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("trajectory_max_waypoint_jump_weight", 4.0)
         self.declare_parameter("trajectory_start_goal_motion_weight", 1.0)
         self.declare_parameter("trajectory_planning_time_weight", 0.05)
+        self.declare_parameter("grasp_precision_contact_weight", 4.0)
+        self.declare_parameter("grasp_precision_axis_weight", 2.0)
+        self.declare_parameter("grasp_precision_alignment_weight", 2.0)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.group_name = str(self.get_parameter("group_name").value)
@@ -91,6 +95,7 @@ class MoveItGraspPlanner(Node):
         self.tool_length = float(self.get_parameter("tool_length").value)
         self.tool_tilt_x_rad = math.radians(float(self.get_parameter("tool_tilt_x_deg").value))
         self.tool_tilt_y_rad = math.radians(float(self.get_parameter("tool_tilt_y_deg").value))
+        self.gripper_opening = float(self.get_parameter("gripper_opening").value)
         self.gripper_x_roll_rad = math.radians(float(self.get_parameter("gripper_x_roll_deg").value))
         self.gripper_z_rot_rad = math.radians(float(self.get_parameter("gripper_z_rot_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
@@ -410,6 +415,25 @@ class MoveItGraspPlanner(Node):
             f"wrist_max_path={wrist_max:.1f}deg"
         )
 
+    def _grasp_precision_score(self, candidate: dict[str, object]) -> float:
+        target_tolerance = max(float(self.get_parameter("target_tolerance").value), 1e-6)
+        x_axis_tolerance = max(min(target_tolerance, self.object_radius * 0.15), 1e-6)
+        axis_tolerance = max(float(self.get_parameter("rule_axis_tolerance_deg").value), 1e-6)
+        blue_alignment_tolerance = max(float(self.get_parameter("blue_alignment_tolerance_deg").value), 1e-6)
+        contact_weight = float(self.get_parameter("grasp_precision_contact_weight").value)
+        axis_weight = float(self.get_parameter("grasp_precision_axis_weight").value)
+        alignment_weight = float(self.get_parameter("grasp_precision_alignment_weight").value)
+
+        return float(
+            float(candidate.get("tool_tip_target_error", 0.0)) / target_tolerance
+            + float(candidate.get("tool_tip_x_axis_offset", 0.0)) / x_axis_tolerance
+            + contact_weight * float(candidate.get("blue_contact_error", 0.0)) / target_tolerance
+            + contact_weight * float(candidate.get("orange_contact_error", 0.0)) / target_tolerance
+            + axis_weight * float(candidate.get("rod_tomato_z_parallel_angle_deg", 0.0)) / axis_tolerance
+            + axis_weight * float(candidate.get("gripper_tomato_y_parallel_angle_deg", 0.0)) / axis_tolerance
+            + alignment_weight * float(candidate.get("blue_alignment_angle_deg", 0.0)) / blue_alignment_tolerance
+        )
+
     def _feedback(self, feedback_msg) -> None:
         state = getattr(feedback_msg.feedback, "state", "")
         if state:
@@ -576,6 +600,9 @@ class MoveItGraspPlanner(Node):
             "pose": pose,
             "grasp_pose": self._pose_from_position_rotation(target_position, rotation),
             "rule_grasp": True,
+            "object_position": object_position,
+            "tomato_rotation": tomato_rotation,
+            "approach_sign": float(approach_sign),
             "gripper_spin_deg": float(math.degrees(gripper_spin_rad)),
             "rod_tomato_z_parallel_angle_deg": float(math.degrees(math.acos(rod_parallel))),
             "gripper_tomato_y_parallel_angle_deg": float(math.degrees(math.acos(gripper_y_parallel))),
@@ -725,7 +752,7 @@ class MoveItGraspPlanner(Node):
         }
 
     def _grasp_tf_to_inner_fingertip_offsets(self) -> tuple[np.ndarray, np.ndarray]:
-        half_opening = OPENING * 0.5
+        half_opening = self.gripper_opening * 0.5
         cap_inner_half_width = FINGER_THICKNESS * 0.8
         tip_z_from_grasp_tf = FINGERTIP_Z - GRASP_Z
         blue_tip = np.array([-half_opening + cap_inner_half_width, 0.0, tip_z_from_grasp_tf], dtype=float)

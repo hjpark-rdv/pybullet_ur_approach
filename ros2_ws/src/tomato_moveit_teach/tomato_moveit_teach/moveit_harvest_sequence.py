@@ -69,8 +69,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", True)
-        self.declare_parameter("post_grasp_position_tolerance", 0.01)
-        self.declare_parameter("post_grasp_orientation_tolerance_deg", 5.0)
+        self.declare_parameter("post_grasp_position_tolerance", 0.004)
+        self.declare_parameter("post_grasp_orientation_tolerance_deg", 1.5)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
         self.declare_parameter("clear_target_tomato_collision", True)
         self.declare_parameter("allow_target_tomato_touch", True)
@@ -84,6 +84,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("min_gripper_spin_deg", 0.0)
         self.declare_parameter("max_gripper_spin_deg", 180.0)
         self.declare_parameter("max_gripper_spin_candidates", 0)
+        self.declare_parameter("twist_gripper_after_grasp", True)
+        self.declare_parameter("grasp_twist_direction_mode", "calyx_stem")
+        self.declare_parameter("grasp_twist_angle_deg", 90.0)
+        self.declare_parameter("grasp_twist_segment_duration_sec", 1.5)
+        self.declare_parameter("grasp_twist_steps_per_segment", 45)
         self.declare_parameter("select_best_trajectory_candidate", True)
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
@@ -125,6 +130,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.side = str(self.get_parameter("side").value).lower()
         self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
         self.harvested_tomato_ids: set[str] = set()
+        self.current_gripper_spin_deg = self._clamp_gripper_spin_deg(
+            float(self.get_parameter("home_gripper_spin_deg").value)
+        )
+        self.last_grasp_record: dict[str, object] | None = None
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
         self.tf_buffer = Buffer()
@@ -165,7 +174,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info("Harvest sequence complete after returning home with the grasped tomato.")
         return True
 
-    def _move_to_home_pose(self, phase: str) -> bool:
+    def _move_to_home_pose(self, phase: str, reset_gripper_spin: bool = True) -> bool:
         self.get_logger().info(f"Moving to initial home pose at harvest {phase}.")
         if not self.client.wait_for_server(timeout_sec=15.0):
             self.get_logger().error("MoveIt action server was not found. Cannot move to home pose.")
@@ -180,13 +189,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             )
             return False
 
-        home_gripper_spin_deg = float(self.get_parameter("home_gripper_spin_deg").value)
-        self._set_runtime_gripper_spin_deg(home_gripper_spin_deg)
+        if reset_gripper_spin:
+            gripper_spin_note = f"{float(self.get_parameter('home_gripper_spin_deg').value):.1f}deg"
+            self._set_runtime_gripper_spin_deg(float(self.get_parameter("home_gripper_spin_deg").value))
+        else:
+            gripper_spin_note = f"preserve_current({self.current_gripper_spin_deg:.1f}deg)"
         home_joints = dict(zip(joint_names, joint_positions))
         self.get_logger().info(
             "Home joint target "
             + ", ".join(f"{name}={position:.4f}rad" for name, position in home_joints.items())
-            + f", gripper_spin={home_gripper_spin_deg:.1f}deg"
+            + f", gripper_spin={gripper_spin_note}"
         )
 
         plan_result = self._move_group_to_joint_positions(
@@ -328,10 +340,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _complete_grasp_by_returning_home_then_harvest(self, object_id: str) -> bool:
         self.get_logger().info(
-            f"Ideal gripper grasp pose reached for {object_id}; returning home before marking it harvested."
+            f"Ideal gripper grasp pose reached for {object_id}; running post-grasp twist before returning home."
         )
+        if bool(self.get_parameter("twist_gripper_after_grasp").value):
+            self._run_post_grasp_twist()
         if bool(self.get_parameter("return_home_on_finish").value):
-            if not self._move_to_home_pose(f"after_grasp_before_harvest_{object_id}"):
+            if not self._move_to_home_pose(f"after_grasp_before_harvest_{object_id}", reset_gripper_spin=False):
                 self.get_logger().error(f"Could not return home after grasping {object_id}; harvest is not confirmed.")
                 return False
         self.harvested_tomato_ids.add(object_id)
@@ -393,6 +407,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 self.get_logger().info(
                     "Side-spin rule trajectory candidate "
                     f"side={entry['side']} spin={gripper_spin_deg:.1f}deg "
+                    f"grasp_precision_score={self._grasp_precision_score(candidate):.3f} "
                     f"{self._trajectory_naturalness_summary(trajectory_metrics)}"
                 )
                 trajectory_rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
@@ -409,6 +424,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     "gripper_spin_deg": gripper_spin_deg,
                     "plan_result": plan_result,
                     "trajectory_metrics": trajectory_metrics,
+                    "grasp_precision_score": self._grasp_precision_score(candidate),
                 }
                 if not select_best:
                     return self._execute_selected_grasp_record(record)
@@ -417,11 +433,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if not valid_records:
             return False
 
-        best_record = min(valid_records, key=lambda record: float(record["trajectory_metrics"]["score"]))
+        best_record = min(
+            valid_records,
+            key=lambda record: (
+                float(record["grasp_precision_score"]),
+                float(record["trajectory_metrics"]["score"]),
+            ),
+        )
         best_metrics = best_record["trajectory_metrics"]
         self.get_logger().info(
             "Selected best side-spin trajectory "
             f"side={entry['side']} spin={float(best_record['gripper_spin_deg']):.1f}deg "
+            f"grasp_precision_score={float(best_record['grasp_precision_score']):.3f} "
             f"{self._trajectory_naturalness_summary(best_metrics)} "
             f"from {len(valid_records)} valid candidate(s)"
         )
@@ -433,10 +456,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         plan_result = record["plan_result"]
         self._set_runtime_gripper_spin_deg(gripper_spin_deg)
         if not self.execute:
+            self.last_grasp_record = record
             return True
         if not self._execute_joint_trajectory(plan_result["trajectory"]):
             return False
-        return self._verify_reached_pose(target_pose)
+        reached = self._verify_reached_pose(target_pose)
+        if reached:
+            self.last_grasp_record = record
+        return reached
 
     def _gripper_spin_deg_for_entry(self, entry: dict[str, object]) -> float:
         if str(entry["side"]) == "left":
@@ -498,6 +525,113 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if min_spin_deg > max_spin_deg:
             min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
         return float(np.clip(float(angle_deg), min_spin_deg, max_spin_deg))
+
+    def _run_post_grasp_twist(self) -> None:
+        base_spin_deg = float(getattr(self, "current_gripper_spin_deg", 0.0))
+        direction_sign = self._post_grasp_twist_direction_sign()
+        twist_angle_deg = abs(float(self.get_parameter("grasp_twist_angle_deg").value))
+        duration_sec = max(0.0, float(self.get_parameter("grasp_twist_segment_duration_sec").value))
+        steps = max(1, int(self.get_parameter("grasp_twist_steps_per_segment").value))
+        requested_targets = [
+            base_spin_deg + direction_sign * twist_angle_deg,
+            base_spin_deg - direction_sign * twist_angle_deg,
+            base_spin_deg,
+        ]
+
+        self.get_logger().info(
+            "Post-grasp gripper Z twist start "
+            f"base={base_spin_deg:.1f}deg direction={direction_sign:+.0f} "
+            f"angle=+/-{twist_angle_deg:.1f}deg "
+            f"duration_per_segment={duration_sec:.2f}s steps={steps}"
+        )
+        for segment_index, requested_target in enumerate(requested_targets, start=1):
+            target_deg = self._clamp_gripper_spin_deg(requested_target)
+            if abs(target_deg - requested_target) > 1e-6:
+                self.get_logger().info(
+                    "Post-grasp gripper twist target clamped "
+                    f"segment={segment_index} requested={requested_target:.1f}deg applied={target_deg:.1f}deg"
+                )
+            self._animate_gripper_spin_to(target_deg, duration_sec, steps)
+        self.get_logger().info(
+            f"Post-grasp gripper Z twist complete; returned to {self.current_gripper_spin_deg:.1f}deg."
+        )
+
+    def _post_grasp_twist_direction_sign(self) -> float:
+        mode = str(self.get_parameter("grasp_twist_direction_mode").value).strip().lower()
+        if mode in {"positive", "plus", "+", "+1", "ccw"}:
+            return 1.0
+        if mode in {"negative", "minus", "-", "-1", "cw"}:
+            return -1.0
+        if mode not in {"calyx_stem", "stem_calyx", "auto"}:
+            self.get_logger().warn(
+                f"Unknown grasp_twist_direction_mode={mode!r}; falling back to calyx_stem."
+            )
+        return self._calyx_stem_twist_direction_sign()
+
+    def _calyx_stem_twist_direction_sign(self) -> float:
+        record = self.last_grasp_record
+        if not record:
+            self.get_logger().warn("No last grasp record is available; using positive post-grasp twist direction.")
+            return 1.0
+
+        entry = record.get("entry", {})
+        candidate = record.get("candidate", {})
+        if not isinstance(entry, dict) or not isinstance(candidate, dict):
+            self.get_logger().warn("Last grasp record has no entry/candidate data; using positive twist direction.")
+            return 1.0
+
+        object_position = np.array(candidate.get("object_position", entry.get("position")), dtype=float)
+        tomato_rotation = np.array(candidate.get("tomato_rotation"), dtype=float)
+        if tomato_rotation.shape != (3, 3):
+            tomato_rotation = self._base_to_tomato_transform(entry)[:3, :3]
+        branch_start = np.array(entry.get("branch_start", self.branch_start), dtype=float)
+        approach_sign = float(candidate.get("approach_sign", self._tomato_y_back_approach_sign()))
+
+        tomato_z = tomato_rotation[:, 2]
+        calyx_position = object_position + tomato_z * self._tomato_contact_half_span()
+        stem_from_calyx_local = tomato_rotation.T @ (branch_start - calyx_position)
+        stem_x = float(stem_from_calyx_local[0])
+        if abs(stem_x) < 1e-6:
+            self.get_logger().warn(
+                "Calyx-stem relation is nearly centered on tomato X; using positive post-grasp twist direction. "
+                f"stem_from_calyx_local=({stem_from_calyx_local[0]:.4f}, "
+                f"{stem_from_calyx_local[1]:.4f}, {stem_from_calyx_local[2]:.4f})"
+            )
+            return 1.0
+
+        direction_sign = -math.copysign(1.0, stem_x) * math.copysign(1.0, approach_sign)
+        self.get_logger().info(
+            "Calyx-stem post-grasp twist direction "
+            f"stem_from_calyx_local=({stem_from_calyx_local[0]:.4f}, "
+            f"{stem_from_calyx_local[1]:.4f}, {stem_from_calyx_local[2]:.4f}) "
+            f"approach_sign={approach_sign:+.0f} direction={direction_sign:+.0f}"
+        )
+        return direction_sign
+
+    def _animate_gripper_spin_to(self, target_deg: float, duration_sec: float, steps: int) -> None:
+        start_deg = float(getattr(self, "current_gripper_spin_deg", target_deg))
+        target_deg = self._clamp_gripper_spin_deg(target_deg)
+        if abs(target_deg - start_deg) < 1e-6:
+            self.get_logger().info(
+                f"Post-grasp gripper twist segment skipped because it is already at {target_deg:.1f}deg."
+            )
+            return
+        step_duration_sec = duration_sec / max(1, steps)
+        self.get_logger().info(
+            f"Post-grasp gripper twist segment {start_deg:.1f}deg -> {target_deg:.1f}deg "
+            f"over {duration_sec:.2f}s"
+        )
+        for step_index in range(1, steps + 1):
+            alpha = float(step_index) / float(steps)
+            angle_deg = start_deg + (target_deg - start_deg) * alpha
+            self._set_runtime_gripper_spin_deg(angle_deg, log=False)
+            if step_duration_sec <= 0.0:
+                continue
+            deadline = time.monotonic() + step_duration_sec
+            while rclpy.ok() and time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                rclpy.spin_once(self, timeout_sec=min(0.02, max(0.0, remaining)))
+        self.get_logger().info(f"Post-grasp gripper twist segment reached {self.current_gripper_spin_deg:.1f}deg.")
 
     def _right_rule_rejection_reasons(self, candidate: dict[str, object]) -> list[str]:
         reasons: list[str] = []
@@ -704,7 +838,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 success = False
         return success
 
-    def _set_runtime_gripper_spin_deg(self, gripper_spin_deg: float) -> None:
+    def _set_runtime_gripper_spin_deg(self, gripper_spin_deg: float, log: bool = True) -> None:
         gripper_spin_deg = self._clamp_gripper_spin_deg(gripper_spin_deg)
         parameter = self._scene_double_parameter("gripper_z_rot_deg", gripper_spin_deg)
         if not self.joint_state_param_client.wait_for_service(timeout_sec=3.0):
@@ -727,7 +861,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 f"Could not update gripper_z_rot_deg={gripper_spin_deg:.1f}. {reason}".strip()
             )
             return
-        self.get_logger().info(f"Applied runtime gripper spin outside MoveIt plan: {gripper_spin_deg:.1f}deg")
+        self.current_gripper_spin_deg = gripper_spin_deg
+        if log:
+            self.get_logger().info(f"Applied runtime gripper spin outside MoveIt plan: {gripper_spin_deg:.1f}deg")
 
     def _publish_collision_removals(self, object_ids: set[str]) -> None:
         if not object_ids:
@@ -863,6 +999,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     "index": index,
                     "target": bool(spec["target"]),
                     "position": tomato_pos,
+                    "branch_start": branch_start,
                     "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,

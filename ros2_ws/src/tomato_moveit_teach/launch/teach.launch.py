@@ -21,6 +21,7 @@ def load_robot_description(
     tool_radius: float,
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
+    gripper_opening: float,
     gripper_x_roll_deg: float,
     gripper_z_rot_rad: float,
 ) -> str:
@@ -34,6 +35,7 @@ def load_robot_description(
         tool_radius,
         tool_tilt_x_deg,
         tool_tilt_y_deg,
+        gripper_opening,
         gripper_x_roll_deg,
         gripper_z_rot_rad,
     )
@@ -45,11 +47,12 @@ def append_tool_gripper(
     tool_radius: float,
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
+    gripper_opening: float,
     gripper_x_roll_deg: float,
     gripper_z_rot_rad: float,
 ) -> str:
     finger_len = 0.075
-    opening = 0.095
+    opening = float(gripper_opening)
     finger_thickness = 0.007
     palm_depth = 0.012
     grasp_z = palm_depth + finger_len * 0.62
@@ -224,6 +227,7 @@ def launch_setup(context, *args, **kwargs):
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
     tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
+    gripper_opening = float(LaunchConfiguration("gripper_opening").perform(context))
     gripper_x_roll_deg = float(LaunchConfiguration("gripper_x_roll_deg").perform(context))
     gripper_z_rot_deg = float(LaunchConfiguration("gripper_z_rot_deg").perform(context))
     gripper_z_rot = gripper_z_rot_deg * 3.141592653589793 / 180.0
@@ -259,6 +263,15 @@ def launch_setup(context, *args, **kwargs):
     robot_rear_wall_thickness = float(LaunchConfiguration("robot_rear_wall_thickness").perform(context))
     robot_rear_wall_width = float(LaunchConfiguration("robot_rear_wall_width").perform(context))
     robot_rear_wall_height = float(LaunchConfiguration("robot_rear_wall_height").perform(context))
+    include_robot_side_wall_collision = LaunchConfiguration("include_robot_side_wall_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    robot_side_wall_y = float(LaunchConfiguration("robot_side_wall_y").perform(context))
+    robot_side_wall_thickness = float(LaunchConfiguration("robot_side_wall_thickness").perform(context))
+    robot_side_wall_depth = float(LaunchConfiguration("robot_side_wall_depth").perform(context))
+    robot_side_wall_height = float(LaunchConfiguration("robot_side_wall_height").perform(context))
     show_target_tomato_only = LaunchConfiguration("show_target_tomato_only").perform(context).lower() in {
         "1",
         "true",
@@ -282,6 +295,7 @@ def launch_setup(context, *args, **kwargs):
             tool_radius,
             tool_tilt_x_deg,
             tool_tilt_y_deg,
+            gripper_opening,
             gripper_x_roll_deg,
             gripper_z_rot,
         )
@@ -382,6 +396,11 @@ def launch_setup(context, *args, **kwargs):
                     "robot_rear_wall_thickness": robot_rear_wall_thickness,
                     "robot_rear_wall_width": robot_rear_wall_width,
                     "robot_rear_wall_height": robot_rear_wall_height,
+                    "include_robot_side_wall_collision": include_robot_side_wall_collision,
+                    "robot_side_wall_y": robot_side_wall_y,
+                    "robot_side_wall_thickness": robot_side_wall_thickness,
+                    "robot_side_wall_depth": robot_side_wall_depth,
+                    "robot_side_wall_height": robot_side_wall_height,
                 }
             ],
             output="screen",
@@ -453,6 +472,7 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
             DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
+            DeclareLaunchArgument("gripper_opening", default_value="0.0875"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
@@ -471,6 +491,11 @@ def generate_launch_description():
             DeclareLaunchArgument("robot_rear_wall_thickness", default_value="0.040"),
             DeclareLaunchArgument("robot_rear_wall_width", default_value="1.20"),
             DeclareLaunchArgument("robot_rear_wall_height", default_value="1.20"),
+            DeclareLaunchArgument("include_robot_side_wall_collision", default_value="true"),
+            DeclareLaunchArgument("robot_side_wall_y", default_value="0.50"),
+            DeclareLaunchArgument("robot_side_wall_thickness", default_value="0.040"),
+            DeclareLaunchArgument("robot_side_wall_depth", default_value="1.60"),
+            DeclareLaunchArgument("robot_side_wall_height", default_value="1.20"),
             DeclareLaunchArgument("show_target_tomato_only", default_value="false"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),

@@ -27,6 +27,7 @@ Environment overrides:
   CEILING_THICKNESS
   CEILING_WIDTH
   CEILING_DEPTH
+  GRIPPER_OPENING
   INCLUDE_REAR_WALL_COLLISION
   REAR_WALL_DISTANCE
   REAR_WALL_THICKNESS
@@ -37,6 +38,11 @@ Environment overrides:
   ROBOT_REAR_WALL_THICKNESS
   ROBOT_REAR_WALL_WIDTH
   ROBOT_REAR_WALL_HEIGHT
+  INCLUDE_ROBOT_SIDE_WALL_COLLISION
+  ROBOT_SIDE_WALL_Y
+  ROBOT_SIDE_WALL_THICKNESS
+  ROBOT_SIDE_WALL_DEPTH
+  ROBOT_SIDE_WALL_HEIGHT
   SHOW_TARGET_TOMATO_ONLY
 EOF
   exit 0
@@ -50,6 +56,7 @@ ceiling_z="${CEILING_Z:-0.80}"
 ceiling_thickness="${CEILING_THICKNESS:-0.040}"
 ceiling_width="${CEILING_WIDTH:-1.60}"
 ceiling_depth="${CEILING_DEPTH:-1.60}"
+gripper_opening="${GRIPPER_OPENING:-0.0875}"
 include_rear_wall_collision="${INCLUDE_REAR_WALL_COLLISION:-true}"
 rear_wall_distance="${REAR_WALL_DISTANCE:-0.10}"
 rear_wall_thickness="${REAR_WALL_THICKNESS:-0.035}"
@@ -60,6 +67,11 @@ robot_rear_wall_x="${ROBOT_REAR_WALL_X:--0.50}"
 robot_rear_wall_thickness="${ROBOT_REAR_WALL_THICKNESS:-0.040}"
 robot_rear_wall_width="${ROBOT_REAR_WALL_WIDTH:-1.20}"
 robot_rear_wall_height="${ROBOT_REAR_WALL_HEIGHT:-1.20}"
+include_robot_side_wall_collision="${INCLUDE_ROBOT_SIDE_WALL_COLLISION:-true}"
+robot_side_wall_y="${ROBOT_SIDE_WALL_Y:-0.50}"
+robot_side_wall_thickness="${ROBOT_SIDE_WALL_THICKNESS:-0.040}"
+robot_side_wall_depth="${ROBOT_SIDE_WALL_DEPTH:-1.60}"
+robot_side_wall_height="${ROBOT_SIDE_WALL_HEIGHT:-1.20}"
 show_target_tomato_only="${SHOW_TARGET_TOMATO_ONLY:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -76,6 +88,7 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   ceiling_thickness:="${ceiling_thickness}" \
   ceiling_width:="${ceiling_width}" \
   ceiling_depth:="${ceiling_depth}" \
+  gripper_opening:="${gripper_opening}" \
   include_rear_wall_collision:="${include_rear_wall_collision}" \
   rear_wall_distance:="${rear_wall_distance}" \
   rear_wall_thickness:="${rear_wall_thickness}" \
@@ -86,5 +99,10 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   robot_rear_wall_thickness:="${robot_rear_wall_thickness}" \
   robot_rear_wall_width:="${robot_rear_wall_width}" \
   robot_rear_wall_height:="${robot_rear_wall_height}" \
+  include_robot_side_wall_collision:="${include_robot_side_wall_collision}" \
+  robot_side_wall_y:="${robot_side_wall_y}" \
+  robot_side_wall_thickness:="${robot_side_wall_thickness}" \
+  robot_side_wall_depth:="${robot_side_wall_depth}" \
+  robot_side_wall_height:="${robot_side_wall_height}" \
   show_target_tomato_only:="${show_target_tomato_only}" \
   "$@"

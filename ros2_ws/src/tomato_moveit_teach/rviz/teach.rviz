@@ -7,7 +7,7 @@ Panels:
         - /TF1
         - /TF1/Frames1
       Splitter Ratio: 0.5
-    Tree Height: 194
+    Tree Height: 478
   - Class: moveit_rviz_plugin/MotionPlanning
     Name: MotionPlanning
 Visualization Manager:
@@ -48,16 +48,38 @@ Visualization Manager:
           Value: false
         grasp_tf:
           Value: false
+        main_vine_tf:
+          Value: true
         shoulder_link:
           Value: false
         taught_grasp_tf:
           Value: false
+        tomato_0_tf:
+          Value: true
+        tomato_1_tf:
+          Value: true
+        tomato_2_tf:
+          Value: true
+        tomato_3_tf:
+          Value: true
+        tomato_4_tf:
+          Value: true
+        tomato_5_tf:
+          Value: true
+        tomato_6_tf:
+          Value: true
+        tomato_7_tf:
+          Value: true
         tomato_tf:
           Value: true
         tool0:
           Value: true
         tool_gripper_link:
           Value: false
+        tool_gripper_spin_link:
+          Value: true
+        tool_rod_link:
+          Value: true
         tool_tip_link:
           Value: false
         upper_arm_link:
@@ -70,7 +92,7 @@ Visualization Manager:
           Value: false
         wrist_3_link:
           Value: false
-      Marker Scale: 0.5
+      Marker Scale: 0.30000001192092896
       Name: TF
       Show Arrows: true
       Show Axes: true
@@ -89,11 +111,32 @@ Visualization Manager:
                         wrist_3_link:
                           flange:
                             tool0:
-                              tool_gripper_link:
-                                grasp_tf:
-                                  {}
-                                tool_tip_link:
-                                  {}
+                              tool_gripper_spin_link:
+                                tool_gripper_link:
+                                  grasp_tf:
+                                    {}
+                              tool_rod_link:
+                                {}
+                              tool_tip_link:
+                                {}
+            main_vine_tf:
+              {}
+            tomato_0_tf:
+              {}
+            tomato_1_tf:
+              {}
+            tomato_2_tf:
+              {}
+            tomato_3_tf:
+              {}
+            tomato_4_tf:
+              {}
+            tomato_5_tf:
+              {}
+            tomato_6_tf:
+              {}
+            tomato_7_tf:
+              {}
             tomato_tf:
               taught_grasp_tf:
                 {}
@@ -157,6 +200,15 @@ Visualization Manager:
           Show Axes: false
           Show Trail: false
           Value: true
+        tool_gripper_spin_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+        tool_rod_link:
+          Alpha: 1
+          Show Axes: false
+          Show Trail: false
+          Value: true
         tool_tip_link:
           Alpha: 1
           Show Axes: false
@@ -193,7 +245,21 @@ Visualization Manager:
       Enabled: true
       Name: TomatoMarkers
       Namespaces:
+        ceiling_guard: true
+        main_vine: true
+        other_branch: true
+        other_calyx_leaf: true
+        other_calyx_stem: true
+        other_tomato: true
+        robot_left_guard_wall: true
+        robot_rear_guard_wall: true
+        robot_right_guard_wall: true
+        target_branch: true
+        target_calyx_leaf: true
+        target_calyx_stem: true
         target_tomato: true
+        tomato_positive_x_surface: true
+        tomato_rear_guard_wall: true
       Topic:
         Depth: 5
         Durability Policy: Volatile
@@ -212,7 +278,7 @@ Visualization Manager:
       Value: true
     - Acceleration_Scaling_Factor: 0.1
       Class: moveit_rviz_plugin/MotionPlanning
-      Enabled: true
+      Enabled: false
       Move Group Namespace: ""
       MoveIt_Allow_Approximate_IK: false
       MoveIt_Allow_External_Program: false
@@ -277,6 +343,15 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
           tool_gripper_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
+          tool_gripper_spin_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+          tool_rod_link:
             Alpha: 1
             Show Axes: false
             Show Trail: false
@@ -391,6 +466,15 @@ Visualization Manager:
             Show Axes: false
             Show Trail: false
             Value: true
+          tool_gripper_spin_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+          tool_rod_link:
+            Alpha: 1
+            Show Axes: false
+            Show Trail: false
+            Value: true
           tool_tip_link:
             Alpha: 1
             Show Axes: false
@@ -418,7 +502,7 @@ Visualization Manager:
         Robot Alpha: 1
         Show Robot Collision: false
         Show Robot Visual: true
-      Value: true
+      Value: false
       Velocity_Scaling_Factor: 0.1
   Enabled: true
   Global Options:
@@ -438,25 +522,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 2.0648767948150635
+      Distance: 1.4071557521820068
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0
-        Y: 0
-        Z: 0
+        X: 0.2541000247001648
+        Y: -0.20054860413074493
+        Z: 0.26472118496894836
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.34539884328842163
+      Pitch: 0.09039899706840515
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz_default_plugins)
-      Yaw: 6.138580322265625
+      Yaw: 3.075396776199341
     Saved: ~
 Window Geometry:
   Displays:
@@ -468,7 +552,7 @@ Window Geometry:
     collapsed: false
   MotionPlanning - Trajectory Slider:
     collapsed: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000002b4000003a2fc0200000004fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000003f00fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e0067010000003b000001aa0000016900fffffffb000000100044006900730070006c00610079007301000001eb00000143000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e00670100000334000000a90000006e00ffffff00000480000003a200000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  QMainWindow State: 000000ff00000000fd0000000100000000000002b4000003a2fc0200000004fb00000044004d006f00740069006f006e0050006c0061006e006e0069006e00670020002d0020005400720061006a006500630074006f0072007900200053006c00690064006500720000000000ffffffff0000001600000016fb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e0067000000003b000001aa0000016900fffffffb000000100044006900730070006c006100790073010000003b0000025f000000c700fffffffb0000001c004d006f00740069006f006e0050006c0061006e006e0069006e006701000002a00000013d0000006e00ffffff00000480000003a200000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
   Width: 1850
   X: 70
   Y: 27
