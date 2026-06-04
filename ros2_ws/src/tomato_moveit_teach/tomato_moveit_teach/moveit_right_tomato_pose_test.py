@@ -75,6 +75,7 @@ class MoveItRightTomatoPoseTest(MoveItGraspPlanner):
                 "tool_gripper_spin_link",
                 "tool_gripper_link",
                 "tool_rod_link",
+                "tool_bent_rod_link",
                 "tool_tip_link",
                 "grasp_tf",
                 "wrist_3_link",

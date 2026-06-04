@@ -75,21 +75,12 @@ def append_tool_gripper(
     tool_box_thickness = float(tool_radius) * 5.0
     straight_tool_box_thickness = tool_box_thickness * 1.5
     under_offset = tool_box_thickness * float(tool_gripper_under_offset_ratio)
-    tool_tip_x = straight_len + slanted_len * math.cos(tool_tilt_y_rad)
-    tool_tip_z = -slanted_len * math.sin(tool_tilt_y_rad)
-    local_z_x = math.sin(tool_tilt_y_rad) * math.cos(tool_tilt_x_rad)
-    local_z_y = -math.sin(tool_tilt_x_rad)
-    local_z_z = math.cos(tool_tilt_y_rad) * math.cos(tool_tilt_x_rad)
-    gripper_mount_x = tool_tip_x + local_z_x * under_offset
-    gripper_mount_y = local_z_y * under_offset
-    gripper_mount_z = tool_tip_z + local_z_z * under_offset
-    slanted_center_x = straight_len + slanted_len * math.cos(tool_tilt_y_rad) * 0.5
-    slanted_center_z = -slanted_len * math.sin(tool_tilt_y_rad) * 0.5
+    slanted_center_x = slanted_len * 0.5
     bend_motor_z = -tool_box_thickness * 0.5
 
-    rod_shapes = ""
+    straight_rod_shapes = ""
     if straight_len > 1e-6:
-        rod_shapes += f"""
+        straight_rod_shapes += f"""
     <visual>
       <origin xyz="{straight_len * 0.5:.6f} 0 0" rpy="0 0 0"/>
       <geometry>
@@ -103,17 +94,18 @@ def append_tool_gripper(
         <box size="{straight_len:.6f} {straight_tool_box_thickness:.6f} {straight_tool_box_thickness:.6f}"/>
       </geometry>
     </collision>"""
+    slanted_rod_shapes = ""
     if slanted_len > 1e-6:
-        rod_shapes += f"""
+        slanted_rod_shapes += f"""
     <visual>
-      <origin xyz="{slanted_center_x:.6f} 0 {slanted_center_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+      <origin xyz="{slanted_center_x:.6f} 0 0" rpy="0 0 0"/>
       <geometry>
         <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
       </geometry>
       <material name="tool_yellow"/>
     </visual>
     <collision>
-      <origin xyz="{slanted_center_x:.6f} 0 {slanted_center_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+      <origin xyz="{slanted_center_x:.6f} 0 0" rpy="0 0 0"/>
       <geometry>
         <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
       </geometry>
@@ -166,7 +158,7 @@ def append_tool_gripper(
   </material>
 
   <link name="tool_rod_link">
-{rod_shapes}
+{straight_rod_shapes}
   </link>
   <joint name="tool0_to_tool_rod" type="fixed">
     <parent link="tool0"/>
@@ -175,11 +167,22 @@ def append_tool_gripper(
   </joint>
 {bend_motor_xml}
 
+  <link name="tool_bent_rod_link">
+{slanted_rod_shapes}
+  </link>
+  <joint name="tool_bend_joint" type="revolute">
+    <parent link="tool_rod_link"/>
+    <child link="tool_bent_rod_link"/>
+    <origin xyz="{straight_len:.6f} 0 0" rpy="{tool_tilt_x_rad:.12f} 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.78539816339" upper="0.78539816339" effort="4.0" velocity="1.57079632679"/>
+  </joint>
+
   <link name="tool_tip_link"/>
-  <joint name="tool0_to_tool_tip" type="fixed">
-    <parent link="tool0"/>
+  <joint name="tool_bent_rod_to_tool_tip" type="fixed">
+    <parent link="tool_bent_rod_link"/>
     <child link="tool_tip_link"/>
-    <origin xyz="{gripper_mount_x:.6f} {gripper_mount_y:.6f} {gripper_mount_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="{slanted_len:.6f} 0 {under_offset:.6f}" rpy="0 0 0"/>
   </joint>
 
   <link name="tool_gripper_spin_link">
@@ -191,12 +194,12 @@ def append_tool_gripper(
       <material name="gripper_motor"/>
     </visual>
   </link>
-  <joint name="tool_gripper_z_joint" type="continuous">
-    <parent link="tool0"/>
+  <joint name="tool_gripper_z_joint" type="revolute">
+    <parent link="tool_tip_link"/>
     <child link="tool_gripper_spin_link"/>
-    <origin xyz="{gripper_mount_x:.6f} {gripper_mount_y:.6f} {gripper_mount_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit effort="1.0" velocity="3.14159265359"/>
+    <limit lower="0.0" upper="3.14159265359" effort="1.0" velocity="3.14159265359"/>
   </joint>
 
   <link name="tool_gripper_link">
@@ -309,6 +312,7 @@ def launch_setup(context, *args, **kwargs):
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
     tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
+    tool_tilt_y_rad = tool_tilt_y_deg * 3.141592653589793 / 180.0
     tool_bend_straight_ratio = float(LaunchConfiguration("tool_bend_straight_ratio").perform(context))
     tool_gripper_under_offset_ratio = float(
         LaunchConfiguration("tool_gripper_under_offset_ratio").perform(context)
@@ -370,15 +374,17 @@ def launch_setup(context, *args, **kwargs):
         "wrist_1_joint",
         "wrist_2_joint",
         "wrist_3_joint",
+        "tool_bend_joint",
         "tool_gripper_z_joint",
     ]
     joint_positions = [
         -1.1256962945600013,
-        -2.831517111944237,
+        -2.2689280275926285,
         2.305018035673961,
         -1.1451427704090937,
         -1.6116257997345218,
         -2.2391028814854868,
+        tool_tilt_y_rad,
         gripper_z_rot,
     ]
 
@@ -505,6 +511,19 @@ def launch_setup(context, *args, **kwargs):
         ),
         Node(
             package="tomato_moveit_teach",
+            executable="joint_angle_marker",
+            parameters=[
+                {
+                    "reference_frame": "base_link",
+                    "position": [-0.55, -0.55, 0.85],
+                    "text_height": 0.035,
+                }
+            ],
+            condition=IfCondition(LaunchConfiguration("show_joint_angle_markers")),
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
             executable="grasp_pose_saver",
             parameters=[
                 {
@@ -524,7 +543,7 @@ def launch_setup(context, *args, **kwargs):
                     "output_path": output_path,
                     "reference_frame": "base_link",
                     "tool_frame": "grasp_tf",
-                    "gripper_joint_names": ["tool_gripper_z_joint"],
+                    "gripper_joint_names": ["tool_bend_joint", "tool_gripper_z_joint"],
                 }
             ],
             output="screen",
@@ -599,6 +618,7 @@ def generate_launch_description():
             DeclareLaunchArgument("robot_side_wall_depth", default_value="1.60"),
             DeclareLaunchArgument("robot_side_wall_height", default_value="1.20"),
             DeclareLaunchArgument("show_target_tomato_only", default_value="false"),
+            DeclareLaunchArgument("show_joint_angle_markers", default_value="true"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),
         ]

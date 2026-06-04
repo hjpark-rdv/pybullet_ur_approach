@@ -220,8 +220,6 @@ class GraspPoseDiagnostics(Node):
         x_axis_tolerance = min(target_tolerance, tomato_radius * 0.15)
         axis_tolerance = float(self.args.rule_axis_tolerance_deg)
         alignment_tolerance = float(self.args.blue_alignment_tolerance_deg)
-        min_tool0_z = float(self.args.min_tool0_z_above_gripper_link)
-
         checks = [
             (
                 "approach side",
@@ -243,11 +241,6 @@ class GraspPoseDiagnostics(Node):
                 "gripper Z on required tomato-Y side",
                 float(metrics["gripper_tomato_y_signed_angle_deg"]) <= axis_tolerance,
                 f"{metrics['gripper_tomato_y_signed_angle_deg']:.3f}deg <= {axis_tolerance:.3f}deg",
-            ),
-            (
-                "tool0 above tool_gripper_link",
-                float(metrics["tool0_z_minus_gripper_link_z"]) >= min_tool0_z,
-                f"{metrics['tool0_z_minus_gripper_link_z']:.4f}m >= {min_tool0_z:.4f}m",
             ),
             (
                 "tool_tip target error",
@@ -296,6 +289,7 @@ class GraspPoseDiagnostics(Node):
             f"({metrics['tool_tip_position'][0]:+.4f}, {metrics['tool_tip_position'][1]:+.4f}, "
             f"{metrics['tool_tip_position'][2]:+.4f})"
         )
+        print(f"tool0_z_minus_gripper_link_z: {metrics['tool0_z_minus_gripper_link_z']:+.4f}m (info only)")
         print("")
         print("[finger assignment]")
         print(

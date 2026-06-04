@@ -107,17 +107,21 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "wrist_1_joint",
                 "wrist_2_joint",
                 "wrist_3_joint",
+                "tool_bend_joint",
+                "tool_gripper_z_joint",
             ],
         )
         self.declare_parameter(
             "home_joint_positions",
             [
                 -1.1256962945600013,
-                -2.831517111944237,
+                -2.2689280275926285,
                 2.305018035673961,
                 -1.1451427704090937,
                 -1.6116257997345218,
                 -2.2391028814854868,
+                -math.pi / 4.0,
+                math.pi,
             ],
         )
         self.declare_parameter("home_joint_tolerance", 0.01)
@@ -135,6 +139,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "tool_gripper_spin_link",
                 "tool_gripper_link",
                 "tool_rod_link",
+                "tool_bent_rod_link",
                 "tool_tip_link",
                 "grasp_tf",
                 "wrist_3_link",
@@ -207,12 +212,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             )
             return False
 
+        home_joints = dict(zip(joint_names, joint_positions))
         if reset_gripper_spin:
-            gripper_spin_note = f"{float(self.get_parameter('home_gripper_spin_deg').value):.1f}deg"
-            self._set_runtime_gripper_spin_deg(float(self.get_parameter("home_gripper_spin_deg").value))
+            home_gripper_spin_deg = self._clamp_gripper_spin_deg(float(self.get_parameter("home_gripper_spin_deg").value))
+            gripper_spin_note = f"{home_gripper_spin_deg:.1f}deg"
+            if "tool_gripper_z_joint" in home_joints:
+                home_joints["tool_gripper_z_joint"] = math.radians(home_gripper_spin_deg)
+            self._set_runtime_gripper_spin_deg(home_gripper_spin_deg)
         else:
             gripper_spin_note = f"preserve_current({self.current_gripper_spin_deg:.1f}deg)"
-        home_joints = dict(zip(joint_names, joint_positions))
+            if "tool_gripper_z_joint" in home_joints:
+                home_joints["tool_gripper_z_joint"] = math.radians(self.current_gripper_spin_deg)
+        joint_positions = [float(home_joints[name]) for name in joint_names]
         self.get_logger().info(
             "Home joint target "
             + ", ".join(f"{name}={position:.4f}rad" for name, position in home_joints.items())
@@ -476,7 +487,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         continue
 
                     for plan_retry in range(1, plan_retries + 1):
-                        plan_result = self._move_group_to_pose(target_pose, plan_only=True)
+                        plan_result = self._move_group_to_pose_with_joint_constraints(
+                            target_pose,
+                            {"tool_gripper_z_joint": gripper_spin_rad},
+                            tolerance=math.radians(0.25),
+                            plan_only=True,
+                            goal_label="grasp_pose_with_tool_spin",
+                        )
                         if not bool(plan_result["success"]):
                             self.get_logger().warn(
                                 "Side-spin rule candidate did not produce a valid MoveIt plan "
@@ -555,16 +572,38 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         gripper_spin_deg = float(record["gripper_spin_deg"])
         target_pose = record["target_pose"]
         plan_result = record["plan_result"]
-        self._set_runtime_gripper_spin_deg(gripper_spin_deg)
+        trajectory = plan_result["trajectory"]
+        trajectory_joint_names = list(trajectory.joint_trajectory.joint_names) if trajectory is not None else []
+        spin_is_planned = "tool_gripper_z_joint" in trajectory_joint_names
+        if not spin_is_planned:
+            self._set_runtime_gripper_spin_deg(gripper_spin_deg)
+        else:
+            self.get_logger().info(
+                f"Executing grasp with tool_gripper_z_joint inside MoveIt trajectory "
+                f"(selected spin={gripper_spin_deg:.1f}deg)."
+            )
         if not self.execute:
             self.last_grasp_record = record
             return True
-        if not self._execute_joint_trajectory(plan_result["trajectory"]):
+        if not self._execute_joint_trajectory(trajectory):
             return False
+        if spin_is_planned:
+            self.current_gripper_spin_deg = self._trajectory_final_joint_deg(trajectory, "tool_gripper_z_joint", gripper_spin_deg)
         reached = self._verify_reached_pose(target_pose)
         if reached:
             self.last_grasp_record = record
         return reached
+
+    def _trajectory_final_joint_deg(self, trajectory, joint_name: str, fallback_deg: float) -> float:
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        points = list(trajectory.joint_trajectory.points)
+        if joint_name not in joint_names or not points:
+            return float(fallback_deg)
+        joint_index = joint_names.index(joint_name)
+        final_point = points[-1]
+        if len(final_point.positions) <= joint_index:
+            return float(fallback_deg)
+        return math.degrees(float(final_point.positions[joint_index]))
 
     def _gripper_spin_deg_for_entry(self, entry: dict[str, object]) -> float:
         if str(entry["side"]) == "left":
@@ -739,13 +778,6 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         target_tolerance = float(self.get_parameter("target_tolerance").value)
         axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
-        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
-
-        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
-            reasons.append(
-                f"tool0 is below tool_gripper_link in world Z "
-                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
-            )
         if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
             reasons.append(
                 f"rod is not parallel to tomato Z "

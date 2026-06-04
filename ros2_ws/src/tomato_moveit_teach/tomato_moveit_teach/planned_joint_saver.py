@@ -34,7 +34,7 @@ class PlannedJointSaver(Node):
         )
         self.declare_parameter(
             "gripper_joint_names",
-            ["tool_gripper_z_joint"],
+            ["tool_bend_joint", "tool_gripper_z_joint"],
             ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
         )
 

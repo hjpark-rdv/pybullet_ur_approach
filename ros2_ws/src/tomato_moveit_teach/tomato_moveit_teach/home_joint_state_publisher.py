@@ -25,6 +25,7 @@ class HomeJointStatePublisher(Node):
                 "wrist_1_joint",
                 "wrist_2_joint",
                 "wrist_3_joint",
+                "tool_bend_joint",
                 "tool_gripper_z_joint",
             ],
         )
@@ -32,11 +33,12 @@ class HomeJointStatePublisher(Node):
             "joint_positions",
             [
                 -1.1256962945600013,
-                -2.831517111944237,
+                -2.2689280275926285,
                 2.305018035673961,
                 -1.1451427704090937,
                 -1.6116257997345218,
                 -2.2391028814854868,
+                -math.pi / 4.0,
                 math.pi,
             ],
         )
@@ -156,7 +158,7 @@ class HomeJointStatePublisher(Node):
                 "sec": int(now.sec),
                 "nanosec": int(now.nanosec),
             },
-            "planning_group": "ur5_arm",
+            "planning_group": "ur5_harvest",
             "joint_names": list(self.joint_names),
             "joint_positions_rad": positions_rad,
             "joint_positions_deg": {name: math.degrees(value) for name, value in positions_rad.items()},

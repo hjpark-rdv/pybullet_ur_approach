@@ -8,7 +8,7 @@ joint_limits:
     has_acceleration_limits: false
   shoulder_lift_joint:
     has_position_limits: true
-    min_position: -3.14159265359
+    min_position: -2.26892802759
     max_position: 0.78539816339
     has_velocity_limits: true
     max_velocity: 3.14159
@@ -41,8 +41,17 @@ joint_limits:
     has_velocity_limits: true
     max_velocity: 3.14159
     has_acceleration_limits: false
+  tool_bend_joint:
+    has_position_limits: true
+    min_position: -0.78539816339
+    max_position: 0.78539816339
+    has_velocity_limits: true
+    max_velocity: 1.5708
+    has_acceleration_limits: false
   tool_gripper_z_joint:
-    has_position_limits: false
+    has_position_limits: true
+    min_position: 0.0
+    max_position: 3.14159265359
     has_velocity_limits: true
     max_velocity: 3.14159
     has_acceleration_limits: false

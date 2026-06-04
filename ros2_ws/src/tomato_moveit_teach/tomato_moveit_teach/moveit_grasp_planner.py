@@ -33,6 +33,14 @@ OPENING = 0.0875 * 0.60
 FINGER_THICKNESS = 0.007
 GRASP_Z = PALM_DEPTH + FINGER_LEN * 0.62
 FINGERTIP_Z = PALM_DEPTH + FINGER_LEN
+ROBOT_ARM_JOINTS = (
+    "shoulder_pan_joint",
+    "shoulder_lift_joint",
+    "elbow_joint",
+    "wrist_1_joint",
+    "wrist_2_joint",
+    "wrist_3_joint",
+)
 
 
 class MoveItGraspPlanner(Node):
@@ -43,7 +51,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("move_group_action", "/move_action")
         self.declare_parameter("trajectory_controller_action", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("group_name", "ur5_harvest")
-        self.declare_parameter("target_link", "tool_tip_link")
+        self.declare_parameter("target_link", "grasp_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
         self.declare_parameter("tomato_radius_scale", 0.5)
@@ -67,7 +75,6 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("blue_alignment_tolerance_deg", 6.0)
         self.declare_parameter("min_grasp_tf_z_above_center", 0.005)
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
-        self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
         self.declare_parameter("tool_length", 0.15)
         self.declare_parameter("tool_radius", 0.006)
         self.declare_parameter("tool_tilt_x_deg", 0.0)
@@ -84,8 +91,9 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("wrist_2_start_goal_constraint_deg", 90.0)
         self.declare_parameter("start_relative_joint_constraint_weight", 1.0)
         self.declare_parameter("use_trajectory_naturalness_filter", True)
-        self.declare_parameter("use_wrist2_vine_guard", False)
+        self.declare_parameter("use_wrist2_vine_guard", True)
         self.declare_parameter("wrist2_vine_guard_link", "wrist_2_link")
+        self.declare_parameter("wrist2_vine_guard_links", ["wrist_2_link", "wrist_3_link", "tool0"])
         self.declare_parameter("wrist2_vine_guard_margin", 0.0)
         self.declare_parameter("wrist2_vine_guard_sample_stride", 1)
         self.declare_parameter("max_trajectory_waypoint_jump_deg", 90.0)
@@ -201,6 +209,26 @@ class MoveItGraspPlanner(Node):
 
     def _move_group_to_pose(self, target_pose: Pose, plan_only: bool | None = None) -> dict[str, object]:
         return self._move_group_to_constraints(self._pose_constraint(target_pose), plan_only, "pose")
+
+    def _move_group_to_pose_with_joint_constraints(
+        self,
+        target_pose: Pose,
+        joint_positions: dict[str, float],
+        tolerance: float = 0.002,
+        plan_only: bool | None = None,
+        goal_label: str = "pose_with_joints",
+    ) -> dict[str, object]:
+        constraints = self._pose_constraint(target_pose)
+        constraints.name = goal_label
+        for joint_name, joint_position in joint_positions.items():
+            joint_constraint = JointConstraint()
+            joint_constraint.joint_name = str(joint_name)
+            joint_constraint.position = float(joint_position)
+            joint_constraint.tolerance_above = float(tolerance)
+            joint_constraint.tolerance_below = float(tolerance)
+            joint_constraint.weight = 1.0
+            constraints.joint_constraints.append(joint_constraint)
+        return self._move_group_to_constraints(constraints, plan_only, goal_label)
 
     def _joint_state_callback(self, msg: JointState) -> None:
         self.latest_joint_positions = {
@@ -440,15 +468,24 @@ class MoveItGraspPlanner(Node):
         position_array = np.array(positions, dtype=float)
         step_deltas = np.diff(position_array, axis=0) if len(position_array) > 1 else np.zeros((0, len(joint_names)))
         abs_steps = np.abs(step_deltas)
-        joint_path_motion = np.sum(abs_steps, axis=0) if len(abs_steps) else np.zeros(len(joint_names))
-        start_goal_delta = np.abs(position_array[-1] - position_array[0])
-        total_path_motion = float(np.sum(joint_path_motion))
-        max_joint_path_motion = float(np.max(joint_path_motion)) if len(joint_path_motion) else 0.0
-        max_waypoint_jump = float(np.max(abs_steps)) if len(abs_steps) else 0.0
-        max_start_goal_delta = float(np.max(start_goal_delta)) if len(start_goal_delta) else 0.0
+        joint_path_motion_all = np.sum(abs_steps, axis=0) if len(abs_steps) else np.zeros(len(joint_names))
+        start_goal_delta_all = np.abs(position_array[-1] - position_array[0])
+        arm_indices = [index for index, name in enumerate(joint_names) if name in ROBOT_ARM_JOINTS]
+        metric_indices = arm_indices if arm_indices else list(range(len(joint_names)))
+        metric_abs_steps = abs_steps[:, metric_indices] if len(abs_steps) and metric_indices else np.zeros((0, 0))
+        metric_joint_path_motion = (
+            joint_path_motion_all[metric_indices] if metric_indices else np.zeros(0, dtype=float)
+        )
+        metric_start_goal_delta = (
+            start_goal_delta_all[metric_indices] if metric_indices else np.zeros(0, dtype=float)
+        )
+        total_path_motion = float(np.sum(metric_joint_path_motion))
+        max_joint_path_motion = float(np.max(metric_joint_path_motion)) if len(metric_joint_path_motion) else 0.0
+        max_waypoint_jump = float(np.max(metric_abs_steps)) if metric_abs_steps.size else 0.0
+        max_start_goal_delta = float(np.max(metric_start_goal_delta)) if len(metric_start_goal_delta) else 0.0
 
-        path_by_joint = {name: float(value) for name, value in zip(joint_names, joint_path_motion)}
-        start_goal_by_joint = {name: float(value) for name, value in zip(joint_names, start_goal_delta)}
+        path_by_joint = {name: float(value) for name, value in zip(joint_names, joint_path_motion_all)}
+        start_goal_by_joint = {name: float(value) for name, value in zip(joint_names, start_goal_delta_all)}
         reference_delta_by_joint = self._trajectory_reference_delta_by_joint(joint_names, position_array)
         wrist2_vine_guard = self._wrist2_vine_guard_metrics(joint_names, position_array)
         score = (
@@ -462,6 +499,7 @@ class MoveItGraspPlanner(Node):
             "valid": True,
             "joint_names": joint_names,
             "point_count": len(points),
+            "naturalness_metric_joints": [joint_names[index] for index in metric_indices],
             "score": float(score),
             "planning_time": float(planning_time),
             "total_path_motion": total_path_motion,
@@ -478,11 +516,15 @@ class MoveItGraspPlanner(Node):
         if not bool(self.get_parameter("use_wrist2_vine_guard").value):
             return {"enabled": False}
 
-        link_name = str(self.get_parameter("wrist2_vine_guard_link").value)
-        try:
-            chain = self._fk_chain_to_link(link_name)
-        except RuntimeError as exc:
-            return {"enabled": True, "ok": False, "reason": str(exc), "link_name": link_name}
+        link_names = [str(value) for value in self.get_parameter("wrist2_vine_guard_links").value]
+        if not link_names:
+            link_names = [str(self.get_parameter("wrist2_vine_guard_link").value)]
+        chains = []
+        for link_name in link_names:
+            try:
+                chains.append((link_name, self._fk_chain_to_link(link_name)))
+            except RuntimeError as exc:
+                return {"enabled": True, "ok": False, "reason": str(exc), "link_name": link_name}
 
         vine_mid_xy = ((self.main_start + self.main_end) * 0.5)[:2]
         robot_to_vine = np.array(vine_mid_xy, dtype=float)
@@ -507,16 +549,19 @@ class MoveItGraspPlanner(Node):
         worst_projection = 0.0
         worst_index = 0
         worst_position = np.zeros(3, dtype=float)
+        worst_link_name = link_names[0]
         for index in sample_indices:
             joint_positions = {name: float(value) for name, value in zip(joint_names, position_array[index])}
-            link_position = self._fk_link_position(chain, joint_positions)
-            projection = float(np.dot(link_position[:2], direction))
-            over = projection - vine_projection - margin
-            if over > max_over:
-                max_over = over
-                worst_projection = projection
-                worst_index = int(index)
-                worst_position = link_position
+            for link_name, chain in chains:
+                link_position = self._fk_link_position(chain, joint_positions)
+                projection = float(np.dot(link_position[:2], direction))
+                over = projection - vine_projection - margin
+                if over > max_over:
+                    max_over = over
+                    worst_projection = projection
+                    worst_index = int(index)
+                    worst_position = link_position
+                    worst_link_name = link_name
 
         if max_over == -float("inf"):
             max_over = 0.0
@@ -524,7 +569,8 @@ class MoveItGraspPlanner(Node):
         return {
             "enabled": True,
             "ok": bool(max_over <= 0.0),
-            "link_name": link_name,
+            "link_name": worst_link_name,
+            "link_names": list(link_names),
             "max_over_vine": float(max_over),
             "margin": float(margin),
             "vine_projection": float(vine_projection),
@@ -750,9 +796,12 @@ class MoveItGraspPlanner(Node):
         guard_note = ""
         if isinstance(wrist2_guard, dict) and bool(wrist2_guard.get("enabled", False)):
             if "max_over_vine" in wrist2_guard:
-                guard_note = f" wrist2_over_vine={float(wrist2_guard['max_over_vine']):+.4f}m"
+                guard_note = (
+                    f" vine_guard_link={wrist2_guard.get('link_name', 'unknown')}"
+                    f" vine_guard_over={float(wrist2_guard['max_over_vine']):+.4f}m"
+                )
             else:
-                guard_note = " wrist2_over_vine=unavailable"
+                guard_note = " vine_guard_over=unavailable"
         return (
             f"score={float(metrics['score']):.3f} "
             f"points={int(metrics['point_count'])} "
@@ -881,13 +930,6 @@ class MoveItGraspPlanner(Node):
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
         min_grasp_z = float(self.get_parameter("min_grasp_tf_z_above_center").value)
         min_tool_tip_z = float(self.get_parameter("min_tool_tip_z_above_center").value)
-        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
-
-        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
-            reasons.append(
-                f"tool0 is below tool_gripper_link in world Z "
-                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
-            )
         if float(candidate["grasp_tf_z_above_center"]) < min_grasp_z:
             reasons.append(
                 f"grasp_tf is below required world-Z height "
@@ -931,13 +973,6 @@ class MoveItGraspPlanner(Node):
         target_tolerance = float(self.get_parameter("target_tolerance").value)
         axis_tolerance = float(self.get_parameter("rule_axis_tolerance_deg").value)
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
-        min_tool0_gripper_z = float(self.get_parameter("min_tool0_z_above_gripper_link").value)
-
-        if float(candidate["tool0_z_minus_gripper_link_z"]) < min_tool0_gripper_z:
-            reasons.append(
-                f"tool0 is below tool_gripper_link in world Z "
-                f"({candidate['tool0_z_minus_gripper_link_z']:.4f} < {min_tool0_gripper_z:.4f})"
-            )
         if float(candidate["rod_tomato_z_parallel_angle_deg"]) > axis_tolerance:
             reasons.append(
                 f"rod is not parallel to tomato Z "

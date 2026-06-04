@@ -4,7 +4,7 @@ tomato_radius_scale: 0.5
 tomato_z_spin_deg: -40.0
 base_frame: base_link
 tomato_frame: tomato_tf
-tool_frame: tool_tip_link
+tool_frame: grasp_tf
 tool_tilt_x_deg: 0.0
 tool_tilt_y_deg: -45.0
 tool_bend_straight_ratio: 0.5
