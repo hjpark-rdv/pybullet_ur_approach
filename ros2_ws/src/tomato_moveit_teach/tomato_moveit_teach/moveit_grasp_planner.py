@@ -68,8 +68,11 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("min_tool_tip_z_above_center", 0.005)
         self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
         self.declare_parameter("tool_length", 0.15)
+        self.declare_parameter("tool_radius", 0.006)
         self.declare_parameter("tool_tilt_x_deg", 0.0)
         self.declare_parameter("tool_tilt_y_deg", -45.0)
+        self.declare_parameter("tool_bend_straight_ratio", 0.5)
+        self.declare_parameter("tool_gripper_under_offset_ratio", 0.5)
         self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
@@ -113,8 +116,16 @@ class MoveItGraspPlanner(Node):
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
         self.tool_length = float(self.get_parameter("tool_length").value)
+        self.tool_radius = float(self.get_parameter("tool_radius").value)
         self.tool_tilt_x_rad = math.radians(float(self.get_parameter("tool_tilt_x_deg").value))
         self.tool_tilt_y_rad = math.radians(float(self.get_parameter("tool_tilt_y_deg").value))
+        self.tool_bend_straight_ratio = min(
+            max(float(self.get_parameter("tool_bend_straight_ratio").value), 0.0),
+            0.95,
+        )
+        self.tool_gripper_under_offset_ratio = float(
+            self.get_parameter("tool_gripper_under_offset_ratio").value
+        )
         self.gripper_opening = float(self.get_parameter("gripper_opening").value)
         self.gripper_x_roll_rad = math.radians(float(self.get_parameter("gripper_x_roll_deg").value))
         self.gripper_z_rot_rad = math.radians(float(self.get_parameter("gripper_z_rot_deg").value))
@@ -1085,9 +1096,13 @@ class MoveItGraspPlanner(Node):
         return ry @ rx
 
     def _tool_tip_offset_from_tool0(self) -> np.ndarray:
-        tool_tip_x = self.tool_length * math.cos(self.tool_tilt_y_rad)
-        tool_tip_z = -self.tool_length * math.sin(self.tool_tilt_y_rad)
-        return np.array([tool_tip_x, 0.0, tool_tip_z], dtype=float)
+        straight_len = self.tool_length * self.tool_bend_straight_ratio
+        slanted_len = self.tool_length - straight_len
+        tool_tip_x = straight_len + slanted_len * math.cos(self.tool_tilt_y_rad)
+        tool_tip_z = -slanted_len * math.sin(self.tool_tilt_y_rad)
+        under_offset = self.tool_radius * 5.0 * self.tool_gripper_under_offset_ratio
+        local_z = self._tool_tilt_matrix()[:, 2]
+        return np.array([tool_tip_x, 0.0, tool_tip_z], dtype=float) + local_z * under_offset
 
     def _candidate_metrics(
         self,

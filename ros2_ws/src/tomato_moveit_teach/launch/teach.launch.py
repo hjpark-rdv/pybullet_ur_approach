@@ -21,6 +21,8 @@ def load_robot_description(
     tool_radius: float,
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
+    tool_bend_straight_ratio: float,
+    tool_gripper_under_offset_ratio: float,
     gripper_opening: float,
     gripper_x_roll_deg: float,
     gripper_z_rot_rad: float,
@@ -35,6 +37,8 @@ def load_robot_description(
         tool_radius,
         tool_tilt_x_deg,
         tool_tilt_y_deg,
+        tool_bend_straight_ratio,
+        tool_gripper_under_offset_ratio,
         gripper_opening,
         gripper_x_roll_deg,
         gripper_z_rot_rad,
@@ -47,6 +51,8 @@ def append_tool_gripper(
     tool_radius: float,
     tool_tilt_x_deg: float,
     tool_tilt_y_deg: float,
+    tool_bend_straight_ratio: float,
+    tool_gripper_under_offset_ratio: float,
     gripper_opening: float,
     gripper_x_roll_deg: float,
     gripper_z_rot_rad: float,
@@ -59,8 +65,79 @@ def append_tool_gripper(
     tool_tilt_x_rad = float(tool_tilt_x_deg) * 3.141592653589793 / 180.0
     tool_tilt_y_rad = float(tool_tilt_y_deg) * 3.141592653589793 / 180.0
     gripper_x_roll_rad = float(gripper_x_roll_deg) * 3.141592653589793 / 180.0
-    tool_tip_x = float(tool_length) * math.cos(tool_tilt_y_rad)
-    tool_tip_z = -float(tool_length) * math.sin(tool_tilt_y_rad)
+    motor_box_narrow = float(tool_radius) * 4.2
+    motor_box_long = float(tool_radius) * 11.7
+    motor_box_z = float(tool_radius) * 8.0
+    bend_motor_y = max(motor_box_long - 0.01, 0.001)
+    straight_ratio = min(max(float(tool_bend_straight_ratio), 0.0), 0.95)
+    straight_len = float(tool_length) * straight_ratio
+    slanted_len = max(float(tool_length) - straight_len, 0.0)
+    tool_box_thickness = float(tool_radius) * 5.0
+    straight_tool_box_thickness = tool_box_thickness * 1.5
+    under_offset = tool_box_thickness * float(tool_gripper_under_offset_ratio)
+    tool_tip_x = straight_len + slanted_len * math.cos(tool_tilt_y_rad)
+    tool_tip_z = -slanted_len * math.sin(tool_tilt_y_rad)
+    local_z_x = math.sin(tool_tilt_y_rad) * math.cos(tool_tilt_x_rad)
+    local_z_y = -math.sin(tool_tilt_x_rad)
+    local_z_z = math.cos(tool_tilt_y_rad) * math.cos(tool_tilt_x_rad)
+    gripper_mount_x = tool_tip_x + local_z_x * under_offset
+    gripper_mount_y = local_z_y * under_offset
+    gripper_mount_z = tool_tip_z + local_z_z * under_offset
+    slanted_center_x = straight_len + slanted_len * math.cos(tool_tilt_y_rad) * 0.5
+    slanted_center_z = -slanted_len * math.sin(tool_tilt_y_rad) * 0.5
+    bend_motor_z = -tool_box_thickness * 0.5
+
+    rod_shapes = ""
+    if straight_len > 1e-6:
+        rod_shapes += f"""
+    <visual>
+      <origin xyz="{straight_len * 0.5:.6f} 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{straight_len:.6f} {straight_tool_box_thickness:.6f} {straight_tool_box_thickness:.6f}"/>
+      </geometry>
+      <material name="tool_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="{straight_len * 0.5:.6f} 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{straight_len:.6f} {straight_tool_box_thickness:.6f} {straight_tool_box_thickness:.6f}"/>
+      </geometry>
+    </collision>"""
+    if slanted_len > 1e-6:
+        rod_shapes += f"""
+    <visual>
+      <origin xyz="{slanted_center_x:.6f} 0 {slanted_center_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+      <geometry>
+        <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
+      </geometry>
+      <material name="tool_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="{slanted_center_x:.6f} 0 {slanted_center_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+      <geometry>
+        <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
+      </geometry>
+    </collision>"""
+    bend_motor_xml = ""
+    if straight_len > 1e-6 and slanted_len > 1e-6:
+        bend_motor_xml = f"""
+  <link name="tool_bend_motor_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{motor_box_narrow:.6f} {bend_motor_y:.6f} {motor_box_z:.6f}"/>
+      </geometry>
+      <material name="bend_motor_gray">
+        <color rgba="0.45 0.45 0.45 1.0"/>
+      </material>
+    </visual>
+  </link>
+  <joint name="tool0_to_tool_bend_motor" type="fixed">
+    <parent link="tool0"/>
+    <child link="tool_bend_motor_link"/>
+    <origin xyz="{straight_len:.6f} 0 {bend_motor_z:.6f}" rpy="0 0 0"/>
+  </joint>
+"""
 
     tool_xml = f"""
   <material name="tool_yellow">
@@ -81,40 +158,43 @@ def append_tool_gripper(
   <material name="gripper_orange_tip">
     <color rgba="1.0 0.80 0.0 1.0"/>
   </material>
+  <material name="gripper_motor">
+    <color rgba="0.12 0.16 0.20 1.0"/>
+  </material>
+  <material name="bend_motor_gray">
+    <color rgba="0.45 0.45 0.45 1.0"/>
+  </material>
 
   <link name="tool_rod_link">
-    <visual>
-      <origin xyz="{tool_length * 0.5:.6f} 0 0" rpy="0 1.57079632679 0"/>
-      <geometry>
-        <cylinder radius="{tool_radius:.6f}" length="{tool_length:.6f}"/>
-      </geometry>
-      <material name="tool_yellow"/>
-    </visual>
-    <collision>
-      <origin xyz="{tool_length * 0.5:.6f} 0 0" rpy="0 1.57079632679 0"/>
-      <geometry>
-        <cylinder radius="{tool_radius:.6f}" length="{tool_length:.6f}"/>
-      </geometry>
-    </collision>
+{rod_shapes}
   </link>
   <joint name="tool0_to_tool_rod" type="fixed">
     <parent link="tool0"/>
     <child link="tool_rod_link"/>
-    <origin xyz="0 0 0" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
   </joint>
+{bend_motor_xml}
 
   <link name="tool_tip_link"/>
   <joint name="tool0_to_tool_tip" type="fixed">
     <parent link="tool0"/>
     <child link="tool_tip_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="{gripper_mount_x:.6f} {gripper_mount_y:.6f} {gripper_mount_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
   </joint>
 
-  <link name="tool_gripper_spin_link"/>
+  <link name="tool_gripper_spin_link">
+    <visual>
+      <origin xyz="0 0 {-motor_box_z * 0.5:.6f}" rpy="0 0 0"/>
+      <geometry>
+        <box size="{motor_box_long:.6f} {motor_box_narrow:.6f} {motor_box_z:.6f}"/>
+      </geometry>
+      <material name="gripper_motor"/>
+    </visual>
+  </link>
   <joint name="tool_gripper_z_joint" type="continuous">
     <parent link="tool0"/>
     <child link="tool_gripper_spin_link"/>
-    <origin xyz="{tool_tip_x:.6f} 0 {tool_tip_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
+    <origin xyz="{gripper_mount_x:.6f} {gripper_mount_y:.6f} {gripper_mount_z:.6f}" rpy="{tool_tilt_x_rad:.12f} {tool_tilt_y_rad:.12f} 0"/>
     <axis xyz="0 0 1"/>
     <limit effort="1.0" velocity="3.14159265359"/>
   </joint>
@@ -228,6 +308,10 @@ def launch_setup(context, *args, **kwargs):
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
     tool_tilt_y_deg = float(LaunchConfiguration("tool_tilt_y_deg").perform(context))
+    tool_bend_straight_ratio = float(LaunchConfiguration("tool_bend_straight_ratio").perform(context))
+    tool_gripper_under_offset_ratio = float(
+        LaunchConfiguration("tool_gripper_under_offset_ratio").perform(context)
+    )
     gripper_opening = float(LaunchConfiguration("gripper_opening").perform(context))
     gripper_x_roll_deg = float(LaunchConfiguration("gripper_x_roll_deg").perform(context))
     gripper_z_rot_deg = float(LaunchConfiguration("gripper_z_rot_deg").perform(context))
@@ -304,6 +388,8 @@ def launch_setup(context, *args, **kwargs):
             tool_radius,
             tool_tilt_x_deg,
             tool_tilt_y_deg,
+            tool_bend_straight_ratio,
+            tool_gripper_under_offset_ratio,
             gripper_opening,
             gripper_x_roll_deg,
             gripper_z_rot,
@@ -483,6 +569,8 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
             DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
+            DeclareLaunchArgument("tool_bend_straight_ratio", default_value="0.5"),
+            DeclareLaunchArgument("tool_gripper_under_offset_ratio", default_value="0.5"),
             DeclareLaunchArgument("gripper_opening", default_value="0.0875"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="180.0"),
