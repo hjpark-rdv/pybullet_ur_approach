@@ -33,6 +33,7 @@ Environment overrides:
   MAX_TOMATOES
   CONTINUE_ON_FAILURE
   TAUGHT_TOMATO_Z_SPIN_DEG
+  TOMATO_RADIUS_SCALE
   GRIPPER_OPENING
 EOF
   exit 0
@@ -43,7 +44,8 @@ tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-0}}"
 max_tomatoes="${3:-${MAX_TOMATOES:-0}}"
 continue_on_failure="${4:-${CONTINUE_ON_FAILURE:-true}}"
 taught_tomato_z_spin_deg="${5:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
-gripper_opening="${GRIPPER_OPENING:-0.0875}"
+tomato_radius_scale="${TOMATO_RADIUS_SCALE:-0.5}"
+gripper_opening="${GRIPPER_OPENING:-0.0525}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -56,6 +58,7 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p side:="${side}" \
   -p tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   -p taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  -p tomato_radius_scale:="${tomato_radius_scale}" \
   -p gripper_opening:="${gripper_opening}" \
   -p max_tomatoes:="${max_tomatoes}" \
   -p include_target_tomato:=true \

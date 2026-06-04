@@ -25,6 +25,7 @@ class TomatoSceneNode(Node):
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
         self.declare_parameter("object_radius", 0.036, numeric_descriptor)
+        self.declare_parameter("tomato_radius_scale", 0.5, numeric_descriptor)
         self.declare_parameter("main_vine_visual_length_scale", 5.0, numeric_descriptor)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
@@ -74,6 +75,8 @@ class TomatoSceneNode(Node):
         self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_position = self.base_object_position.copy()
         self.object_radius = float(self.get_parameter("object_radius").value)
+        self.tomato_radius_scale = float(self.get_parameter("tomato_radius_scale").value)
+        self.tomato_radius = self.object_radius * self.tomato_radius_scale
         self.main_vine_visual_length_scale = float(self.get_parameter("main_vine_visual_length_scale").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
@@ -138,6 +141,11 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "object_radius":
                     self.object_radius = float(parameter.value)
+                    self.tomato_radius = self.object_radius * self.tomato_radius_scale
+                    layout_changed = True
+                elif parameter.name == "tomato_radius_scale":
+                    self.tomato_radius_scale = float(parameter.value)
+                    self.tomato_radius = self.object_radius * self.tomato_radius_scale
                     layout_changed = True
                 elif parameter.name == "main_vine_visual_length_scale":
                     self.main_vine_visual_length_scale = float(parameter.value)
@@ -399,7 +407,7 @@ class TomatoSceneNode(Node):
                 if self.include_target_branch_collision:
                     objects.append(self._remove_collision_object("target_branch"))
         elif self.include_target_tomato_collision and "target_tomato" not in suppressed:
-            objects.append(self._sphere_collision_object("target_tomato", self.object_position, self.object_radius))
+            objects.append(self._sphere_collision_object("target_tomato", self.object_position, self.tomato_radius))
         if (
             self.include_target_branch_collision
             and not target_harvested
@@ -477,7 +485,7 @@ class TomatoSceneNode(Node):
                 self._sphere_collision_object(
                     object_id,
                     entry["position"],
-                    self.object_radius,
+                    self.tomato_radius,
                 )
             )
         return objects
@@ -572,12 +580,21 @@ class TomatoSceneNode(Node):
             for ns, marker_ids in (
                 ("target_tomato", [0]),
                 ("tomato_positive_x_surface", [1]),
-                ("target_branch", [3]),
                 ("target_calyx_stem", [4]),
                 ("target_calyx_leaf", list(range(5, 11))),
             ):
                 for delete_id in marker_ids:
                     markers.markers.append(self._delete_marker(delete_id, stamp, ns))
+            markers.markers.append(
+                self._cylinder_marker(
+                    3,
+                    stamp,
+                    "target_branch",
+                    self.branch_start,
+                    self.calyx_tip,
+                    self.object_radius * 0.06,
+                )
+            )
         else:
             marker_id = 0
             markers.markers.append(
@@ -586,7 +603,7 @@ class TomatoSceneNode(Node):
                     stamp,
                     "target_tomato",
                     self.object_position,
-                    self.object_radius,
+                    self.tomato_radius,
                     [0.92, 0.05, 0.035, 1.0],
                 )
             )
@@ -609,7 +626,7 @@ class TomatoSceneNode(Node):
             )
             marker_id += 1
 
-            stem_start = self.object_position + self.stem_axis * self.object_radius
+            stem_start = self.object_position + self.stem_axis * self.tomato_radius
             stem_end = self.calyx_tip
             markers.markers.append(
                 self._cylinder_marker(
@@ -618,7 +635,7 @@ class TomatoSceneNode(Node):
                     "target_calyx_stem",
                     stem_start,
                     stem_end,
-                    self.object_radius * 0.11,
+                    self.tomato_radius * 0.11,
                     [0.02, 0.66, 0.12, 1.0],
                 )
             )
@@ -642,7 +659,7 @@ class TomatoSceneNode(Node):
                     stamp,
                     "target_tomato",
                     self.object_position,
-                    self.object_radius,
+                    self.tomato_radius,
                     [0.92, 0.05, 0.035, 1.0],
                 )
             )
@@ -864,7 +881,7 @@ class TomatoSceneNode(Node):
     def _target_vine_points(self):
         node_z = float(self.base_object_position[2] + self.object_radius * 1.25)
         branch_start = self._point_on_segment_at_z(self.main_start, self.main_end, node_z)
-        calyx_tip = self.object_position + self.stem_axis * (self.object_radius * 1.26 + 0.01)
+        calyx_tip = self.object_position + self.stem_axis * (self.tomato_radius * 1.26 + 0.01)
         return branch_start, calyx_tip
 
     def _tomato_layout_entries(self):
@@ -893,7 +910,7 @@ class TomatoSceneNode(Node):
             branch_start = self._spin_point_around_main_vine(base_branch_start)
             base_stem_axis = target_stem_axis(base_tomato_pos)
             stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
-            calyx_tip = tomato_pos + stem_axis * (self.object_radius * 1.26 + 0.01)
+            calyx_tip = tomato_pos + stem_axis * (self.tomato_radius * 1.26 + 0.01)
             branch_vector = calyx_tip - branch_start
             branch_distance = float(np.linalg.norm(branch_vector))
             if branch_distance < 1e-6:
@@ -929,13 +946,36 @@ class TomatoSceneNode(Node):
             marker_id = int(entry["index"])
             if f"other_tomato_{marker_id}" in harvested:
                 markers.markers.append(self._delete_marker(marker_id, stamp, "other_tomato"))
-                markers.markers.append(self._delete_marker(marker_id * 2, stamp, "other_branch"))
-                markers.markers.append(self._delete_marker(marker_id * 2 + 1, stamp, "other_branch"))
                 markers.markers.append(self._delete_marker(marker_id, stamp, "other_calyx_stem"))
                 for leaf_index in range(6):
                     markers.markers.append(
                         self._delete_marker(marker_id * 10 + leaf_index, stamp, "other_calyx_leaf")
                     )
+                branch_start = np.array(entry["branch_start"], dtype=float)
+                branch_elbow = np.array(entry["branch_elbow"], dtype=float)
+                calyx_tip = np.array(entry["calyx_tip"], dtype=float)
+                markers.markers.append(
+                    self._cylinder_marker(
+                        marker_id * 2,
+                        stamp,
+                        "other_branch",
+                        branch_start,
+                        branch_elbow,
+                        self.object_radius * 0.06,
+                        [0.25, 0.42, 0.20, 1.0],
+                    )
+                )
+                markers.markers.append(
+                    self._cylinder_marker(
+                        marker_id * 2 + 1,
+                        stamp,
+                        "other_branch",
+                        branch_elbow,
+                        calyx_tip,
+                        self.object_radius * 0.06,
+                        [0.25, 0.42, 0.20, 1.0],
+                    )
+                )
                 continue
             tomato_pos = np.array(entry["position"], dtype=float)
             base_stem_axis = np.array(entry["base_stem_axis"], dtype=float)
@@ -951,7 +991,7 @@ class TomatoSceneNode(Node):
                     stamp,
                     "other_tomato",
                     tomato_pos,
-                    self.object_radius,
+                    self.tomato_radius,
                     [0.92, 0.05, 0.035, 1.0],
                 )
             )
@@ -982,9 +1022,9 @@ class TomatoSceneNode(Node):
                     marker_id,
                     stamp,
                     "other_calyx_stem",
-                    tomato_pos + stem_axis * self.object_radius,
+                    tomato_pos + stem_axis * self.tomato_radius,
                     calyx_tip,
-                    self.object_radius * 0.11,
+                    self.tomato_radius * 0.11,
                     [0.02, 0.66, 0.12, 1.0],
                 )
             )
@@ -1021,8 +1061,8 @@ class TomatoSceneNode(Node):
 
     def _tomato_positive_x_ring_marker(self, marker_id, stamp) -> Marker:
         tomato_x_axis, tomato_y_axis, tomato_z_axis = self._tomato_frame_axes()
-        center = self.object_position + tomato_x_axis * self.object_radius * 1.018
-        ring_radius = self.object_radius * 0.18
+        center = self.object_position + tomato_x_axis * self.tomato_radius * 1.018
+        ring_radius = self.tomato_radius * 0.18
 
         marker = Marker()
         marker.header.frame_id = self.base_frame
@@ -1032,7 +1072,7 @@ class TomatoSceneNode(Node):
         marker.type = Marker.LINE_STRIP
         marker.action = Marker.ADD
         marker.pose.orientation.w = 1.0
-        marker.scale.x = self.object_radius * 0.045
+        marker.scale.x = self.tomato_radius * 0.045
         marker.color.r = 0.42
         marker.color.g = 0.02
         marker.color.b = 0.95
@@ -1091,7 +1131,7 @@ class TomatoSceneNode(Node):
         object_position = np.array(object_position, dtype=float)
         angle = 2.0 * math.pi * leaf_index / 6.0
         radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
-        center = object_position + axis * (self.object_radius * 1.04) + radial * (self.object_radius * 0.24)
+        center = object_position + axis * (self.tomato_radius * 1.04) + radial * (self.tomato_radius * 0.24)
         marker = Marker()
         marker.header.frame_id = self.base_frame
         marker.header.stamp = stamp
@@ -1107,9 +1147,9 @@ class TomatoSceneNode(Node):
         marker.pose.orientation.y = qy
         marker.pose.orientation.z = qz
         marker.pose.orientation.w = qw
-        marker.scale.x = self.object_radius * 0.72
-        marker.scale.y = self.object_radius * 0.20
-        marker.scale.z = self.object_radius * 0.08
+        marker.scale.x = self.tomato_radius * 0.72
+        marker.scale.y = self.tomato_radius * 0.20
+        marker.scale.z = self.tomato_radius * 0.08
         marker.color.r = 0.0
         marker.color.g = 0.52
         marker.color.b = 0.08

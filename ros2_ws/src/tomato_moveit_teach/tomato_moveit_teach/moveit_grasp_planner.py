@@ -28,8 +28,8 @@ from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axi
 
 
 PALM_DEPTH = 0.012
-FINGER_LEN = 0.075
-OPENING = 0.0875
+FINGER_LEN = 0.075 * 0.70
+OPENING = 0.0875 * 0.60
 FINGER_THICKNESS = 0.007
 GRASP_Z = PALM_DEPTH + FINGER_LEN * 0.62
 FINGERTIP_Z = PALM_DEPTH + FINGER_LEN
@@ -46,6 +46,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("target_link", "tool_tip_link")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         self.declare_parameter("object_radius", 0.036)
+        self.declare_parameter("tomato_radius_scale", 0.5)
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
@@ -110,6 +111,8 @@ class MoveItGraspPlanner(Node):
         self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_position = self.base_object_position.copy()
         self.object_radius = float(self.get_parameter("object_radius").value)
+        self.tomato_radius_scale = float(self.get_parameter("tomato_radius_scale").value)
+        self.tomato_radius = self.object_radius * self.tomato_radius_scale
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
@@ -765,7 +768,7 @@ class MoveItGraspPlanner(Node):
 
     def _grasp_precision_score(self, candidate: dict[str, object]) -> float:
         target_tolerance = max(float(self.get_parameter("target_tolerance").value), 1e-6)
-        x_axis_tolerance = max(min(target_tolerance, self.object_radius * 0.15), 1e-6)
+        x_axis_tolerance = max(min(target_tolerance, self.tomato_radius * 0.15), 1e-6)
         axis_tolerance = max(float(self.get_parameter("rule_axis_tolerance_deg").value), 1e-6)
         blue_alignment_tolerance = max(float(self.get_parameter("blue_alignment_tolerance_deg").value), 1e-6)
         contact_weight = float(self.get_parameter("grasp_precision_contact_weight").value)
@@ -874,7 +877,7 @@ class MoveItGraspPlanner(Node):
 
         reasons: list[str] = []
         target_tolerance = float(self.get_parameter("target_tolerance").value)
-        x_axis_tolerance = min(target_tolerance, self.object_radius * 0.15)
+        x_axis_tolerance = min(target_tolerance, self.tomato_radius * 0.15)
         blue_alignment_tolerance = float(self.get_parameter("blue_alignment_tolerance_deg").value)
         min_grasp_z = float(self.get_parameter("min_grasp_tf_z_above_center").value)
         min_tool_tip_z = float(self.get_parameter("min_tool_tip_z_above_center").value)
@@ -1212,7 +1215,7 @@ class MoveItGraspPlanner(Node):
     def _tomato_contact_half_span(self) -> float:
         blue_tip, orange_tip = self._grasp_tf_to_inner_fingertip_offsets()
         gripper_half_span = float((orange_tip[0] - blue_tip[0]) * 0.5)
-        return min(gripper_half_span, self.object_radius * 1.06)
+        return min(gripper_half_span, self.tomato_radius * 1.06)
 
     def _position_only_pose(self, source: Pose) -> Pose:
         pose = Pose()

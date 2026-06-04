@@ -11,8 +11,8 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 
 PALM_DEPTH = 0.012
-FINGER_LEN = 0.075
-OPENING = 0.0875
+FINGER_LEN = 0.075 * 0.70
+OPENING = 0.0875 * 0.60
 FINGER_THICKNESS = 0.007
 GRASP_Z = PALM_DEPTH + FINGER_LEN * 0.62
 FINGERTIP_Z = PALM_DEPTH + FINGER_LEN
@@ -134,7 +134,8 @@ class GraspPoseDiagnostics(Node):
         orange_tip_pos = grasp_pos + gripper_rot @ orange_tip_offset
 
         gripper_half_span = float((orange_tip_offset[0] - blue_tip_offset[0]) * 0.5)
-        contact_half_span = min(gripper_half_span, float(self.args.object_radius) * 1.06)
+        tomato_radius = float(self.args.object_radius) * float(self.args.tomato_radius_scale)
+        contact_half_span = min(gripper_half_span, tomato_radius * 1.06)
         calyx_target = tomato_pos + tomato_rot @ np.array([0.0, 0.0, contact_half_span], dtype=float)
         opposite_target = tomato_pos + tomato_rot @ np.array([0.0, 0.0, -contact_half_span], dtype=float)
 
@@ -215,7 +216,8 @@ class GraspPoseDiagnostics(Node):
 
     def print_report(self, metrics: dict[str, object]) -> None:
         target_tolerance = float(self.args.target_tolerance)
-        x_axis_tolerance = min(target_tolerance, float(self.args.object_radius) * 0.15)
+        tomato_radius = float(self.args.object_radius) * float(self.args.tomato_radius_scale)
+        x_axis_tolerance = min(target_tolerance, tomato_radius * 0.15)
         axis_tolerance = float(self.args.rule_axis_tolerance_deg)
         alignment_tolerance = float(self.args.blue_alignment_tolerance_deg)
         min_tool0_z = float(self.args.min_tool0_z_above_gripper_link)
@@ -327,6 +329,7 @@ def main() -> None:
     parser.add_argument("--spin-joint", default="tool_gripper_z_joint")
     parser.add_argument("--preferred-approach-sign", type=float, default=1.0)
     parser.add_argument("--object-radius", type=float, default=0.036)
+    parser.add_argument("--tomato-radius-scale", type=float, default=0.5)
     parser.add_argument("--gripper-opening", type=float, default=OPENING)
     parser.add_argument("--target-tolerance", type=float, default=0.003)
     parser.add_argument("--rule-axis-tolerance-deg", type=float, default=1.0)

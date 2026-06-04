@@ -21,6 +21,7 @@ Examples:
 Environment overrides:
   TOMATO_Z_SPIN_DEG
   TAUGHT_TOMATO_Z_SPIN_DEG
+  TOMATO_RADIUS_SCALE
   INCLUDE_GROUND_COLLISION
   INCLUDE_CEILING_COLLISION
   CEILING_Z
@@ -56,7 +57,8 @@ ceiling_z="${CEILING_Z:-0.80}"
 ceiling_thickness="${CEILING_THICKNESS:-0.040}"
 ceiling_width="${CEILING_WIDTH:-1.60}"
 ceiling_depth="${CEILING_DEPTH:-1.60}"
-gripper_opening="${GRIPPER_OPENING:-0.0875}"
+tomato_radius_scale="${TOMATO_RADIUS_SCALE:-0.5}"
+gripper_opening="${GRIPPER_OPENING:-0.0525}"
 include_rear_wall_collision="${INCLUDE_REAR_WALL_COLLISION:-true}"
 rear_wall_distance="${REAR_WALL_DISTANCE:-0.10}"
 rear_wall_thickness="${REAR_WALL_THICKNESS:-0.035}"
@@ -82,6 +84,7 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   use_rviz:=true \
   tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  tomato_radius_scale:="${tomato_radius_scale}" \
   include_ground_collision:="${include_ground_collision}" \
   include_ceiling_collision:="${include_ceiling_collision}" \
   ceiling_z:="${ceiling_z}" \

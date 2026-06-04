@@ -280,6 +280,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("taught_tomato_z_spin_deg", self.taught_tomato_z_spin_deg),
             self._scene_double_parameter("right_tomato_z_spin_offset_deg", self.right_tomato_z_spin_offset_deg),
             self._scene_double_parameter("left_tomato_z_spin_offset_deg", self.left_tomato_z_spin_offset_deg),
+            self._scene_double_parameter("tomato_radius_scale", self.tomato_radius_scale),
             self._scene_string_array_parameter("harvested_tomato_ids", set()),
             self._scene_string_array_parameter("suppressed_collision_ids", self._base_suppressed_collision_ids()),
         ]
@@ -296,6 +297,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
             f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
             f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
+            f"tomato_radius_scale={self.tomato_radius_scale:.2f}, "
             f"waiting {wait_sec:.1f}s for RViz/PlanningScene update"
         )
         deadline = time.monotonic() + max(wait_sec, 0.0)

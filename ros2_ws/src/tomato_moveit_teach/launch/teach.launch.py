@@ -57,7 +57,7 @@ def append_tool_gripper(
     gripper_x_roll_deg: float,
     gripper_z_rot_rad: float,
 ) -> str:
-    finger_len = 0.075
+    finger_len = 0.075 * 0.70
     opening = float(gripper_opening)
     finger_thickness = 0.007
     palm_depth = 0.012
@@ -294,6 +294,7 @@ def launch_setup(context, *args, **kwargs):
         float(LaunchConfiguration("object_z").perform(context)),
     ]
     object_radius = float(LaunchConfiguration("object_radius").perform(context))
+    tomato_radius_scale = float(LaunchConfiguration("tomato_radius_scale").perform(context))
     main_vine_visual_length_scale = float(LaunchConfiguration("main_vine_visual_length_scale").perform(context))
     tomato_z_spin_deg = float(LaunchConfiguration("tomato_z_spin_deg").perform(context))
     taught_tomato_z_spin_deg = float(LaunchConfiguration("taught_tomato_z_spin_deg").perform(context))
@@ -468,6 +469,7 @@ def launch_setup(context, *args, **kwargs):
                     "tomato_frame": "tomato_tf",
                     "object_position": object_position,
                     "object_radius": object_radius,
+                    "tomato_radius_scale": tomato_radius_scale,
                     "main_vine_visual_length_scale": main_vine_visual_length_scale,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
                     "taught_tomato_z_spin_deg": taught_tomato_z_spin_deg,
@@ -534,7 +536,7 @@ def launch_setup(context, *args, **kwargs):
                 {
                     "reference_frame": "tomato_tf",
                     "grasp_frame": "taught_grasp_tf",
-                    "object_radius": object_radius,
+                    "object_radius": object_radius * tomato_radius_scale,
                     "output_path": output_path,
                 }
             ],
@@ -559,6 +561,7 @@ def generate_launch_description():
             DeclareLaunchArgument("object_y", default_value="-0.175"),
             DeclareLaunchArgument("object_z", default_value="0.34"),
             DeclareLaunchArgument("object_radius", default_value="0.036"),
+            DeclareLaunchArgument("tomato_radius_scale", default_value="0.5"),
             DeclareLaunchArgument("main_vine_visual_length_scale", default_value="5.0"),
             DeclareLaunchArgument("tomato_z_spin_deg", default_value="0.0"),
             DeclareLaunchArgument("taught_tomato_z_spin_deg", default_value="-40.0"),
@@ -571,7 +574,7 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
             DeclareLaunchArgument("tool_bend_straight_ratio", default_value="0.5"),
             DeclareLaunchArgument("tool_gripper_under_offset_ratio", default_value="0.5"),
-            DeclareLaunchArgument("gripper_opening", default_value="0.0875"),
+            DeclareLaunchArgument("gripper_opening", default_value="0.0525"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="180.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
