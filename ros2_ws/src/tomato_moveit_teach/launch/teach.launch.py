@@ -482,7 +482,7 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
-            DeclareLaunchArgument("tool_tilt_y_deg", default_value="0.0"),
+            DeclareLaunchArgument("tool_tilt_y_deg", default_value="-45.0"),
             DeclareLaunchArgument("gripper_opening", default_value="0.0875"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_z_rot_deg", default_value="180.0"),

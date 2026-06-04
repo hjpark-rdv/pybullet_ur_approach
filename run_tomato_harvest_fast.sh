@@ -25,8 +25,15 @@ exec "${repo_dir}/run_tomato_harvest_test.sh" \
   -p max_gripper_spin_candidates:=3 \
   -p plan_retries_per_grasp_candidate:=2 \
   -p home_plan_retries:=2 \
+  -p return_home_on_start:=true \
+  -p return_home_before_each_target:=true \
+  -p return_home_on_finish:=true \
+  -p use_direct_home_trajectory:=true \
+  -p direct_home_duration_sec:=2.0 \
   -p planning_attempts:=2 \
   -p allowed_planning_time:=2.0 \
+  -p move_group_action_timeout_sec:=12.0 \
+  -p trajectory_action_timeout_sec:=20.0 \
   -p use_excellent_trajectory_early_exit:=true \
   -p excellent_trajectory_score_threshold:=12.0 \
   "$@"

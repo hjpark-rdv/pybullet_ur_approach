@@ -96,6 +96,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("excellent_trajectory_score_threshold", 15.0)
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
+        self.declare_parameter("return_home_before_each_target", True)
         self.declare_parameter("home_plan_retries", 8)
         self.declare_parameter(
             "home_joint_names",
@@ -121,6 +122,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         )
         self.declare_parameter("home_joint_tolerance", 0.01)
         self.declare_parameter("home_gripper_spin_deg", 180.0)
+        self.declare_parameter("use_direct_home_trajectory", True)
+        self.declare_parameter("direct_home_duration_sec", 2.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
@@ -215,6 +218,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             + ", ".join(f"{name}={position:.4f}rad" for name, position in home_joints.items())
             + f", gripper_spin={gripper_spin_note}"
         )
+
+        if bool(self.get_parameter("use_direct_home_trajectory").value):
+            return self._execute_joint_positions_direct(
+                joint_names,
+                joint_positions,
+                float(self.get_parameter("direct_home_duration_sec").value),
+                label=f"home_{phase}",
+            )
 
         valid_records: list[tuple[dict[str, object], dict[str, object], int]] = []
         home_plan_retries = max(1, int(self.get_parameter("home_plan_retries").value))
@@ -336,6 +347,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         for rank, entry in enumerate(entries, start=1):
             object_id = self._entry_collision_id(entry)
             use_rule_grasp = use_side_spin_rule_grasp or (use_right_rule_grasp and str(entry["side"]) == "right")
+            if bool(self.get_parameter("return_home_before_each_target").value):
+                first_target_already_homed = rank == 1 and bool(self.get_parameter("return_home_on_start").value)
+                if not first_target_already_homed:
+                    if not self._move_to_home_pose(f"before_target_{object_id}"):
+                        self.get_logger().error(f"Could not move home before approaching {object_id}.")
+                        if not continue_on_failure:
+                            break
+                        results.append((entry, False))
+                        continue
             self.get_logger().info(
                 f"Harvesting {'side-spin rule' if use_rule_grasp else 'taught'} grasp target "
                 f"side={entry['side']} rank={rank}/{len(entries)} index={entry['index']} "

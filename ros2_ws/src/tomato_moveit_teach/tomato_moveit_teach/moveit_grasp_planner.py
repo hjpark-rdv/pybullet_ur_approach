@@ -1,4 +1,6 @@
 import math
+from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import rclpy
@@ -20,6 +22,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
 
@@ -36,6 +39,7 @@ class MoveItGraspPlanner(Node):
     def __init__(self, node_name: str = "moveit_grasp_planner") -> None:
         super().__init__(node_name)
         self.declare_parameter("base_frame", "base_link")
+        self.declare_parameter("repo_root", "/root/pybullet_ur_approach")
         self.declare_parameter("move_group_action", "/move_action")
         self.declare_parameter("trajectory_controller_action", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("group_name", "ur5_harvest")
@@ -50,6 +54,8 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("orientation_tolerance_deg", 1.0)
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
+        self.declare_parameter("move_group_action_timeout_sec", 30.0)
+        self.declare_parameter("trajectory_action_timeout_sec", 30.0)
         self.declare_parameter("velocity_scale", 0.35)
         self.declare_parameter("acceleration_scale", 0.35)
         self.declare_parameter("execute", False)
@@ -63,7 +69,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("min_tool0_z_above_gripper_link", 0.0)
         self.declare_parameter("tool_length", 0.15)
         self.declare_parameter("tool_tilt_x_deg", 0.0)
-        self.declare_parameter("tool_tilt_y_deg", 0.0)
+        self.declare_parameter("tool_tilt_y_deg", -45.0)
         self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
@@ -74,6 +80,10 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("wrist_2_start_goal_constraint_deg", 90.0)
         self.declare_parameter("start_relative_joint_constraint_weight", 1.0)
         self.declare_parameter("use_trajectory_naturalness_filter", True)
+        self.declare_parameter("use_wrist2_vine_guard", False)
+        self.declare_parameter("wrist2_vine_guard_link", "wrist_2_link")
+        self.declare_parameter("wrist2_vine_guard_margin", 0.0)
+        self.declare_parameter("wrist2_vine_guard_sample_stride", 1)
         self.declare_parameter("max_trajectory_waypoint_jump_deg", 90.0)
         self.declare_parameter("max_trajectory_joint_path_deg", 240.0)
         self.declare_parameter("max_trajectory_total_path_deg", 620.0)
@@ -129,6 +139,7 @@ class MoveItGraspPlanner(Node):
             str(self.get_parameter("trajectory_controller_action").value),
         )
         self.latest_joint_positions: dict[str, float] = {}
+        self._fk_chain_cache: dict[str, list[dict[str, object]]] = {}
         self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
 
     def _tomato_y_back_approach_sign(self) -> float:
@@ -240,15 +251,26 @@ class MoveItGraspPlanner(Node):
         goal.planning_options.replan_attempts = 2
         goal.planning_options.replan_delay = 0.2
 
+        action_timeout = float(self.get_parameter("move_group_action_timeout_sec").value)
         future = self.client.send_goal_async(goal, feedback_callback=self._feedback)
-        rclpy.spin_until_future_complete(self, future)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=action_timeout)
+        if not future.done():
+            self.get_logger().error(
+                f"MoveIt did not return a {goal_label} goal handle within {action_timeout:.1f}s."
+            )
+            return {"success": False, "error_code": None, "trajectory": None, "planning_time": 0.0}
         goal_handle = future.result()
         if goal_handle is None or not goal_handle.accepted:
             self.get_logger().error("MoveIt rejected the planning goal.")
             return {"success": False, "error_code": None, "trajectory": None, "planning_time": 0.0}
 
         result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, result_future)
+        rclpy.spin_until_future_complete(self, result_future, timeout_sec=action_timeout)
+        if not result_future.done():
+            self.get_logger().error(
+                f"MoveIt did not return a {goal_label} planning result within {action_timeout:.1f}s."
+            )
+            return {"success": False, "error_code": None, "trajectory": None, "planning_time": 0.0}
         action_result = result_future.result()
         if action_result is None:
             self.get_logger().error("MoveIt returned no result.")
@@ -285,15 +307,24 @@ class MoveItGraspPlanner(Node):
 
         goal = FollowJointTrajectory.Goal()
         goal.trajectory = trajectory.joint_trajectory
+        action_timeout = float(self.get_parameter("trajectory_action_timeout_sec").value)
         future = self.trajectory_client.send_goal_async(goal)
-        rclpy.spin_until_future_complete(self, future)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=action_timeout)
+        if not future.done():
+            self.get_logger().error(
+                f"Trajectory controller did not return a goal handle within {action_timeout:.1f}s."
+            )
+            return False
         goal_handle = future.result()
         if goal_handle is None or not goal_handle.accepted:
             self.get_logger().error("Trajectory controller rejected the selected trajectory.")
             return False
 
         result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, result_future)
+        rclpy.spin_until_future_complete(self, result_future, timeout_sec=action_timeout)
+        if not result_future.done():
+            self.get_logger().error(f"Trajectory controller did not finish within {action_timeout:.1f}s.")
+            return False
         action_result = result_future.result()
         if action_result is None:
             self.get_logger().error("Trajectory controller returned no result.")
@@ -303,6 +334,66 @@ class MoveItGraspPlanner(Node):
         self.get_logger().info(
             f"Trajectory execution success={success} error_code={result.error_code} "
             f"message={result.error_string!r}"
+        )
+        return success
+
+    def _execute_joint_positions_direct(
+        self,
+        joint_names: list[str],
+        joint_positions: list[float],
+        duration_sec: float,
+        label: str = "direct_joint",
+    ) -> bool:
+        if len(joint_names) != len(joint_positions):
+            self.get_logger().error(
+                f"Cannot execute {label}: joint_names and joint_positions length mismatch "
+                f"({len(joint_names)} != {len(joint_positions)})."
+            )
+            return False
+        if not self.trajectory_client.wait_for_server(timeout_sec=5.0):
+            self.get_logger().error("FollowJointTrajectory action server was not found.")
+            return False
+
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = JointTrajectory()
+        goal.trajectory.joint_names = list(joint_names)
+        point = JointTrajectoryPoint()
+        point.positions = [float(position) for position in joint_positions]
+        point.velocities = [0.0] * len(joint_names)
+        point.accelerations = [0.0] * len(joint_names)
+        point.time_from_start = Duration(seconds=max(float(duration_sec), 0.1)).to_msg()
+        goal.trajectory.points.append(point)
+
+        action_timeout = max(
+            float(self.get_parameter("trajectory_action_timeout_sec").value),
+            float(duration_sec) + 5.0,
+        )
+        future = self.trajectory_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=action_timeout)
+        if not future.done():
+            self.get_logger().error(
+                f"Trajectory controller did not return a {label} goal handle within {action_timeout:.1f}s."
+            )
+            return False
+        goal_handle = future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            self.get_logger().error(f"Trajectory controller rejected the {label} trajectory.")
+            return False
+
+        result_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future, timeout_sec=action_timeout)
+        if not result_future.done():
+            self.get_logger().error(f"Trajectory controller did not finish {label} within {action_timeout:.1f}s.")
+            return False
+        action_result = result_future.result()
+        if action_result is None:
+            self.get_logger().error(f"Trajectory controller returned no {label} result.")
+            return False
+        result = action_result.result
+        success = result.error_code == FollowJointTrajectory.Result.SUCCESSFUL
+        self.get_logger().info(
+            f"Direct joint trajectory {label} success={success} error_code={result.error_code} "
+            f"duration={float(duration_sec):.2f}s message={result.error_string!r}"
         )
         return success
 
@@ -345,6 +436,7 @@ class MoveItGraspPlanner(Node):
         path_by_joint = {name: float(value) for name, value in zip(joint_names, joint_path_motion)}
         start_goal_by_joint = {name: float(value) for name, value in zip(joint_names, start_goal_delta)}
         reference_delta_by_joint = self._trajectory_reference_delta_by_joint(joint_names, position_array)
+        wrist2_vine_guard = self._wrist2_vine_guard_metrics(joint_names, position_array)
         score = (
             float(self.get_parameter("trajectory_total_motion_weight").value) * total_path_motion
             + float(self.get_parameter("trajectory_max_joint_motion_weight").value) * max_joint_path_motion
@@ -365,6 +457,66 @@ class MoveItGraspPlanner(Node):
             "path_by_joint": path_by_joint,
             "start_goal_by_joint": start_goal_by_joint,
             "reference_delta_by_joint": reference_delta_by_joint,
+            "wrist2_vine_guard": wrist2_vine_guard,
+        }
+
+    def _wrist2_vine_guard_metrics(self, joint_names: list[str], position_array: np.ndarray) -> dict[str, object]:
+        if not bool(self.get_parameter("use_wrist2_vine_guard").value):
+            return {"enabled": False}
+
+        link_name = str(self.get_parameter("wrist2_vine_guard_link").value)
+        try:
+            chain = self._fk_chain_to_link(link_name)
+        except RuntimeError as exc:
+            return {"enabled": True, "ok": False, "reason": str(exc), "link_name": link_name}
+
+        vine_mid_xy = ((self.main_start + self.main_end) * 0.5)[:2]
+        robot_to_vine = np.array(vine_mid_xy, dtype=float)
+        norm = float(np.linalg.norm(robot_to_vine))
+        if norm < 1e-9:
+            return {
+                "enabled": True,
+                "ok": False,
+                "reason": "main vine is too close to the robot origin for a directional guard",
+                "link_name": link_name,
+            }
+        direction = robot_to_vine / norm
+        vine_projection = float(np.dot(vine_mid_xy, direction))
+        margin = float(self.get_parameter("wrist2_vine_guard_margin").value)
+        stride = max(1, int(self.get_parameter("wrist2_vine_guard_sample_stride").value))
+
+        sample_indices = list(range(0, len(position_array), stride))
+        if not sample_indices or sample_indices[-1] != len(position_array) - 1:
+            sample_indices.append(len(position_array) - 1)
+
+        max_over = -float("inf")
+        worst_projection = 0.0
+        worst_index = 0
+        worst_position = np.zeros(3, dtype=float)
+        for index in sample_indices:
+            joint_positions = {name: float(value) for name, value in zip(joint_names, position_array[index])}
+            link_position = self._fk_link_position(chain, joint_positions)
+            projection = float(np.dot(link_position[:2], direction))
+            over = projection - vine_projection - margin
+            if over > max_over:
+                max_over = over
+                worst_projection = projection
+                worst_index = int(index)
+                worst_position = link_position
+
+        if max_over == -float("inf"):
+            max_over = 0.0
+
+        return {
+            "enabled": True,
+            "ok": bool(max_over <= 0.0),
+            "link_name": link_name,
+            "max_over_vine": float(max_over),
+            "margin": float(margin),
+            "vine_projection": float(vine_projection),
+            "worst_projection": float(worst_projection),
+            "worst_index": int(worst_index),
+            "worst_position": [float(value) for value in worst_position],
         }
 
     def _trajectory_reference_delta_by_joint(
@@ -388,13 +540,123 @@ class MoveItGraspPlanner(Node):
                 return float(joint_positions[joint_names.index(joint_name)])
         return float(fallback)
 
+    def _fk_chain_to_link(self, tip_link: str, root_link: str = "base_link") -> list[dict[str, object]]:
+        cache_key = f"{root_link}->{tip_link}"
+        if cache_key in self._fk_chain_cache:
+            return self._fk_chain_cache[cache_key]
+
+        repo_root = Path(str(self.get_parameter("repo_root").value)).expanduser()
+        urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
+        if not urdf_path.exists():
+            raise RuntimeError(f"UR5 URDF not found: {urdf_path}")
+
+        robot = ET.fromstring(urdf_path.read_text(encoding="utf-8"))
+        joints_by_child: dict[str, dict[str, object]] = {}
+        for joint in robot.findall("joint"):
+            child = joint.find("child")
+            parent = joint.find("parent")
+            if child is None or parent is None:
+                continue
+            child_link = str(child.attrib["link"])
+            joints_by_child[child_link] = {
+                "name": str(joint.attrib["name"]),
+                "type": str(joint.attrib.get("type", "fixed")),
+                "parent": str(parent.attrib["link"]),
+                "child": child_link,
+                "origin": joint.find("origin"),
+                "axis": joint.find("axis"),
+            }
+
+        chain: list[dict[str, object]] = []
+        link = tip_link
+        while link != root_link:
+            if link not in joints_by_child:
+                raise RuntimeError(f"Could not find URDF chain from {root_link} to {tip_link}; stopped at {link}")
+            joint = joints_by_child[link]
+            chain.append(joint)
+            link = str(joint["parent"])
+        chain.reverse()
+        self._fk_chain_cache[cache_key] = chain
+        return chain
+
+    def _fk_link_position(self, chain: list[dict[str, object]], joint_positions: dict[str, float]) -> np.ndarray:
+        transform = np.eye(4)
+        for joint in chain:
+            transform = transform @ self._urdf_origin_matrix(joint["origin"])
+            if str(joint["type"]) in {"revolute", "continuous"}:
+                transform = transform @ self._axis_angle_matrix(
+                    self._urdf_axis_vector(joint["axis"]),
+                    float(joint_positions.get(str(joint["name"]), 0.0)),
+                )
+        return np.array(transform[:3, 3], dtype=float)
+
+    def _urdf_origin_matrix(self, origin) -> np.ndarray:
+        if origin is None:
+            xyz = [0.0, 0.0, 0.0]
+            rpy = [0.0, 0.0, 0.0]
+        else:
+            xyz = [float(value) for value in origin.attrib.get("xyz", "0 0 0").split()]
+            rpy = [float(value) for value in origin.attrib.get("rpy", "0 0 0").split()]
+
+        transform = np.eye(4)
+        transform[:3, :3] = self._rpy_matrix(*rpy)
+        transform[:3, 3] = xyz
+        return transform
+
+    def _urdf_axis_vector(self, axis) -> np.ndarray:
+        if axis is None:
+            return np.array([0.0, 0.0, 1.0], dtype=float)
+        vector = np.array([float(value) for value in axis.attrib.get("xyz", "0 0 1").split()], dtype=float)
+        norm = float(np.linalg.norm(vector))
+        if norm < 1e-9:
+            return np.array([0.0, 0.0, 1.0], dtype=float)
+        return vector / norm
+
+    def _rpy_matrix(self, roll: float, pitch: float, yaw: float) -> np.ndarray:
+        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=float)
+        ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=float)
+        rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+        return rz @ ry @ rx
+
+    def _axis_angle_matrix(self, axis: np.ndarray, angle: float) -> np.ndarray:
+        x, y, z = axis
+        c = math.cos(angle)
+        s = math.sin(angle)
+        one_c = 1.0 - c
+        rotation = np.array(
+            [
+                [c + x * x * one_c, x * y * one_c - z * s, x * z * one_c + y * s],
+                [y * x * one_c + z * s, c + y * y * one_c, y * z * one_c - x * s],
+                [z * x * one_c - y * s, z * y * one_c + x * s, c + z * z * one_c],
+            ],
+            dtype=float,
+        )
+        transform = np.eye(4)
+        transform[:3, :3] = rotation
+        return transform
+
     def _trajectory_naturalness_rejection_reasons(self, metrics: dict[str, object]) -> list[str]:
         if not bool(metrics.get("valid", False)):
             return [str(metrics.get("reason", "invalid trajectory"))]
-        if not bool(self.get_parameter("use_trajectory_naturalness_filter").value):
-            return []
-
         reasons: list[str] = []
+        wrist2_guard = metrics.get("wrist2_vine_guard", {})
+        if isinstance(wrist2_guard, dict) and bool(wrist2_guard.get("enabled", False)):
+            if not bool(wrist2_guard.get("ok", False)):
+                if "max_over_vine" in wrist2_guard:
+                    reasons.append(
+                        f"{wrist2_guard.get('link_name', 'wrist_2_link')} crossed beyond the main vine "
+                        f"by {float(wrist2_guard['max_over_vine']):.4f}m "
+                        f"(margin={float(wrist2_guard.get('margin', 0.0)):.4f}m)"
+                    )
+                else:
+                    reasons.append(str(wrist2_guard.get("reason", "wrist2 vine guard failed")))
+
+        if not bool(self.get_parameter("use_trajectory_naturalness_filter").value):
+            return reasons
+
         max_jump = math.radians(float(self.get_parameter("max_trajectory_waypoint_jump_deg").value))
         max_joint_path = math.radians(float(self.get_parameter("max_trajectory_joint_path_deg").value))
         max_total_path = math.radians(float(self.get_parameter("max_trajectory_total_path_deg").value))
@@ -470,6 +732,13 @@ class MoveItGraspPlanner(Node):
             )
         if isinstance(reference_delta_by_joint, dict):
             wrist_2_start_delta = math.degrees(float(reference_delta_by_joint.get("wrist_2_joint", 0.0)))
+        wrist2_guard = metrics.get("wrist2_vine_guard", {})
+        guard_note = ""
+        if isinstance(wrist2_guard, dict) and bool(wrist2_guard.get("enabled", False)):
+            if "max_over_vine" in wrist2_guard:
+                guard_note = f" wrist2_over_vine={float(wrist2_guard['max_over_vine']):+.4f}m"
+            else:
+                guard_note = " wrist2_over_vine=unavailable"
         return (
             f"score={float(metrics['score']):.3f} "
             f"points={int(metrics['point_count'])} "
@@ -480,6 +749,7 @@ class MoveItGraspPlanner(Node):
             f"shoulder_pan_path={shoulder:.1f}deg "
             f"wrist_max_path={wrist_max:.1f}deg "
             f"wrist_2_from_start={wrist_2_start_delta:.1f}deg"
+            f"{guard_note}"
         )
 
     def _grasp_precision_score(self, candidate: dict[str, object]) -> float:
