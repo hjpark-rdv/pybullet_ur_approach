@@ -24,6 +24,7 @@ setup(
         "scripts/pose_snapshot",
         "scripts/grasp_pose_diagnostics",
         "scripts/joint_angle_marker",
+        "scripts/joint_control_gui",
         "scripts/moveit_grasp_planner",
         "scripts/moveit_harvest_sequence",
         "scripts/moveit_right_tomato_pose_test",

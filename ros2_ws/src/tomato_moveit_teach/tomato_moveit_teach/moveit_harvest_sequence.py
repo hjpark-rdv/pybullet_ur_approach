@@ -81,6 +81,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("right_gripper_spin_deg", 0.0)
         self.declare_parameter("left_gripper_spin_deg", 0.0)
         self.declare_parameter("use_gripper_spin_search", True)
+        self.declare_parameter("planner_selects_gripper_spin", False)
         self.declare_parameter("gripper_spin_step_deg", 30.0)
         self.declare_parameter("min_gripper_spin_deg", 0.0)
         self.declare_parameter("max_gripper_spin_deg", 180.0)
@@ -446,10 +447,26 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         plan_retries = max(1, int(self.get_parameter("plan_retries_per_grasp_candidate").value))
         use_early_exit = bool(self.get_parameter("use_excellent_trajectory_early_exit").value)
         excellent_score_threshold = float(self.get_parameter("excellent_trajectory_score_threshold").value)
+        planner_selects_gripper_spin = bool(self.get_parameter("planner_selects_gripper_spin").value)
         valid_records: list[dict[str, object]] = []
 
-        for spin_index, gripper_spin_deg in enumerate(self._gripper_spin_candidates_for_entry(entry), start=1):
-            gripper_spin_rad = math.radians(gripper_spin_deg)
+        if planner_selects_gripper_spin:
+            spin_candidates: list[float | None] = [None]
+            self.get_logger().info(
+                "Planner-selected gripper spin mode is enabled; "
+                "skipping explicit tool_gripper_z_joint spin candidates."
+            )
+        else:
+            spin_candidates = list(self._gripper_spin_candidates_for_entry(entry))
+
+        for spin_index, gripper_spin_deg in enumerate(spin_candidates, start=1):
+            if gripper_spin_deg is None:
+                candidate_spin_deg = self._gripper_spin_deg_for_entry(entry)
+                spin_label = "free"
+            else:
+                candidate_spin_deg = float(gripper_spin_deg)
+                spin_label = f"{candidate_spin_deg:.1f}deg"
+            gripper_spin_rad = math.radians(candidate_spin_deg)
 
             for approach_sign in approach_signs:
                 for gripper_x_sign in gripper_x_signs:
@@ -465,7 +482,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         "Side-spin rule grasp candidate "
                         f"side={entry['side']} "
                         f"spin_candidate={spin_index} "
-                        f"planned_gripper_spin={gripper_spin_deg:.1f}deg "
+                        f"planned_gripper_spin={spin_label} "
                         f"tomato_y_back_approach_sign={approach_sign:+.0f} "
                         f"gripper_x_sign={gripper_x_sign:+.0f} "
                         f"{self.target_link}_xyz=({target_pose.position.x:.4f}, "
@@ -487,27 +504,39 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         continue
 
                     for plan_retry in range(1, plan_retries + 1):
-                        plan_result = self._move_group_to_pose_with_joint_constraints(
-                            target_pose,
-                            {"tool_gripper_z_joint": gripper_spin_rad},
-                            tolerance=math.radians(0.25),
-                            plan_only=True,
-                            goal_label="grasp_pose_with_tool_spin",
-                        )
+                        if planner_selects_gripper_spin:
+                            plan_result = self._move_group_to_pose(
+                                target_pose,
+                                plan_only=True,
+                            )
+                        else:
+                            plan_result = self._move_group_to_pose_with_joint_constraints(
+                                target_pose,
+                                {"tool_gripper_z_joint": gripper_spin_rad},
+                                tolerance=math.radians(0.25),
+                                plan_only=True,
+                                goal_label="grasp_pose_with_tool_spin",
+                            )
                         if not bool(plan_result["success"]):
                             self.get_logger().warn(
                                 "Side-spin rule candidate did not produce a valid MoveIt plan "
-                                f"spin={gripper_spin_deg:.1f}deg gripper_x_sign={gripper_x_sign:+.0f} "
+                                f"spin={spin_label} gripper_x_sign={gripper_x_sign:+.0f} "
                                 f"retry={plan_retry}/{plan_retries}"
                             )
                             continue
+                        planned_final_spin_deg = self._trajectory_final_joint_deg(
+                            plan_result["trajectory"],
+                            "tool_gripper_z_joint",
+                            candidate_spin_deg,
+                        )
                         trajectory_metrics = self._trajectory_naturalness_metrics(
                             plan_result["trajectory"],
                             float(plan_result["planning_time"]),
                         )
                         self.get_logger().info(
                             "Side-spin rule trajectory candidate "
-                            f"side={entry['side']} spin={gripper_spin_deg:.1f}deg "
+                            f"side={entry['side']} spin={spin_label} "
+                            f"planned_final_spin={planned_final_spin_deg:.1f}deg "
                             f"gripper_x_sign={gripper_x_sign:+.0f} "
                             f"retry={plan_retry}/{plan_retries} "
                             f"grasp_precision_score={self._grasp_precision_score(candidate):.3f} "
@@ -524,7 +553,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                             "entry": entry,
                             "candidate": candidate,
                             "target_pose": target_pose,
-                            "gripper_spin_deg": gripper_spin_deg,
+                            "gripper_spin_deg": planned_final_spin_deg,
+                            "requested_gripper_spin_deg": None
+                            if planner_selects_gripper_spin
+                            else candidate_spin_deg,
+                            "planner_selects_gripper_spin": planner_selects_gripper_spin,
                             "gripper_x_sign": gripper_x_sign,
                             "plan_retry": plan_retry,
                             "plan_retry_count": plan_retries,
@@ -560,6 +593,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(
             "Selected best side-spin trajectory "
             f"side={entry['side']} spin={float(best_record['gripper_spin_deg']):.1f}deg "
+            f"spin_mode={'free' if bool(best_record.get('planner_selects_gripper_spin', False)) else 'fixed'} "
             f"gripper_x_sign={float(best_record.get('gripper_x_sign', -1.0)):+.0f} "
             f"retry={int(best_record.get('plan_retry', 1))}/{int(best_record.get('plan_retry_count', 1))} "
             f"grasp_precision_score={float(best_record['grasp_precision_score']):.3f} "
