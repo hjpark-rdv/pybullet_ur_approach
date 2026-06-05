@@ -1,18 +1,56 @@
+# cd /root/pybullet_ur_approach
+# ./run_tomato_harvest_fast.sh both 0 8 false -40 \
+#   # -p target_tomato_index:=7 \
+#   -p sync_robot_workspace_box_on_start:=true \
+#   -p include_robot_workspace_box_collision:=true \
+#   -p robot_workspace_box_rear_x:=-0.50 \
+#   -p robot_workspace_box_front_x:=0.62 \
+#   -p robot_workspace_box_half_y:=0.50 \
+#   -p robot_workspace_box_ceiling_z:=0.80 \
+#   -p robot_workspace_box_wall_thickness:=0.040 \
+#   -p robot_workspace_box_height:=1.20 \
+#   -p best_trajectory_selection_metric:=duration \
+#   -p use_home_start_state_for_planning:=true \
+#   -p use_excellent_trajectory_early_exit:=false \
+#   -p plan_retries_per_grasp_candidate:=10 \
+#   -p planning_attempts:=1 \
+#   -p allowed_planning_time:=0.8 \
+#   -p move_group_action_timeout_sec:=6.0 \
+#   -p planning_pipeline_id:=pilz_industrial_motion_planner \
+#   -p planner_id:=PTP \
+#   -p use_start_relative_pose_joint_constraints:=false
+
+
+# cd /root/pybullet_ur_approach
+
+# ./run_tomato_harvest_fast.sh both 0 1 false -40 \
+#   -p use_cartesian_grasp_approach:=true \
+#   -p cartesian_approach_mode:=top_view \
+#   -p cartesian_full_path_from_current:=true \
+#   -p cartesian_top_view_lane_distance:=0.12 \
+#   -p cartesian_pregrasp_distance:=0.09 \
+#   -p cartesian_fraction_threshold:=0.95 \
+#   -p cartesian_max_step:=0.005 \
+#   -p cartesian_top_view_c_pre_distance:=0.03 \
+#   -p cartesian_top_view_reference_point:=tool_tip_link \
+#   -p target_tomato_index:=0 \
+#   -p cartesian_slow_b_to_c:=true \
+#   -p cartesian_b_to_c_step_duration_sec:=0.78
+
+
 cd /root/pybullet_ur_approach
-./run_tomato_harvest_fast.sh both 180 8 false -40 \
-  -p target_tomato_index:=7 \
-  -p sync_robot_workspace_box_on_start:=true \
-  -p include_robot_workspace_box_collision:=true \
-  -p robot_workspace_box_rear_x:=-0.50 \
-  -p robot_workspace_box_front_x:=0.62 \
-  -p robot_workspace_box_half_y:=0.50 \
-  -p robot_workspace_box_ceiling_z:=0.80 \
-  -p robot_workspace_box_wall_thickness:=0.040 \
-  -p robot_workspace_box_height:=1.20 \
-  -p best_trajectory_selection_metric:=duration \
-  -p use_home_start_state_for_planning:=true \
-  -p use_excellent_trajectory_early_exit:=false \
-  -p plan_retries_per_grasp_candidate:=10 \
-  -p planning_attempts:=1 \
-  -p allowed_planning_time:=0.8 \
-  -p move_group_action_timeout_sec:=6.0
+
+./run_tomato_harvest_fast.sh both 180 8 true -40 \
+  -p use_cartesian_grasp_approach:=true \
+  -p planner_selects_gripper_spin:=false \
+  -p cartesian_approach_mode:=top_view \
+  -p cartesian_full_path_from_current:=true \
+  -p cartesian_pregrasp_distance:=0.09 \
+  -p cartesian_top_view_c_pre_distance:=0.03 \
+  -p cartesian_top_view_reference_point:=tool_tip_link \
+  -p cartesian_stop_at_c_pre:=false \
+  -p cartesian_fraction_threshold:=0.95 \
+  -p cartesian_max_step:=0.005 \
+  -p cartesian_slow_b_to_c:=true \
+  -p cartesian_b_to_c_step_duration_sec:=0.30 \
+  -p use_excellent_trajectory_early_exit:=false

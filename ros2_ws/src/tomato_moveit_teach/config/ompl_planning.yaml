@@ -1,5 +1,5 @@
 planning_pipelines:
-  pipeline_names: ["ompl"]
+  pipeline_names: ["ompl", "pilz_industrial_motion_planner"]
 
 default_planning_pipeline: ompl
 
@@ -26,3 +26,8 @@ ompl:
       - RRTConnectkConfigDefault
     projection_evaluator: joints(shoulder_pan_joint,shoulder_lift_joint)
     longest_valid_segment_fraction: 0.005
+
+pilz_industrial_motion_planner:
+  planning_plugin: pilz_industrial_motion_planner/CommandPlanner
+  request_adapters: ""
+  default_planner_config: PTP

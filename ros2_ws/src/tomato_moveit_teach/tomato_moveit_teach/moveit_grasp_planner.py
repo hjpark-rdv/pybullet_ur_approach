@@ -63,6 +63,8 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("orientation_tolerance_deg", 1.0)
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
+        self.declare_parameter("planning_pipeline_id", "ompl")
+        self.declare_parameter("planner_id", "RRTConnectkConfigDefault")
         self.declare_parameter("move_group_action_timeout_sec", 30.0)
         self.declare_parameter("use_home_start_state_for_planning", False)
         self.declare_parameter("trajectory_action_timeout_sec", 30.0)
@@ -273,8 +275,8 @@ class MoveItGraspPlanner(Node):
 
         goal = MoveGroup.Goal()
         goal.request.group_name = self.group_name
-        goal.request.pipeline_id = "ompl"
-        goal.request.planner_id = "RRTConnectkConfigDefault"
+        goal.request.pipeline_id = str(self.get_parameter("planning_pipeline_id").value)
+        goal.request.planner_id = str(self.get_parameter("planner_id").value)
         goal.request.num_planning_attempts = int(self.get_parameter("planning_attempts").value)
         goal.request.allowed_planning_time = float(self.get_parameter("allowed_planning_time").value)
         goal.request.max_velocity_scaling_factor = float(self.get_parameter("velocity_scale").value)

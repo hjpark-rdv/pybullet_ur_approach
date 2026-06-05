@@ -104,7 +104,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("grasp_diagnostics_output_path", "")
         self.declare_parameter("grasp_diagnostics_include_all_valid_candidates", True)
         self.declare_parameter("use_cartesian_grasp_approach", False)
+        self.declare_parameter("cartesian_approach_mode", "direct")
+        self.declare_parameter("cartesian_full_path_from_current", True)
         self.declare_parameter("cartesian_pregrasp_distance", 0.06)
+        self.declare_parameter("cartesian_top_view_lane_distance", 0.12)
+        self.declare_parameter("cartesian_top_view_diagonal_distance", 0.12)
+        self.declare_parameter("cartesian_top_view_diagonal_lane_extra", 0.05)
+        self.declare_parameter("cartesian_top_view_lane_sign", 1.0)
+        self.declare_parameter("cartesian_top_view_a_fraction", 0.5)
+        self.declare_parameter("cartesian_top_view_c_pre_distance", 0.02)
+        self.declare_parameter("cartesian_top_view_reference_point", "tool_tip_link")
+        self.declare_parameter("cartesian_stop_at_c_pre", False)
         self.declare_parameter("cartesian_max_step", 0.005)
         self.declare_parameter("cartesian_jump_threshold", 0.0)
         self.declare_parameter("cartesian_prismatic_jump_threshold", 0.0)
@@ -113,6 +123,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("cartesian_fraction_threshold", 0.95)
         self.declare_parameter("cartesian_service_timeout_sec", 8.0)
         self.declare_parameter("cartesian_step_duration_sec", 0.05)
+        self.declare_parameter("cartesian_slow_b_to_c", True)
+        self.declare_parameter("cartesian_b_to_c_step_duration_sec", 0.12)
+        self.declare_parameter("cartesian_current_pose_timeout_sec", 0.6)
         self.declare_parameter("cartesian_fallback_to_joint_grasp", False)
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
@@ -478,6 +491,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 success = plan_success and self._verify_reached_pose(target_pose)
             reached_grasp = success
             if success and not bool(self.get_parameter("plan_candidates_only").value):
+                if self._cartesian_stop_at_c_pre_enabled():
+                    self.get_logger().info(
+                        f"Stopped at Cartesian C_pre for {object_id}; harvest completion, "
+                        "post-grasp twist, home return, and tomato removal are skipped."
+                    )
+                    results.append((entry, success))
+                    break
                 success = self._complete_grasp_by_returning_home_then_harvest(object_id)
             results.append((entry, success))
             if success:
@@ -537,6 +557,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         excellent_score_threshold = float(self.get_parameter("excellent_trajectory_score_threshold").value)
         planner_selects_gripper_spin = bool(self.get_parameter("planner_selects_gripper_spin").value)
         use_cartesian_grasp_approach = bool(self.get_parameter("use_cartesian_grasp_approach").value)
+        use_full_cartesian_path = (
+            use_cartesian_grasp_approach
+            and self._cartesian_full_path_from_current_enabled()
+        )
         valid_records: list[dict[str, object]] = []
 
         if planner_selects_gripper_spin:
@@ -566,9 +590,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         gripper_spin_rad,
                         gripper_x_sign=gripper_x_sign,
                     )
+                    candidate["entry_index"] = int(entry["index"])
+                    candidate["entry_side"] = str(entry["side"])
                     target_pose = candidate["pose"]
                     planning_pose = (
-                        self._pregrasp_pose_for_cartesian_approach(target_pose)
+                        self._cartesian_start_pose_for_target(target_pose, candidate=candidate)
                         if use_cartesian_grasp_approach
                         else target_pose
                     )
@@ -598,7 +624,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         continue
 
                     for plan_retry in range(1, plan_retries + 1):
-                        if planner_selects_gripper_spin:
+                        if use_full_cartesian_path:
+                            if not planner_selects_gripper_spin:
+                                self._set_runtime_gripper_spin_deg(candidate_spin_deg)
+                            plan_result = self._compute_cartesian_path_to_pose(
+                                target_pose,
+                                waypoints=self._cartesian_grasp_waypoints(
+                                    target_pose,
+                                    include_start=True,
+                                    candidate=candidate,
+                                ),
+                            )
+                        elif planner_selects_gripper_spin:
                             plan_result = self._move_group_to_pose(
                                 planning_pose,
                                 plan_only=True,
@@ -609,15 +646,22 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                 {"tool_gripper_z_joint": gripper_spin_rad},
                                 tolerance=math.radians(0.25),
                                 plan_only=True,
-                                goal_label="cartesian_pregrasp_pose_with_tool_spin"
+                                goal_label="cartesian_start_pose_with_tool_spin"
                                 if use_cartesian_grasp_approach
                                 else "grasp_pose_with_tool_spin",
                             )
                         if not bool(plan_result["success"]):
+                            cartesian_fraction = plan_result.get("fraction") if isinstance(plan_result, dict) else None
+                            cartesian_note = (
+                                f" fraction={float(cartesian_fraction):.3f}"
+                                if cartesian_fraction is not None
+                                else ""
+                            )
                             self.get_logger().warn(
                                 "Side-spin rule candidate did not produce a valid MoveIt plan "
                                 f"spin={spin_label} gripper_x_sign={gripper_x_sign:+.0f} "
                                 f"retry={plan_retry}/{plan_retries}"
+                                f"{cartesian_note}"
                             )
                             continue
                         planned_final_spin_deg = self._trajectory_final_joint_deg(
@@ -655,7 +699,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                             if planner_selects_gripper_spin
                             else candidate_spin_deg,
                             "planner_selects_gripper_spin": planner_selects_gripper_spin,
-                            "cartesian_pregrasp_planned": use_cartesian_grasp_approach,
+                            "cartesian_pregrasp_planned": use_cartesian_grasp_approach and not use_full_cartesian_path,
+                            "cartesian_full_path_planned": use_full_cartesian_path,
                             "gripper_x_sign": gripper_x_sign,
                             "plan_retry": plan_retry,
                             "plan_retry_count": plan_retries,
@@ -807,6 +852,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "requested_gripper_spin_deg": record.get("requested_gripper_spin_deg"),
                 "planner_selects_gripper_spin": record.get("planner_selects_gripper_spin"),
                 "cartesian_pregrasp_planned": record.get("cartesian_pregrasp_planned"),
+                "cartesian_full_path_planned": record.get("cartesian_full_path_planned"),
+                "cartesian_fraction": plan_result.get("fraction") if isinstance(plan_result, dict) else None,
                 "gripper_x_sign": record.get("gripper_x_sign"),
                 "plan_retry": record.get("plan_retry"),
                 "plan_retry_count": record.get("plan_retry_count"),
@@ -893,30 +940,40 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
     def _execute_selected_grasp_record_with_cartesian_approach(self, record: dict[str, object]) -> bool:
         gripper_spin_deg = float(record["gripper_spin_deg"])
         target_pose = record["target_pose"]
-        pregrasp_pose = record.get("planning_pose")
-        if not isinstance(pregrasp_pose, Pose):
-            pregrasp_pose = self._pregrasp_pose_for_cartesian_approach(target_pose)
+        if bool(record.get("cartesian_full_path_planned", False)):
+            return self._execute_selected_grasp_record_with_full_cartesian_path(record)
+
+        candidate = record.get("candidate") if isinstance(record.get("candidate"), dict) else None
+        start_pose = record.get("planning_pose")
+        if not isinstance(start_pose, Pose):
+            start_pose = self._cartesian_start_pose_for_target(target_pose, candidate=candidate)
+        waypoints = self._cartesian_grasp_waypoints(target_pose, candidate=candidate)
+        final_cartesian_pose = waypoints[-1] if waypoints else target_pose
         pregrasp_distance = float(self.get_parameter("cartesian_pregrasp_distance").value)
+        approach_mode = self._cartesian_approach_mode()
         self.get_logger().info(
-            "Executing grasp with Cartesian final approach "
+            "Executing grasp with Cartesian approach "
+            f"mode={approach_mode} "
+            f"stop_at_c_pre={self._cartesian_stop_at_c_pre_enabled()} "
             f"pregrasp_distance={pregrasp_distance:.3f}m selected_spin={gripper_spin_deg:.1f}deg "
-            f"pregrasp_{self.target_link}_xyz=({pregrasp_pose.position.x:.4f}, "
-            f"{pregrasp_pose.position.y:.4f}, {pregrasp_pose.position.z:.4f}) "
+            f"start_{self.target_link}_xyz=({start_pose.position.x:.4f}, "
+            f"{start_pose.position.y:.4f}, {start_pose.position.z:.4f}) "
             f"grasp_{self.target_link}_xyz=({target_pose.position.x:.4f}, "
-            f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+            f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f}) "
+            f"waypoints={len(waypoints)}"
         )
 
         pregrasp_result = record.get("plan_result") if bool(record.get("cartesian_pregrasp_planned", False)) else None
         if not isinstance(pregrasp_result, dict):
             pregrasp_result = self._move_group_to_pose_with_joint_constraints(
-                pregrasp_pose,
+                start_pose,
                 {"tool_gripper_z_joint": math.radians(gripper_spin_deg)},
                 tolerance=math.radians(0.5),
                 plan_only=True,
-                goal_label="cartesian_pregrasp_pose_with_tool_spin",
+                goal_label="cartesian_start_pose_with_tool_spin",
             )
         if not bool(pregrasp_result["success"]):
-            self.get_logger().error("Could not plan to Cartesian pre-grasp pose.")
+            self.get_logger().error("Could not plan to Cartesian start pose.")
             return self._fallback_or_fail_joint_grasp(record)
 
         pregrasp_metrics = self._trajectory_naturalness_metrics(
@@ -924,13 +981,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(pregrasp_result["planning_time"]),
         )
         self.get_logger().info(
-            "Cartesian pre-grasp trajectory "
+            "Cartesian start trajectory "
             f"{self._trajectory_naturalness_summary(pregrasp_metrics)}"
         )
         pregrasp_rejection_reasons = self._trajectory_naturalness_rejection_reasons(pregrasp_metrics)
         if pregrasp_rejection_reasons:
             self.get_logger().error(
-                "Skipping Cartesian pre-grasp trajectory because " + "; ".join(pregrasp_rejection_reasons)
+                "Skipping Cartesian start trajectory because " + "; ".join(pregrasp_rejection_reasons)
             )
             return self._fallback_or_fail_joint_grasp(record)
 
@@ -946,10 +1003,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             gripper_spin_deg,
         )
 
-        cartesian_result = self._compute_cartesian_path_to_pose(target_pose)
+        cartesian_result = self._compute_cartesian_path_to_pose(target_pose, waypoints=waypoints)
         if not bool(cartesian_result["success"]):
             self.get_logger().error(
-                "Could not compute a valid Cartesian final approach "
+                "Could not compute a valid Cartesian approach "
                 f"fraction={float(cartesian_result.get('fraction', 0.0)):.3f} "
                 f"error_code={cartesian_result.get('error_code')}"
             )
@@ -960,14 +1017,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(cartesian_result["planning_time"]),
         )
         self.get_logger().info(
-            "Cartesian final approach trajectory "
+            "Cartesian approach trajectory "
             f"fraction={float(cartesian_result['fraction']):.3f} "
             f"{self._trajectory_naturalness_summary(cartesian_metrics)}"
         )
         cartesian_rejection_reasons = self._trajectory_naturalness_rejection_reasons(cartesian_metrics)
         if cartesian_rejection_reasons:
             self.get_logger().error(
-                "Skipping Cartesian final approach because " + "; ".join(cartesian_rejection_reasons)
+                "Skipping Cartesian approach because " + "; ".join(cartesian_rejection_reasons)
             )
             return self._fallback_or_fail_joint_grasp(record)
 
@@ -978,7 +1035,52 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "tool_gripper_z_joint",
             gripper_spin_deg,
         )
-        reached = self._verify_reached_pose(target_pose)
+        reached = self._verify_reached_pose(final_cartesian_pose)
+        if reached:
+            self.last_grasp_record = record
+        return reached
+
+    def _execute_selected_grasp_record_with_full_cartesian_path(self, record: dict[str, object]) -> bool:
+        gripper_spin_deg = float(record["gripper_spin_deg"])
+        target_pose = record["target_pose"]
+        plan_result = record.get("plan_result", {})
+        if not isinstance(plan_result, dict) or not bool(plan_result.get("success", False)):
+            self.get_logger().error("Selected full Cartesian record does not contain a valid trajectory.")
+            return self._fallback_or_fail_joint_grasp(record)
+
+        trajectory = plan_result["trajectory"]
+        candidate = record.get("candidate") if isinstance(record.get("candidate"), dict) else None
+        waypoints = self._cartesian_grasp_waypoints(target_pose, include_start=True, candidate=candidate)
+        final_cartesian_pose = waypoints[-1] if waypoints else target_pose
+        self.get_logger().info(
+            "Executing grasp with full Cartesian path from current state "
+            f"mode={self._cartesian_approach_mode()} "
+            f"stop_at_c_pre={self._cartesian_stop_at_c_pre_enabled()} "
+            f"selected_spin={gripper_spin_deg:.1f}deg "
+            f"fraction={float(plan_result.get('fraction', 0.0)):.3f} "
+            f"waypoints={len(waypoints)}"
+        )
+        metrics = self._trajectory_naturalness_metrics(
+            trajectory,
+            float(plan_result.get("planning_time", 0.0)),
+        )
+        self.get_logger().info(
+            "Full Cartesian trajectory "
+            f"{self._trajectory_naturalness_summary(metrics)}"
+        )
+
+        if not self.execute:
+            self.last_grasp_record = record
+            return True
+
+        if not self._execute_joint_trajectory(trajectory):
+            return False
+        self.current_gripper_spin_deg = self._trajectory_final_joint_deg(
+            trajectory,
+            "tool_gripper_z_joint",
+            gripper_spin_deg,
+        )
+        reached = self._verify_reached_pose(final_cartesian_pose)
         if reached:
             self.last_grasp_record = record
         return reached
@@ -994,8 +1096,444 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         finally:
             self.set_parameters([Parameter("use_cartesian_grasp_approach", value=bool(original_value))])
 
-    def _pregrasp_pose_for_cartesian_approach(self, target_pose: Pose) -> Pose:
+    def _pregrasp_pose_for_cartesian_approach(self, target_pose: Pose, candidate: dict[str, object] | None = None) -> Pose:
         distance = max(0.0, float(self.get_parameter("cartesian_pregrasp_distance").value))
+        approach_axis = self._cartesian_xy_approach_axis(target_pose, candidate=candidate)
+        pregrasp_pose = self._offset_pose_xy(target_pose, -approach_axis * distance)
+        return pregrasp_pose
+
+    def _cartesian_approach_mode(self) -> str:
+        return str(self.get_parameter("cartesian_approach_mode").value).strip().lower()
+
+    def _cartesian_full_path_from_current_enabled(self) -> bool:
+        mode = self._cartesian_approach_mode()
+        if mode in {"full", "full_cartesian", "top_view_full", "full_top_view", "xy_dogleg_full"}:
+            return True
+        if mode in {"staged", "top_view_staged", "xy_dogleg_staged"}:
+            return False
+        return bool(self.get_parameter("cartesian_full_path_from_current").value)
+
+    def _cartesian_stop_at_c_pre_enabled(self) -> bool:
+        return (
+            bool(self.get_parameter("use_cartesian_grasp_approach").value)
+            and bool(self.get_parameter("cartesian_stop_at_c_pre").value)
+        )
+
+    def _cartesian_start_pose_for_target(self, target_pose: Pose, candidate: dict[str, object] | None = None) -> Pose:
+        if self._cartesian_approach_mode() in {
+            "top_view",
+            "top_view_dogleg",
+            "xy_dogleg",
+            "top_view_full",
+            "full_top_view",
+            "xy_dogleg_full",
+            "top_view_staged",
+            "xy_dogleg_staged",
+        }:
+            return self._top_view_cartesian_poses(target_pose, candidate=candidate)["a"]
+        return self._pregrasp_pose_for_cartesian_approach(target_pose, candidate=candidate)
+
+    def _cartesian_grasp_waypoints(
+        self,
+        target_pose: Pose,
+        include_start: bool = False,
+        candidate: dict[str, object] | None = None,
+    ) -> list[Pose]:
+        if self._cartesian_approach_mode() in {
+            "top_view",
+            "top_view_dogleg",
+            "xy_dogleg",
+            "top_view_full",
+            "full_top_view",
+            "xy_dogleg_full",
+            "top_view_staged",
+            "xy_dogleg_staged",
+        }:
+            poses = self._top_view_cartesian_poses(target_pose, candidate=candidate)
+            waypoints = [poses["b"], poses["c_pre"]]
+            if not self._cartesian_stop_at_c_pre_enabled():
+                waypoints.append(poses["c"])
+            if include_start:
+                waypoints.insert(0, poses["a"])
+            return waypoints
+        return [target_pose]
+
+    def _top_view_cartesian_poses(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None = None,
+    ) -> dict[str, Pose]:
+        approach_axis = self._cartesian_tomato_y_approach_axis(target_pose, candidate=candidate)
+
+        pregrasp_distance = max(0.0, float(self.get_parameter("cartesian_pregrasp_distance").value))
+        c_pre_distance = max(0.0, float(self.get_parameter("cartesian_top_view_c_pre_distance").value))
+        if pregrasp_distance > 1e-9 and c_pre_distance >= pregrasp_distance:
+            requested_c_pre_distance = c_pre_distance
+            c_pre_distance = pregrasp_distance * 0.5
+            self.get_logger().warn(
+                "cartesian_top_view_c_pre_distance must be between C and B. "
+                f"requested={requested_c_pre_distance:.3f}m >= B distance={pregrasp_distance:.3f}m; "
+                f"using {c_pre_distance:.3f}m instead."
+            )
+
+        b_pose = self._pose_on_tomato_y_axis_from_target(target_pose, approach_axis, pregrasp_distance, candidate)
+        c_pre_pose = self._pose_on_tomato_y_axis_from_target(target_pose, approach_axis, c_pre_distance, candidate)
+        a_pose = self._top_view_a_pose_between_current_and_b(b_pose, target_pose, approach_axis)
+        return {
+            "entry": a_pose,
+            "a": a_pose,
+            "pregrasp": b_pose,
+            "b": b_pose,
+            "c_pre": c_pre_pose,
+            "grasp": target_pose,
+            "c": target_pose,
+        }
+
+    def _pose_on_tomato_y_axis_from_target(
+        self,
+        target_pose: Pose,
+        approach_axis: np.ndarray,
+        distance_behind_target: float,
+        candidate: dict[str, object] | None,
+    ) -> Pose:
+        origin_xyz = self._tomato_axis_origin_xyz(candidate)
+        axis_xyz = np.array([float(approach_axis[0]), float(approach_axis[1]), float(approach_axis[2])], dtype=float)
+        axis_norm = float(np.linalg.norm(axis_xyz))
+        if axis_norm < 1e-9:
+            return self._offset_pose_xy(target_pose, -approach_axis * distance_behind_target)
+
+        axis_xyz = axis_xyz / axis_norm
+        target_xyz = np.array(
+            [target_pose.position.x, target_pose.position.y, target_pose.position.z],
+            dtype=float,
+        )
+        reference_xyz, reference_label = self._cartesian_top_view_reference_xyz(target_pose, candidate)
+        target_from_reference_xyz = target_xyz - reference_xyz
+
+        if origin_xyz is not None:
+            target_reference_axis_distance = float(np.dot(reference_xyz - origin_xyz, axis_xyz))
+            reference_pose_xyz = (
+                origin_xyz
+                + axis_xyz * (target_reference_axis_distance - float(distance_behind_target))
+            )
+        else:
+            reference_pose_xyz = reference_xyz - axis_xyz * float(distance_behind_target)
+        pose_xyz = reference_pose_xyz + target_from_reference_xyz
+
+        pose = Pose()
+        pose.position.x = float(pose_xyz[0])
+        pose.position.y = float(pose_xyz[1])
+        pose.position.z = float(pose_xyz[2])
+        pose.orientation = target_pose.orientation
+
+        axis_xy = np.array([axis_xyz[0], axis_xyz[1]], dtype=float)
+        axis_xy_norm = float(np.linalg.norm(axis_xy))
+        if axis_xy_norm > 1e-9:
+            axis_xy = axis_xy / axis_xy_norm
+        if origin_xyz is not None:
+            reference_axis_distance = float(np.dot(reference_pose_xyz - origin_xyz, axis_xyz))
+            target_reference_axis_distance = float(np.dot(reference_xyz - origin_xyz, axis_xyz))
+            target_reference_off_axis = float(
+                np.linalg.norm((reference_xyz - origin_xyz) - axis_xyz * target_reference_axis_distance)
+            )
+            reference_point_off_axis = float(
+                np.linalg.norm((reference_pose_xyz - origin_xyz) - axis_xyz * reference_axis_distance)
+            )
+            if axis_xy_norm > 1e-9:
+                target_reference_axis_distance_xy = float(
+                    np.dot(reference_xyz[:2] - origin_xyz[:2], axis_xy)
+                )
+                reference_axis_distance_xy = float(
+                    np.dot(reference_pose_xyz[:2] - origin_xyz[:2], axis_xy)
+                )
+                target_reference_off_axis_xy = float(
+                    np.linalg.norm(
+                        (reference_xyz[:2] - origin_xyz[:2])
+                        - axis_xy * target_reference_axis_distance_xy
+                    )
+                )
+                reference_point_off_axis_xy = float(
+                    np.linalg.norm(
+                        (reference_pose_xyz[:2] - origin_xyz[:2])
+                        - axis_xy * reference_axis_distance_xy
+                    )
+                )
+            else:
+                target_reference_off_axis_xy = float("nan")
+                reference_point_off_axis_xy = float("nan")
+            self.get_logger().info(
+                "Top-view Cartesian point placed so reference enters along tomato 3D Y-axis "
+                f"reference={reference_label} "
+                f"behind={distance_behind_target:.3f}m "
+                f"axis_origin=({origin_xyz[0]:.4f},{origin_xyz[1]:.4f},{origin_xyz[2]:.4f}) "
+                f"axis=({axis_xyz[0]:+.4f},{axis_xyz[1]:+.4f},{axis_xyz[2]:+.4f}) "
+                f"reference_target_axis_offset_3d={target_reference_off_axis:.4f}m "
+                f"reference_point_axis_offset_3d={reference_point_off_axis:.4f}m "
+                f"reference_target_axis_offset_xy={target_reference_off_axis_xy:.4f}m "
+                f"reference_point_axis_offset_xy={reference_point_off_axis_xy:.4f}m "
+                f"reference_xyz=({reference_pose_xyz[0]:.4f},{reference_pose_xyz[1]:.4f},{reference_pose_xyz[2]:.4f}) "
+                f"{self.target_link}_xyz=({pose_xyz[0]:.4f},{pose_xyz[1]:.4f},{pose_xyz[2]:.4f})"
+            )
+        else:
+            self.get_logger().info(
+                "Top-view Cartesian point placed so reference enters along tomato 3D Y-axis "
+                f"reference={reference_label} "
+                f"behind={distance_behind_target:.3f}m "
+                f"axis=({axis_xyz[0]:+.4f},{axis_xyz[1]:+.4f},{axis_xyz[2]:+.4f}) "
+                f"reference_xyz=({reference_pose_xyz[0]:.4f},{reference_pose_xyz[1]:.4f},{reference_pose_xyz[2]:.4f}) "
+                f"{self.target_link}_xyz=({pose_xyz[0]:.4f},{pose_xyz[1]:.4f},{pose_xyz[2]:.4f})"
+            )
+        return pose
+
+    def _cartesian_top_view_reference_xyz(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None,
+    ) -> tuple[np.ndarray, str]:
+        target_xyz = np.array(
+            [target_pose.position.x, target_pose.position.y, target_pose.position.z],
+            dtype=float,
+        )
+        reference_name = str(self.get_parameter("cartesian_top_view_reference_point").value).strip().lower()
+        if not isinstance(candidate, dict):
+            return target_xyz, self.target_link
+
+        key_by_name = {
+            "tool_tip": "tool_tip_position",
+            "tool_tip_link": "tool_tip_position",
+            "tool_gripper_spin_link": "tool_tip_position",
+            "tool_gripper_link": "tool_gripper_link_position",
+            "gripper_link": "tool_gripper_link_position",
+            "blue_fingertip": "blue_fingertip_position",
+            "blue_tip": "blue_fingertip_position",
+            "orange_fingertip": "orange_fingertip_position",
+            "orange_tip": "orange_fingertip_position",
+            "calyx_fingertip": "calyx_fingertip_position",
+            "calyx_tip": "calyx_fingertip_position",
+            "opposite_fingertip": "opposite_fingertip_position",
+            "opposite_tip": "opposite_fingertip_position",
+            "h": "opposite_fingertip_position",
+            "grasp_tf": None,
+            "target_link": None,
+            self.target_link.lower(): None,
+        }
+        key = key_by_name.get(reference_name, "tool_tip_position")
+        if key is None:
+            return target_xyz, self.target_link
+
+        position = self._candidate_cartesian_reference_position(candidate, key)
+        if position is None:
+            return target_xyz, self.target_link
+        try:
+            reference_position = np.array(position, dtype=float)
+        except (TypeError, ValueError):
+            return target_xyz, self.target_link
+        if reference_position.shape[0] < 3:
+            return target_xyz, self.target_link
+        return np.array([reference_position[0], reference_position[1], reference_position[2]], dtype=float), reference_name
+
+    def _candidate_cartesian_reference_position(
+        self,
+        candidate: dict[str, object],
+        key: str,
+    ) -> np.ndarray | None:
+        if key in {"blue_fingertip_position", "orange_fingertip_position"}:
+            return self._candidate_fingertip_position(
+                candidate,
+                "blue" if key == "blue_fingertip_position" else "orange",
+            )
+        if key == "calyx_fingertip_position":
+            finger = str(candidate.get("calyx_finger", "blue")).lower()
+            return self._candidate_fingertip_position(candidate, finger)
+        if key == "opposite_fingertip_position":
+            finger = str(candidate.get("opposite_finger", "orange")).lower()
+            return self._candidate_fingertip_position(candidate, finger)
+        position = candidate.get(key)
+        if position is None:
+            return None
+        try:
+            return np.array(position, dtype=float)
+        except (TypeError, ValueError):
+            return None
+
+    def _candidate_fingertip_position(
+        self,
+        candidate: dict[str, object],
+        finger: str,
+    ) -> np.ndarray | None:
+        grasp_pose = candidate.get("grasp_pose")
+        if not isinstance(grasp_pose, Pose):
+            return None
+        grasp_position = np.array(
+            [
+                float(grasp_pose.position.x),
+                float(grasp_pose.position.y),
+                float(grasp_pose.position.z),
+            ],
+            dtype=float,
+        )
+        grasp_rotation = matrix_from_quaternion(
+            [
+                grasp_pose.orientation.x,
+                grasp_pose.orientation.y,
+                grasp_pose.orientation.z,
+                grasp_pose.orientation.w,
+            ]
+        )
+        blue_offset, orange_offset = self._grasp_tf_to_inner_fingertip_offsets()
+        if str(finger).lower() == "blue":
+            return grasp_position + grasp_rotation @ blue_offset
+        if str(finger).lower() == "orange":
+            return grasp_position + grasp_rotation @ orange_offset
+        return None
+
+    def _tomato_axis_origin_xyz(self, candidate: dict[str, object] | None) -> np.ndarray | None:
+        tf_context = self._tomato_tf_axis_context(candidate)
+        if tf_context is not None:
+            origin_xyz, _, frame_id = tf_context
+            self.get_logger().info(
+                f"Using RViz tomato TF origin for Cartesian top-view 3D line frame={frame_id} "
+                f"origin=({origin_xyz[0]:.4f},{origin_xyz[1]:.4f},{origin_xyz[2]:.4f})"
+            )
+            return origin_xyz
+        if not isinstance(candidate, dict):
+            return None
+        object_position = candidate.get("object_position")
+        if object_position is None:
+            return None
+        try:
+            position = np.array(object_position, dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if position.shape[0] < 3:
+            return None
+        return np.array([position[0], position[1], position[2]], dtype=float)
+
+    def _top_view_a_pose_between_current_and_b(
+        self,
+        b_pose: Pose,
+        target_pose: Pose,
+        approach_axis: np.ndarray,
+    ) -> Pose:
+        current_pose = self._current_target_link_pose()
+        if current_pose is None:
+            self.get_logger().warn(
+                f"Could not read current {self.target_link} pose for top-view A point; "
+                "falling back to B pose."
+            )
+            return self._copy_pose_with_target_orientation(b_pose, target_pose)
+
+        fraction = float(self.get_parameter("cartesian_top_view_a_fraction").value)
+        fraction = float(np.clip(fraction, 0.0, 1.0))
+        axis_xy = np.array([float(approach_axis[0]), float(approach_axis[1])], dtype=float)
+        axis_xy_norm = float(np.linalg.norm(axis_xy))
+        if axis_xy_norm < 1e-9:
+            self.get_logger().warn(
+                "Could not compute tomato Y-axis top-view direction for A point; "
+                "falling back to the old current-to-B interpolation."
+            )
+            a_pose = Pose()
+            a_pose.position.x = float(current_pose.position.x + (b_pose.position.x - current_pose.position.x) * fraction)
+            a_pose.position.y = float(current_pose.position.y + (b_pose.position.y - current_pose.position.y) * fraction)
+            a_pose.position.z = float(b_pose.position.z)
+            a_pose.orientation = target_pose.orientation
+            return a_pose
+
+        axis_xy = axis_xy / axis_xy_norm
+        perpendicular_xy = np.array([-axis_xy[1], axis_xy[0]], dtype=float)
+        current_xy = np.array([current_pose.position.x, current_pose.position.y], dtype=float)
+        b_xy = np.array([b_pose.position.x, b_pose.position.y], dtype=float)
+        current_from_b_xy = current_xy - b_xy
+
+        current_along_axis_offset = float(np.dot(current_from_b_xy, axis_xy))
+        current_perpendicular_offset = float(np.dot(current_from_b_xy, perpendicular_xy))
+        a_perpendicular_offset = current_perpendicular_offset * fraction
+
+        if abs(a_perpendicular_offset) < 1e-4:
+            lane_distance = max(0.0, float(self.get_parameter("cartesian_top_view_lane_distance").value))
+            lane_sign = 1.0 if float(self.get_parameter("cartesian_top_view_lane_sign").value) >= 0.0 else -1.0
+            a_perpendicular_offset = lane_sign * lane_distance
+            self.get_logger().warn(
+                "Current gripper is almost on the B->C axis; "
+                f"using fallback A lane offset={a_perpendicular_offset:.3f}m."
+            )
+
+        a_xy = b_xy + perpendicular_xy * a_perpendicular_offset
+        a_pose = Pose()
+        a_pose.position.x = float(a_xy[0])
+        a_pose.position.y = float(a_xy[1])
+        a_pose.position.z = float(b_pose.position.z)
+        a_pose.orientation = target_pose.orientation
+        self.get_logger().info(
+            "Top-view Cartesian A point doglegs into B instead of cutting diagonally "
+            f"fraction={fraction:.2f} "
+            f"tomato_y_axis_xy=({axis_xy[0]:+.4f},{axis_xy[1]:+.4f}) "
+            f"A_to_B_perpendicular_axis=({perpendicular_xy[0]:+.4f},{perpendicular_xy[1]:+.4f}) "
+            f"current_along_BC_axis_offset={current_along_axis_offset:.4f}m "
+            f"A_along_BC_axis_offset=0.0000m "
+            f"current_perpendicular_offset={current_perpendicular_offset:.4f}m "
+            f"A_perpendicular_offset={a_perpendicular_offset:.4f}m "
+            f"current_{self.target_link}_xyz=({current_pose.position.x:.4f},{current_pose.position.y:.4f},{current_pose.position.z:.4f}) "
+            f"B_xyz=({b_pose.position.x:.4f},{b_pose.position.y:.4f},{b_pose.position.z:.4f}) "
+            f"A_xyz=({a_pose.position.x:.4f},{a_pose.position.y:.4f},{a_pose.position.z:.4f})"
+        )
+        return a_pose
+
+    def _current_target_link_pose(self) -> Pose | None:
+        timeout_sec = max(0.0, float(self.get_parameter("cartesian_current_pose_timeout_sec").value))
+        deadline = time.monotonic() + timeout_sec
+        last_exception: TransformException | None = None
+        transform = None
+        while rclpy.ok():
+            remaining = deadline - time.monotonic()
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    self.base_frame,
+                    self.target_link,
+                    rclpy.time.Time(),
+                    timeout=Duration(seconds=min(0.10, max(0.0, remaining))),
+                )
+                break
+            except TransformException as exc:
+                last_exception = exc
+                if remaining <= 0.0:
+                    break
+                rclpy.spin_once(self, timeout_sec=min(0.05, max(0.0, remaining)))
+
+        if transform is None:
+            if last_exception is not None:
+                self.get_logger().warn(
+                    f"Could not look up current {self.target_link} pose within {timeout_sec:.2f}s: {last_exception}"
+                )
+            return None
+
+        pose = Pose()
+        pose.position.x = float(transform.transform.translation.x)
+        pose.position.y = float(transform.transform.translation.y)
+        pose.position.z = float(transform.transform.translation.z)
+        pose.orientation.x = float(transform.transform.rotation.x)
+        pose.orientation.y = float(transform.transform.rotation.y)
+        pose.orientation.z = float(transform.transform.rotation.z)
+        pose.orientation.w = float(transform.transform.rotation.w)
+        return pose
+
+    def _copy_pose_with_target_orientation(self, pose: Pose, target_pose: Pose) -> Pose:
+        copied = Pose()
+        copied.position.x = float(pose.position.x)
+        copied.position.y = float(pose.position.y)
+        copied.position.z = float(pose.position.z)
+        copied.orientation = target_pose.orientation
+        return copied
+
+    def _cartesian_xy_approach_axis(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None = None,
+    ) -> np.ndarray:
+        candidate_axis = self._candidate_tomato_y_approach_axis_xy(candidate)
+        if candidate_axis is not None:
+            return candidate_axis
+
         rotation = matrix_from_quaternion(
             [
                 target_pose.orientation.x,
@@ -1005,14 +1543,185 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             ]
         )
         approach_axis = rotation[:, 2]
-        pregrasp_pose = Pose()
-        pregrasp_pose.position.x = float(target_pose.position.x - approach_axis[0] * distance)
-        pregrasp_pose.position.y = float(target_pose.position.y - approach_axis[1] * distance)
-        pregrasp_pose.position.z = float(target_pose.position.z - approach_axis[2] * distance)
-        pregrasp_pose.orientation = target_pose.orientation
-        return pregrasp_pose
+        approach_axis = np.array([approach_axis[0], approach_axis[1], 0.0], dtype=float)
+        norm = float(np.linalg.norm(approach_axis))
+        if norm < 1e-6:
+            approach_axis = np.array([1.0, 0.0, 0.0], dtype=float)
+        else:
+            approach_axis = approach_axis / norm
+        return approach_axis
 
-    def _compute_cartesian_path_to_pose(self, target_pose: Pose) -> dict[str, object]:
+    def _cartesian_tomato_y_approach_axis(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None = None,
+    ) -> np.ndarray:
+        candidate_axis = self._candidate_tomato_y_approach_axis(candidate)
+        if candidate_axis is not None:
+            return candidate_axis
+
+        rotation = matrix_from_quaternion(
+            [
+                target_pose.orientation.x,
+                target_pose.orientation.y,
+                target_pose.orientation.z,
+                target_pose.orientation.w,
+            ]
+        )
+        approach_axis = rotation[:, 2]
+        norm = float(np.linalg.norm(approach_axis))
+        if norm < 1e-6:
+            return np.array([1.0, 0.0, 0.0], dtype=float)
+        return approach_axis / norm
+
+    def _candidate_tomato_y_approach_axis_xy(self, candidate: dict[str, object] | None) -> np.ndarray | None:
+        axis = self._candidate_tomato_y_approach_axis(candidate)
+        if axis is None:
+            return None
+        axis_xy = np.array([axis[0], axis[1], 0.0], dtype=float)
+        norm = float(np.linalg.norm(axis_xy))
+        if norm < 1e-9:
+            return None
+        return axis_xy / norm
+
+    def _candidate_tomato_y_approach_axis(self, candidate: dict[str, object] | None) -> np.ndarray | None:
+        tf_context = self._tomato_tf_axis_context(candidate)
+        if tf_context is not None:
+            _, axis, frame_id = tf_context
+            self.get_logger().info(
+                f"Using RViz tomato TF 3D Y-axis for Cartesian top-view approach frame={frame_id} "
+                f"axis=({axis[0]:+.4f},{axis[1]:+.4f},{axis[2]:+.4f})"
+            )
+            return axis
+        if not isinstance(candidate, dict):
+            return None
+        tomato_rotation = candidate.get("tomato_rotation")
+        if tomato_rotation is None:
+            return None
+        try:
+            rotation = np.array(tomato_rotation, dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if rotation.shape != (3, 3):
+            return None
+        approach_sign = float(candidate.get("approach_sign", self._tomato_y_back_approach_sign()))
+        axis = approach_sign * rotation[:, 1]
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-9:
+            return None
+        return axis / norm
+
+    def _tomato_tf_axis_context(
+        self,
+        candidate: dict[str, object] | None,
+    ) -> tuple[np.ndarray, np.ndarray, str] | None:
+        if not isinstance(candidate, dict):
+            return None
+        cached = candidate.get("_tomato_tf_axis_context")
+        if isinstance(cached, tuple) and len(cached) == 3:
+            return cached
+
+        frame_id = self._tomato_tf_frame_id(candidate)
+        if not frame_id:
+            return None
+
+        timeout_sec = max(0.0, float(self.get_parameter("cartesian_current_pose_timeout_sec").value))
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame,
+                frame_id,
+                rclpy.time.Time(),
+                timeout=Duration(seconds=min(0.10, timeout_sec)),
+            )
+        except TransformException:
+            return None
+
+        origin_xyz = np.array(
+            [
+                float(transform.transform.translation.x),
+                float(transform.transform.translation.y),
+                float(transform.transform.translation.z),
+            ],
+            dtype=float,
+        )
+        rotation = matrix_from_quaternion(
+            [
+                transform.transform.rotation.x,
+                transform.transform.rotation.y,
+                transform.transform.rotation.z,
+                transform.transform.rotation.w,
+            ]
+        )
+        approach_sign = float(candidate.get("approach_sign", self._tomato_y_back_approach_sign()))
+        axis = approach_sign * rotation[:, 1]
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-9:
+            return None
+
+        context = (origin_xyz, axis / norm, frame_id)
+        candidate["_tomato_tf_axis_context"] = context
+        return context
+
+    def _tomato_tf_frame_id(self, candidate: dict[str, object]) -> str | None:
+        frame_id = candidate.get("tomato_tf_frame")
+        if isinstance(frame_id, str) and frame_id:
+            return frame_id
+        entry_index = candidate.get("entry_index")
+        try:
+            return f"tomato_{int(entry_index)}_tf"
+        except (TypeError, ValueError):
+            return None
+
+    def _offset_pose_xy(self, pose: Pose, offset: np.ndarray) -> Pose:
+        offset = np.array(offset, dtype=float)
+        shifted = Pose()
+        shifted.position.x = float(pose.position.x + offset[0])
+        shifted.position.y = float(pose.position.y + offset[1])
+        shifted.position.z = float(pose.position.z)
+        shifted.orientation = pose.orientation
+        return shifted
+
+    def _compute_cartesian_path_to_pose(
+        self,
+        target_pose: Pose,
+        waypoints: list[Pose] | None = None,
+    ) -> dict[str, object]:
+        if waypoints is None:
+            waypoints = [target_pose]
+        if not waypoints:
+            waypoints = [target_pose]
+        if self._cartesian_approach_mode() in {
+            "top_view",
+            "top_view_dogleg",
+            "xy_dogleg",
+            "top_view_full",
+            "full_top_view",
+            "xy_dogleg_full",
+            "top_view_staged",
+            "xy_dogleg_staged",
+        }:
+            stop_at_c_pre = self._cartesian_stop_at_c_pre_enabled()
+            if stop_at_c_pre and len(waypoints) == 3:
+                labels = ["A", "B", "C_pre"]
+            elif stop_at_c_pre and len(waypoints) == 2:
+                labels = ["B", "C_pre"]
+            elif len(waypoints) == 4:
+                labels = ["A", "B", "C_pre", "C"]
+            elif len(waypoints) == 3:
+                labels = ["B", "C_pre", "C"]
+            else:
+                labels = ["B", "C"]
+        else:
+            labels = []
+        waypoint_summary_parts = []
+        for index, pose in enumerate(waypoints):
+            label = labels[index] if index < len(labels) else f"W{index + 1}"
+            waypoint_summary_parts.append(
+                f"{label}=({pose.position.x:.4f},{pose.position.y:.4f},{pose.position.z:.4f})"
+            )
+        waypoint_summary = " -> ".join(waypoint_summary_parts)
+        self.get_logger().info(f"Cartesian waypoints for {self.target_link}: {waypoint_summary}")
+
         timeout_sec = float(self.get_parameter("cartesian_service_timeout_sec").value)
         if not self.cartesian_path_client.wait_for_service(timeout_sec=timeout_sec):
             self.get_logger().error("compute_cartesian_path service was not found.")
@@ -1023,7 +1732,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         request.start_state.is_diff = True
         request.group_name = self.group_name
         request.link_name = self.target_link
-        request.waypoints = [target_pose]
+        request.waypoints = list(waypoints)
         request.max_step = max(1e-4, float(self.get_parameter("cartesian_max_step").value))
         request.jump_threshold = max(0.0, float(self.get_parameter("cartesian_jump_threshold").value))
         request.prismatic_jump_threshold = max(
@@ -1048,6 +1757,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
         trajectory = response.solution
         self._ensure_trajectory_timing(trajectory)
+        self._retime_top_view_b_to_c_segment(trajectory, waypoints)
         fraction = float(response.fraction)
         point_count = len(trajectory.joint_trajectory.points)
         fraction_threshold = float(self.get_parameter("cartesian_fraction_threshold").value)
@@ -1073,6 +1783,82 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "point_count": point_count,
             "joint_names": list(trajectory.joint_trajectory.joint_names),
         }
+
+    def _retime_top_view_b_to_c_segment(self, trajectory, waypoints: list[Pose]) -> None:
+        if not bool(self.get_parameter("cartesian_slow_b_to_c").value):
+            return
+        if self._cartesian_approach_mode() not in {
+            "top_view",
+            "top_view_dogleg",
+            "xy_dogleg",
+            "top_view_full",
+            "full_top_view",
+            "xy_dogleg_full",
+            "top_view_staged",
+            "xy_dogleg_staged",
+        }:
+            return
+        if len(waypoints) < 3:
+            return
+
+        points = list(trajectory.joint_trajectory.points)
+        if len(points) < 2:
+            return
+
+        current_pose = self._current_target_link_pose()
+        path_poses = ([current_pose] if current_pose is not None else []) + list(waypoints)
+        if len(path_poses) < 2:
+            return
+
+        positions = [
+            np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+            for pose in path_poses
+        ]
+        segment_lengths = [
+            float(np.linalg.norm(positions[index + 1] - positions[index]))
+            for index in range(len(positions) - 1)
+        ]
+        total_length = float(sum(segment_lengths))
+        if total_length <= 1e-9:
+            return
+
+        # Full path: current -> A -> B -> C_pre -> C, so B->C starts after two segments.
+        # Staged path: current(A) -> B -> C_pre -> C, so B->C starts after one segment.
+        # When stopping at C_pre, slow only the final B->C_pre segment.
+        if self._cartesian_stop_at_c_pre_enabled():
+            before_b_to_c_segments = max(0, len(segment_lengths) - 1)
+        elif len(waypoints) >= 4:
+            before_b_to_c_segments = 2 if current_pose is not None else 1
+        else:
+            before_b_to_c_segments = 1 if current_pose is not None else 0
+        before_b_to_c_segments = max(0, min(before_b_to_c_segments, len(segment_lengths)))
+        before_b_to_c_length = float(sum(segment_lengths[:before_b_to_c_segments]))
+        split_fraction = float(np.clip(before_b_to_c_length / total_length, 0.0, 1.0))
+        split_index = int(round(split_fraction * max(0, len(points) - 1)))
+        split_index = max(1, min(split_index, len(points) - 1))
+
+        base_step_sec = max(0.01, float(self.get_parameter("cartesian_step_duration_sec").value))
+        b_to_c_step_sec = max(base_step_sec, float(self.get_parameter("cartesian_b_to_c_step_duration_sec").value))
+        joint_count = len(trajectory.joint_trajectory.joint_names)
+
+        elapsed_sec = 0.0
+        for index, point in enumerate(points):
+            step_sec = base_step_sec if index < split_index else b_to_c_step_sec
+            elapsed_sec += step_sec
+            point.time_from_start = Duration(seconds=elapsed_sec).to_msg()
+            if len(point.velocities) != joint_count:
+                point.velocities = [0.0] * joint_count
+            if len(point.accelerations) != joint_count:
+                point.accelerations = [0.0] * joint_count
+
+        self.get_logger().info(
+            "Retimed top-view Cartesian B->C segment "
+            f"split_point={split_index}/{len(points)} "
+            f"base_step={base_step_sec:.3f}s "
+            f"b_to_c_step={b_to_c_step_sec:.3f}s "
+            f"before_b_to_c_length={before_b_to_c_length:.4f}m "
+            f"total_length={total_length:.4f}m"
+        )
 
     def _ensure_trajectory_timing(self, trajectory) -> None:
         points = list(trajectory.joint_trajectory.points)
