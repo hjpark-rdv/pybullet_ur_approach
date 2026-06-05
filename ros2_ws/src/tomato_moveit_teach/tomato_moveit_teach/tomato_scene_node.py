@@ -53,6 +53,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("robot_rear_wall_thickness", 0.040, numeric_descriptor)
         self.declare_parameter("robot_rear_wall_width", 1.20, numeric_descriptor)
         self.declare_parameter("robot_rear_wall_height", 1.20, numeric_descriptor)
+        self.declare_parameter("include_robot_front_wall_collision", False)
+        self.declare_parameter("robot_front_wall_x", 0.62, numeric_descriptor)
+        self.declare_parameter("robot_front_wall_thickness", 0.040, numeric_descriptor)
+        self.declare_parameter("robot_front_wall_width", 1.20, numeric_descriptor)
+        self.declare_parameter("robot_front_wall_height", 1.20, numeric_descriptor)
         self.declare_parameter("include_robot_side_wall_collision", True)
         self.declare_parameter("robot_side_wall_y", 0.50, numeric_descriptor)
         self.declare_parameter("robot_side_wall_thickness", 0.040, numeric_descriptor)
@@ -104,6 +109,11 @@ class TomatoSceneNode(Node):
         self.robot_rear_wall_thickness = float(self.get_parameter("robot_rear_wall_thickness").value)
         self.robot_rear_wall_width = float(self.get_parameter("robot_rear_wall_width").value)
         self.robot_rear_wall_height = float(self.get_parameter("robot_rear_wall_height").value)
+        self.include_robot_front_wall_collision = bool(self.get_parameter("include_robot_front_wall_collision").value)
+        self.robot_front_wall_x = float(self.get_parameter("robot_front_wall_x").value)
+        self.robot_front_wall_thickness = float(self.get_parameter("robot_front_wall_thickness").value)
+        self.robot_front_wall_width = float(self.get_parameter("robot_front_wall_width").value)
+        self.robot_front_wall_height = float(self.get_parameter("robot_front_wall_height").value)
         self.include_robot_side_wall_collision = bool(self.get_parameter("include_robot_side_wall_collision").value)
         self.robot_side_wall_y = float(self.get_parameter("robot_side_wall_y").value)
         self.robot_side_wall_thickness = float(self.get_parameter("robot_side_wall_thickness").value)
@@ -224,6 +234,21 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "robot_rear_wall_height":
                     self.robot_rear_wall_height = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "include_robot_front_wall_collision":
+                    self.include_robot_front_wall_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "robot_front_wall_x":
+                    self.robot_front_wall_x = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "robot_front_wall_thickness":
+                    self.robot_front_wall_thickness = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "robot_front_wall_width":
+                    self.robot_front_wall_width = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "robot_front_wall_height":
+                    self.robot_front_wall_height = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "include_robot_side_wall_collision":
                     self.include_robot_side_wall_collision = bool(parameter.value)
@@ -442,6 +467,9 @@ class TomatoSceneNode(Node):
         if self.include_robot_rear_wall_collision:
             wall_position, wall_size = self._robot_rear_wall_pose_and_size()
             objects.append(self._box_collision_object("robot_rear_guard_wall", wall_position, wall_size))
+        if self.include_robot_front_wall_collision:
+            wall_position, wall_size = self._robot_front_wall_pose_and_size()
+            objects.append(self._box_collision_object("robot_front_guard_wall", wall_position, wall_size))
         if self.include_robot_side_wall_collision:
             for wall_id, wall_position, wall_size in self._robot_side_wall_specs():
                 objects.append(self._box_collision_object(wall_id, wall_position, wall_size))
@@ -556,6 +584,7 @@ class TomatoSceneNode(Node):
             self._append_target_only_markers(markers, stamp)
             self._append_rear_wall_marker(markers, stamp)
             self._append_robot_rear_wall_marker(markers, stamp)
+            self._append_robot_front_wall_marker(markers, stamp)
             self._append_ceiling_marker(markers, stamp)
             self._append_robot_side_wall_markers(markers, stamp)
             return markers
@@ -572,6 +601,7 @@ class TomatoSceneNode(Node):
         )
         self._append_rear_wall_marker(markers, stamp)
         self._append_robot_rear_wall_marker(markers, stamp)
+        self._append_robot_front_wall_marker(markers, stamp)
         self._append_ceiling_marker(markers, stamp)
         self._append_robot_side_wall_markers(markers, stamp)
 
@@ -788,6 +818,40 @@ class TomatoSceneNode(Node):
         marker.color.r = 0.02
         marker.color.g = 0.55
         marker.color.b = 0.95
+        marker.color.a = 0.24
+        markers.markers.append(marker)
+
+    def _robot_front_wall_pose_and_size(self) -> tuple[np.ndarray, list[float]]:
+        wall_position = np.array(
+            [self.robot_front_wall_x, 0.0, self.robot_front_wall_height * 0.5 - 0.05],
+            dtype=float,
+        )
+        wall_size = [
+            float(self.robot_front_wall_thickness),
+            float(self.robot_front_wall_width),
+            float(self.robot_front_wall_height),
+        ]
+        return wall_position, wall_size
+
+    def _append_robot_front_wall_marker(self, markers: MarkerArray, stamp) -> None:
+        if not self.include_robot_front_wall_collision:
+            markers.markers.append(self._delete_marker(0, stamp, "robot_front_guard_wall"))
+            return
+        wall_position, wall_size = self._robot_front_wall_pose_and_size()
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = stamp
+        marker.ns = "robot_front_guard_wall"
+        marker.id = 0
+        marker.type = Marker.CUBE
+        marker.action = Marker.ADD
+        marker.pose = self._pose(wall_position)
+        marker.scale.x = wall_size[0]
+        marker.scale.y = wall_size[1]
+        marker.scale.z = wall_size[2]
+        marker.color.r = 0.95
+        marker.color.g = 0.06
+        marker.color.b = 0.03
         marker.color.a = 0.24
         markers.markers.append(marker)
 

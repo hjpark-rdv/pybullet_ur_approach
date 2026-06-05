@@ -11,23 +11,23 @@
   </group>
 
   <group_state name="home" group="ur5_arm">
-    <joint name="shoulder_pan_joint" value="-1.1256962945600013"/>
-    <joint name="shoulder_lift_joint" value="-2.2689280275926285"/>
-    <joint name="elbow_joint" value="2.305018035673961"/>
-    <joint name="wrist_1_joint" value="-1.1451427704090937"/>
-    <joint name="wrist_2_joint" value="-1.6116257997345218"/>
-    <joint name="wrist_3_joint" value="-2.2391028814854868"/>
+    <joint name="shoulder_pan_joint" value="-0.30414612680710146"/>
+    <joint name="shoulder_lift_joint" value="-2.2688644155911715"/>
+    <joint name="elbow_joint" value="2.1555033367061687"/>
+    <joint name="wrist_1_joint" value="-1.0285417177143332"/>
+    <joint name="wrist_2_joint" value="-1.3918938091551463"/>
+    <joint name="wrist_3_joint" value="-1.140453628661841"/>
   </group_state>
 
   <group_state name="home" group="ur5_harvest">
-    <joint name="shoulder_pan_joint" value="-1.1256962945600013"/>
-    <joint name="shoulder_lift_joint" value="-2.2689280275926285"/>
-    <joint name="elbow_joint" value="2.305018035673961"/>
-    <joint name="wrist_1_joint" value="-1.1451427704090937"/>
-    <joint name="wrist_2_joint" value="-1.6116257997345218"/>
-    <joint name="wrist_3_joint" value="-2.2391028814854868"/>
-    <joint name="tool_bend_joint" value="-0.7853981633974483"/>
-    <joint name="tool_gripper_z_joint" value="3.141592653589793"/>
+    <joint name="shoulder_pan_joint" value="-0.30414612680710146"/>
+    <joint name="shoulder_lift_joint" value="-2.2688644155911715"/>
+    <joint name="elbow_joint" value="2.1555033367061687"/>
+    <joint name="wrist_1_joint" value="-1.0285417177143332"/>
+    <joint name="wrist_2_joint" value="-1.3918938091551463"/>
+    <joint name="wrist_3_joint" value="-1.140453628661841"/>
+    <joint name="tool_bend_joint" value="0.559981730386205"/>
+    <joint name="tool_gripper_z_joint" value="1.2985999191684643"/>
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>

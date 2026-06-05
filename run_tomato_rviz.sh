@@ -39,6 +39,11 @@ Environment overrides:
   ROBOT_REAR_WALL_THICKNESS
   ROBOT_REAR_WALL_WIDTH
   ROBOT_REAR_WALL_HEIGHT
+  INCLUDE_ROBOT_FRONT_WALL_COLLISION
+  ROBOT_FRONT_WALL_X
+  ROBOT_FRONT_WALL_THICKNESS
+  ROBOT_FRONT_WALL_WIDTH
+  ROBOT_FRONT_WALL_HEIGHT
   INCLUDE_ROBOT_SIDE_WALL_COLLISION
   ROBOT_SIDE_WALL_Y
   ROBOT_SIDE_WALL_THICKNESS
@@ -69,6 +74,11 @@ robot_rear_wall_x="${ROBOT_REAR_WALL_X:--0.50}"
 robot_rear_wall_thickness="${ROBOT_REAR_WALL_THICKNESS:-0.040}"
 robot_rear_wall_width="${ROBOT_REAR_WALL_WIDTH:-1.20}"
 robot_rear_wall_height="${ROBOT_REAR_WALL_HEIGHT:-1.20}"
+include_robot_front_wall_collision="${INCLUDE_ROBOT_FRONT_WALL_COLLISION:-false}"
+robot_front_wall_x="${ROBOT_FRONT_WALL_X:-0.62}"
+robot_front_wall_thickness="${ROBOT_FRONT_WALL_THICKNESS:-0.040}"
+robot_front_wall_width="${ROBOT_FRONT_WALL_WIDTH:-1.20}"
+robot_front_wall_height="${ROBOT_FRONT_WALL_HEIGHT:-1.20}"
 include_robot_side_wall_collision="${INCLUDE_ROBOT_SIDE_WALL_COLLISION:-true}"
 robot_side_wall_y="${ROBOT_SIDE_WALL_Y:-0.50}"
 robot_side_wall_thickness="${ROBOT_SIDE_WALL_THICKNESS:-0.040}"
@@ -102,6 +112,11 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   robot_rear_wall_thickness:="${robot_rear_wall_thickness}" \
   robot_rear_wall_width:="${robot_rear_wall_width}" \
   robot_rear_wall_height:="${robot_rear_wall_height}" \
+  include_robot_front_wall_collision:="${include_robot_front_wall_collision}" \
+  robot_front_wall_x:="${robot_front_wall_x}" \
+  robot_front_wall_thickness:="${robot_front_wall_thickness}" \
+  robot_front_wall_width:="${robot_front_wall_width}" \
+  robot_front_wall_height:="${robot_front_wall_height}" \
   include_robot_side_wall_collision:="${include_robot_side_wall_collision}" \
   robot_side_wall_y:="${robot_side_wall_y}" \
   robot_side_wall_thickness:="${robot_side_wall_thickness}" \

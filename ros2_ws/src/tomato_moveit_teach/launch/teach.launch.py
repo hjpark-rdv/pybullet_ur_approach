@@ -353,6 +353,15 @@ def launch_setup(context, *args, **kwargs):
     robot_rear_wall_thickness = float(LaunchConfiguration("robot_rear_wall_thickness").perform(context))
     robot_rear_wall_width = float(LaunchConfiguration("robot_rear_wall_width").perform(context))
     robot_rear_wall_height = float(LaunchConfiguration("robot_rear_wall_height").perform(context))
+    include_robot_front_wall_collision = LaunchConfiguration("include_robot_front_wall_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    robot_front_wall_x = float(LaunchConfiguration("robot_front_wall_x").perform(context))
+    robot_front_wall_thickness = float(LaunchConfiguration("robot_front_wall_thickness").perform(context))
+    robot_front_wall_width = float(LaunchConfiguration("robot_front_wall_width").perform(context))
+    robot_front_wall_height = float(LaunchConfiguration("robot_front_wall_height").perform(context))
     include_robot_side_wall_collision = LaunchConfiguration("include_robot_side_wall_collision").perform(context).lower() in {
         "1",
         "true",
@@ -378,14 +387,14 @@ def launch_setup(context, *args, **kwargs):
         "tool_gripper_z_joint",
     ]
     joint_positions = [
-        -1.1256962945600013,
-        -2.2689280275926285,
-        2.305018035673961,
-        -1.1451427704090937,
-        -1.6116257997345218,
-        -2.2391028814854868,
-        tool_tilt_y_rad,
-        gripper_z_rot,
+        -0.30414612680710146,
+        -2.2688644155911715,
+        2.1555033367061687,
+        -1.0285417177143332,
+        -1.3918938091551463,
+        -1.140453628661841,
+        0.559981730386205,
+        1.2985999191684643,
     ]
 
     robot_description = {
@@ -500,6 +509,11 @@ def launch_setup(context, *args, **kwargs):
                     "robot_rear_wall_thickness": robot_rear_wall_thickness,
                     "robot_rear_wall_width": robot_rear_wall_width,
                     "robot_rear_wall_height": robot_rear_wall_height,
+                    "include_robot_front_wall_collision": include_robot_front_wall_collision,
+                    "robot_front_wall_x": robot_front_wall_x,
+                    "robot_front_wall_thickness": robot_front_wall_thickness,
+                    "robot_front_wall_width": robot_front_wall_width,
+                    "robot_front_wall_height": robot_front_wall_height,
                     "include_robot_side_wall_collision": include_robot_side_wall_collision,
                     "robot_side_wall_y": robot_side_wall_y,
                     "robot_side_wall_thickness": robot_side_wall_thickness,
@@ -595,7 +609,7 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_gripper_under_offset_ratio", default_value="0.5"),
             DeclareLaunchArgument("gripper_opening", default_value="0.0525"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
-            DeclareLaunchArgument("gripper_z_rot_deg", default_value="180.0"),
+            DeclareLaunchArgument("gripper_z_rot_deg", default_value="74.404294644383"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
             DeclareLaunchArgument("include_ceiling_collision", default_value="true"),
             DeclareLaunchArgument("ceiling_z", default_value="0.80"),
@@ -612,6 +626,11 @@ def generate_launch_description():
             DeclareLaunchArgument("robot_rear_wall_thickness", default_value="0.040"),
             DeclareLaunchArgument("robot_rear_wall_width", default_value="1.20"),
             DeclareLaunchArgument("robot_rear_wall_height", default_value="1.20"),
+            DeclareLaunchArgument("include_robot_front_wall_collision", default_value="false"),
+            DeclareLaunchArgument("robot_front_wall_x", default_value="0.62"),
+            DeclareLaunchArgument("robot_front_wall_thickness", default_value="0.040"),
+            DeclareLaunchArgument("robot_front_wall_width", default_value="1.20"),
+            DeclareLaunchArgument("robot_front_wall_height", default_value="1.20"),
             DeclareLaunchArgument("include_robot_side_wall_collision", default_value="true"),
             DeclareLaunchArgument("robot_side_wall_y", default_value="0.50"),
             DeclareLaunchArgument("robot_side_wall_thickness", default_value="0.040"),

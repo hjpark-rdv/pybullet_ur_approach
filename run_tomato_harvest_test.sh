@@ -21,11 +21,13 @@ Examples:
   ./run_tomato_harvest_test.sh right
   ./run_tomato_harvest_test.sh left 20
   ./run_tomato_harvest_test.sh both 30 1 false
+  ./run_tomato_harvest_test.sh both 0 1 false -40 -p target_tomato_index:=0
 
 Notes:
   Keep RViz/MoveIt running once, for example with ./run_tomato_rviz.sh 0.
   This command updates the active tomato_scene_node to tomato_z_spin_deg before harvesting,
   so you can try different angles without restarting RViz.
+  target_tomato_index selects the actual tomato_N_tf index and ignores side/start_rank/max_tomatoes.
 
 Environment overrides:
   TOMATO_SIDE

@@ -64,6 +64,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
         self.declare_parameter("move_group_action_timeout_sec", 30.0)
+        self.declare_parameter("use_home_start_state_for_planning", False)
         self.declare_parameter("trajectory_action_timeout_sec", 30.0)
         self.declare_parameter("velocity_scale", 0.35)
         self.declare_parameter("acceleration_scale", 0.35)
@@ -278,7 +279,21 @@ class MoveItGraspPlanner(Node):
         goal.request.allowed_planning_time = float(self.get_parameter("allowed_planning_time").value)
         goal.request.max_velocity_scaling_factor = float(self.get_parameter("velocity_scale").value)
         goal.request.max_acceleration_scaling_factor = float(self.get_parameter("acceleration_scale").value)
-        goal.request.start_state.is_diff = True
+        if bool(self.get_parameter("use_home_start_state_for_planning").value):
+            joint_names = [str(name) for name in self.get_parameter("home_joint_names").value]
+            joint_positions = [float(position) for position in self.get_parameter("home_joint_positions").value]
+            if len(joint_names) == len(joint_positions):
+                goal.request.start_state.is_diff = False
+                goal.request.start_state.joint_state.name = joint_names
+                goal.request.start_state.joint_state.position = joint_positions
+            else:
+                goal.request.start_state.is_diff = True
+                self.get_logger().warn(
+                    "use_home_start_state_for_planning was requested, but home_joint_names and "
+                    "home_joint_positions lengths do not match; falling back to current start state."
+                )
+        else:
+            goal.request.start_state.is_diff = True
         goal.request.workspace_parameters.header.frame_id = self.base_frame
         goal.request.workspace_parameters.min_corner.x = -1.0
         goal.request.workspace_parameters.min_corner.y = -1.0
@@ -466,6 +481,8 @@ class MoveItGraspPlanner(Node):
             }
 
         position_array = np.array(positions, dtype=float)
+        last_stamp = points[-1].time_from_start
+        trajectory_duration_sec = float(last_stamp.sec) + float(last_stamp.nanosec) * 1e-9
         step_deltas = np.diff(position_array, axis=0) if len(position_array) > 1 else np.zeros((0, len(joint_names)))
         abs_steps = np.abs(step_deltas)
         joint_path_motion_all = np.sum(abs_steps, axis=0) if len(abs_steps) else np.zeros(len(joint_names))
@@ -502,6 +519,7 @@ class MoveItGraspPlanner(Node):
             "naturalness_metric_joints": [joint_names[index] for index in metric_indices],
             "score": float(score),
             "planning_time": float(planning_time),
+            "trajectory_duration_sec": trajectory_duration_sec,
             "total_path_motion": total_path_motion,
             "max_joint_path_motion": max_joint_path_motion,
             "max_waypoint_jump": max_waypoint_jump,
@@ -804,6 +822,7 @@ class MoveItGraspPlanner(Node):
                 guard_note = " vine_guard_over=unavailable"
         return (
             f"score={float(metrics['score']):.3f} "
+            f"duration={float(metrics.get('trajectory_duration_sec', 0.0)):.3f}s "
             f"points={int(metrics['point_count'])} "
             f"total_path={math.degrees(float(metrics['total_path_motion'])):.1f}deg "
             f"max_joint_path={math.degrees(float(metrics['max_joint_path_motion'])):.1f}deg "
