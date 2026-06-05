@@ -14,6 +14,8 @@ from moveit_msgs.msg import (
     AllowedCollisionEntry,
     AllowedCollisionMatrix,
     CollisionObject,
+    Constraints,
+    JointConstraint,
     PlanningScene,
     PlanningSceneComponents,
 )
@@ -94,6 +96,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("max_gripper_spin_deg", 180.0)
         self.declare_parameter("min_grasp_gripper_spin_deg", -90.0)
         self.declare_parameter("max_grasp_gripper_spin_deg", 90.0)
+        self.declare_parameter("grasp_gripper_spin_limit_tolerance_deg", 10.0)
+        self.declare_parameter("grasp_gripper_spin_final_tolerance_deg", 0.5)
         self.declare_parameter("max_gripper_spin_candidates", 0)
         self.declare_parameter("twist_gripper_after_grasp", True)
         self.declare_parameter("grasp_twist_direction_mode", "tomato_z_to_y")
@@ -124,6 +128,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("cartesian_prismatic_jump_threshold", 0.0)
         self.declare_parameter("cartesian_revolute_jump_threshold", 0.0)
         self.declare_parameter("cartesian_avoid_collisions", True)
+        self.declare_parameter("cartesian_lock_gripper_spin", False)
+        self.declare_parameter("cartesian_fixed_gripper_spin_tolerance_deg", 0.5)
         self.declare_parameter("cartesian_fraction_threshold", 0.95)
         self.declare_parameter("cartesian_service_timeout_sec", 8.0)
         self.declare_parameter("cartesian_step_duration_sec", 0.05)
@@ -727,6 +733,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                     include_start=True,
                                     candidate=candidate,
                                 ),
+                                fixed_gripper_spin_deg=None
+                                if planner_selects_gripper_spin
+                                else candidate_spin_deg,
                             )
                         elif planner_selects_gripper_spin:
                             plan_result = self._move_group_to_pose(
@@ -1107,7 +1116,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             gripper_spin_deg,
         )
 
-        cartesian_result = self._compute_cartesian_path_to_pose(target_pose, waypoints=waypoints)
+        cartesian_result = self._compute_cartesian_path_to_pose(
+            target_pose,
+            waypoints=waypoints,
+            fixed_gripper_spin_deg=gripper_spin_deg,
+        )
         if not bool(cartesian_result["success"]):
             self.get_logger().error(
                 "Could not compute a valid Cartesian approach "
@@ -1792,6 +1805,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self,
         target_pose: Pose,
         waypoints: list[Pose] | None = None,
+        fixed_gripper_spin_deg: float | None = None,
     ) -> dict[str, object]:
         if waypoints is None:
             waypoints = [target_pose]
@@ -1851,6 +1865,28 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(self.get_parameter("cartesian_revolute_jump_threshold").value),
         )
         request.avoid_collisions = bool(self.get_parameter("cartesian_avoid_collisions").value)
+        if (
+            fixed_gripper_spin_deg is not None
+            and bool(self.get_parameter("cartesian_lock_gripper_spin").value)
+        ):
+            tolerance_rad = math.radians(
+                max(0.0, float(self.get_parameter("cartesian_fixed_gripper_spin_tolerance_deg").value))
+            )
+            joint_constraint = JointConstraint()
+            joint_constraint.joint_name = "tool_gripper_z_joint"
+            joint_constraint.position = math.radians(float(fixed_gripper_spin_deg))
+            joint_constraint.tolerance_above = tolerance_rad
+            joint_constraint.tolerance_below = tolerance_rad
+            joint_constraint.weight = 1.0
+            constraints = Constraints()
+            constraints.name = "fixed_tool_gripper_z_joint_for_cartesian_path"
+            constraints.joint_constraints = [joint_constraint]
+            request.path_constraints = constraints
+            self.get_logger().info(
+                "Cartesian path locks tool_gripper_z_joint "
+                f"to {float(fixed_gripper_spin_deg):.1f}deg "
+                f"+/-{math.degrees(tolerance_rad):.1f}deg"
+            )
 
         future = self.cartesian_path_client.call_async(request)
         rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_sec)
@@ -2076,11 +2112,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if min_spin_deg > max_spin_deg:
             min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
         angle_deg = float(angle_deg)
-        tolerance_deg = 0.5
+        tolerance_deg = max(
+            0.0,
+            float(self.get_parameter("grasp_gripper_spin_final_tolerance_deg").value),
+        )
         if angle_deg < min_spin_deg - tolerance_deg or angle_deg > max_spin_deg + tolerance_deg:
             return (
-                "gripper spin during grasp is outside approach limit "
-                f"({angle_deg:.1f}deg not in [{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg)"
+                "final gripper spin at grasp is outside approach limit "
+                f"({angle_deg:.1f}deg not in [{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg "
+                f"+/-{tolerance_deg:.1f}deg tolerance)"
             )
         return ""
 
@@ -2097,17 +2137,30 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         max_spin_deg = float(self.get_parameter("max_grasp_gripper_spin_deg").value)
         if min_spin_deg > max_spin_deg:
             min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
-        tolerance_deg = 0.5
+        path_tolerance_deg = max(
+            0.0,
+            float(self.get_parameter("grasp_gripper_spin_limit_tolerance_deg").value),
+        )
         points = list(trajectory.joint_trajectory.points)
-        for point_index, point in enumerate(points, start=1):
+
+        final_point = points[-1]
+        final_angle_deg = fallback_angle_deg
+        if len(final_point.positions) > joint_index:
+            final_angle_deg = math.degrees(float(final_point.positions[joint_index]))
+        final_rejection_reason = self._grasp_gripper_spin_rejection_reason(final_angle_deg)
+        if final_rejection_reason:
+            return final_rejection_reason
+
+        for point_index, point in enumerate(points[:-1], start=1):
             if len(point.positions) <= joint_index:
                 continue
             angle_deg = math.degrees(float(point.positions[joint_index]))
-            if angle_deg < min_spin_deg - tolerance_deg or angle_deg > max_spin_deg + tolerance_deg:
+            if angle_deg < min_spin_deg - path_tolerance_deg or angle_deg > max_spin_deg + path_tolerance_deg:
                 return (
                     "gripper spin during approach trajectory is outside approach limit "
                     f"(point={point_index}/{len(points)} angle={angle_deg:.1f}deg "
-                    f"not in [{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg)"
+                    f"not in [{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg "
+                    f"+/-{path_tolerance_deg:.1f}deg path tolerance)"
                 )
         return ""
 

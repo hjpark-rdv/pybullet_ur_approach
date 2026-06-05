@@ -40,7 +40,7 @@
 
 cd /root/pybullet_ur_approach
 
-./run_tomato_harvest_fast.sh both 180 2 true -40 \
+./run_tomato_harvest_fast.sh both 180 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
   -p planner_selects_gripper_spin:=false \
   -p cartesian_approach_mode:=top_view \
@@ -59,4 +59,5 @@ cd /root/pybullet_ur_approach
   -p min_grasp_gripper_spin_deg:=-90.0\
   -p max_grasp_gripper_spin_deg:=90.0\
   -p min_gripper_spin_deg:=-180.0\
-  -p max_gripper_spin_deg:=180.0
+  -p max_gripper_spin_deg:=180.0\
+  -p grasp_gripper_spin_limit_tolerance_deg:=30.0
