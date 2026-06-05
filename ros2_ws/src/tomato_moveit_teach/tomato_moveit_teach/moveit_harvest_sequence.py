@@ -78,6 +78,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", True)
         self.declare_parameter("plan_candidates_only", False)
+        self.declare_parameter("stop_after_grasp_pose", False)
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
         self.declare_parameter("post_grasp_orientation_tolerance_deg", 2.0)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
@@ -105,6 +106,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("grasp_twist_segment_duration_sec", 1.5)
         self.declare_parameter("grasp_twist_steps_per_segment", 45)
         self.declare_parameter("select_best_trajectory_candidate", True)
+        self.declare_parameter("force_valid_candidate_rank", 0)
         self.declare_parameter("best_trajectory_selection_metric", "score")
         self.declare_parameter("plan_retries_per_grasp_candidate", 8)
         self.declare_parameter("use_excellent_trajectory_early_exit", False)
@@ -520,6 +522,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 success = plan_success and self._verify_reached_pose(target_pose)
             reached_grasp = success
             if success and not bool(self.get_parameter("plan_candidates_only").value):
+                if bool(self.get_parameter("stop_after_grasp_pose").value):
+                    self.get_logger().info(
+                        f"Stopped at grasp pose for {object_id}; post-grasp twist, "
+                        "home return, harvest marking, and tomato removal are skipped."
+                    )
+                    results.append((entry, success))
+                    break
                 if self._cartesian_stop_at_c_pre_enabled():
                     self.get_logger().info(
                         f"Stopped at Cartesian C_pre for {object_id}; harvest completion, "
@@ -846,6 +855,36 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if not valid_records:
             return False
 
+        forced_rank = int(self.get_parameter("force_valid_candidate_rank").value)
+        if forced_rank > 0:
+            selection_metric = str(self.get_parameter("best_trajectory_selection_metric").value).strip().lower()
+            ranked_records = sorted(valid_records, key=self._best_grasp_record_sort_key)
+            if forced_rank > len(ranked_records):
+                self.get_logger().error(
+                    f"force_valid_candidate_rank={forced_rank} was requested, "
+                    f"but only {len(ranked_records)} valid candidate(s) were found."
+                )
+                return False
+            forced_record = ranked_records[forced_rank - 1]
+            forced_metrics = forced_record["trajectory_metrics"]
+            self.get_logger().info(
+                "Selected forced side-spin trajectory "
+                f"sorted_rank={forced_rank}/{len(ranked_records)} "
+                f"rank_metric={selection_metric} "
+                f"side={entry['side']} spin={float(forced_record['gripper_spin_deg']):.1f}deg "
+                f"spin_mode={'free' if bool(forced_record.get('planner_selects_gripper_spin', False)) else 'fixed'} "
+                f"gripper_x_sign={float(forced_record.get('gripper_x_sign', -1.0)):+.0f} "
+                f"retry={int(forced_record.get('plan_retry', 1))}/{int(forced_record.get('plan_retry_count', 1))} "
+                f"grasp_precision_score={float(forced_record['grasp_precision_score']):.3f} "
+                f"{self._trajectory_naturalness_summary(forced_metrics)}"
+            )
+            self._write_grasp_diagnostics(
+                forced_record,
+                valid_records,
+                selection_reason=f"forced_valid_candidate_rank_{forced_rank}",
+            )
+            return self._finish_selected_grasp_record(forced_record)
+
         selection_metric = str(self.get_parameter("best_trajectory_selection_metric").value).strip().lower()
         best_record = min(valid_records, key=self._best_grasp_record_sort_key)
         best_metrics = best_record["trajectory_metrics"]
@@ -997,6 +1036,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "target_tomato_index": int(self.get_parameter("target_tomato_index").value),
             "plan_candidates_only": bool(self.get_parameter("plan_candidates_only").value),
             "select_best_trajectory_candidate": bool(self.get_parameter("select_best_trajectory_candidate").value),
+            "force_valid_candidate_rank": int(self.get_parameter("force_valid_candidate_rank").value),
             "best_trajectory_selection_metric": str(
                 self.get_parameter("best_trajectory_selection_metric").value
             ),

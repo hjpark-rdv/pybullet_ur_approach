@@ -38,15 +38,45 @@
 #   -p cartesian_b_to_c_step_duration_sec:=0.78
 
 
+# cd /root/pybullet_ur_approach
+
+# ./run_tomato_harvest_fast.sh both 90 8 true -40 \
+#   -p target_tomato_index:=3 \
+#   -p use_cartesian_grasp_approach:=true \
+#   -p planner_selects_gripper_spin:=false \
+#   -p cartesian_approach_mode:=top_view \
+#   -p cartesian_full_path_from_current:=true \
+#   -p cartesian_pregrasp_distance:=0.09 \
+#   -p cartesian_top_view_c_pre_distance:=0.03 \
+#   -p cartesian_top_view_reference_point:=tool_tip_link \
+#   -p cartesian_stop_at_c_pre:=false \
+#   -p cartesian_fraction_threshold:=0.95 \
+#   -p cartesian_max_step:=0.005 \
+#   -p cartesian_slow_b_to_c:=false \
+#   -p cartesian_b_to_c_step_duration_sec:=0.30 \
+#   -p use_excellent_trajectory_early_exit:=false \
+#   -p stop_after_grasp_pose:=true \
+#   -p grasp_twist_segment_duration_sec:=0.35 \
+#   -p grasp_twist_steps_per_segment:=12 \
+#   -p min_grasp_gripper_spin_deg:=-90.0\
+#   -p max_grasp_gripper_spin_deg:=90.0\
+#   -p min_gripper_spin_deg:=-180.0\
+#   -p max_gripper_spin_deg:=180.0\
+#   -p grasp_gripper_spin_limit_tolerance_deg:=30.0\
+#   -p grasp_gripper_spin_final_tolerance_deg:=30.0
+
+# -p target_tomato_index:=3 \
 cd /root/pybullet_ur_approach
 
-./run_tomato_harvest_fast.sh both 180 8 true -40 \
+RANK=1
+
+./run_tomato_harvest_fast.sh both 0 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
   -p planner_selects_gripper_spin:=false \
   -p cartesian_approach_mode:=top_view \
   -p cartesian_full_path_from_current:=true \
-  -p cartesian_pregrasp_distance:=0.09 \
-  -p cartesian_top_view_c_pre_distance:=0.03 \
+  -p cartesian_pregrasp_distance:=0.05 \
+  -p cartesian_top_view_c_pre_distance:=0.02 \
   -p cartesian_top_view_reference_point:=tool_tip_link \
   -p cartesian_stop_at_c_pre:=false \
   -p cartesian_fraction_threshold:=0.95 \
@@ -54,11 +84,13 @@ cd /root/pybullet_ur_approach
   -p cartesian_slow_b_to_c:=false \
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
   -p use_excellent_trajectory_early_exit:=false \
-  -p grasp_twist_segment_duration_sec:=0.35 \
-  -p grasp_twist_steps_per_segment:=12 \
-  -p min_grasp_gripper_spin_deg:=-90.0\
-  -p max_grasp_gripper_spin_deg:=90.0\
-  -p min_gripper_spin_deg:=-180.0\
-  -p max_gripper_spin_deg:=180.0\
-  -p grasp_gripper_spin_limit_tolerance_deg:=30.0\
-  -p grasp_gripper_spin_final_tolerance_deg:=30.0
+  -p best_trajectory_selection_metric:=duration \
+  -p stop_after_grasp_pose:=false \
+  -p min_grasp_gripper_spin_deg:=-90.0 \
+  -p max_grasp_gripper_spin_deg:=90.0 \
+  -p min_gripper_spin_deg:=-180.0 \
+  -p max_gripper_spin_deg:=180.0 \
+  -p grasp_gripper_spin_limit_tolerance_deg:=999.0 \
+  -p grasp_gripper_spin_final_tolerance_deg:=30.0 \
+  -p limit_wrist_2_from_start:=false \
+  -p force_valid_candidate_rank:=$RANK
