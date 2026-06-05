@@ -100,6 +100,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("grasp_gripper_spin_limit_tolerance_deg", 10.0)
         self.declare_parameter("grasp_gripper_spin_final_tolerance_deg", 0.5)
         self.declare_parameter("max_gripper_spin_candidates", 0)
+        self.declare_parameter("force_gripper_x_sign", 0.0)
         self.declare_parameter("twist_gripper_after_grasp", True)
         self.declare_parameter("grasp_twist_direction_mode", "tomato_z_to_y")
         self.declare_parameter("grasp_twist_angle_deg", 90.0)
@@ -658,7 +659,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             approach_signs = [preferred_approach_sign, -preferred_approach_sign]
         else:
             approach_signs = [preferred_approach_sign]
-        gripper_x_signs = [-1.0, 1.0]
+        force_gripper_x_sign = float(self.get_parameter("force_gripper_x_sign").value)
+        if force_gripper_x_sign > 0.0:
+            gripper_x_signs = [1.0]
+        elif force_gripper_x_sign < 0.0:
+            gripper_x_signs = [-1.0]
+        else:
+            gripper_x_signs = [-1.0, 1.0]
+        if force_gripper_x_sign != 0.0:
+            self.get_logger().info(
+                "Forced gripper_x_sign candidate set: "
+                f"{gripper_x_signs[0]:+.0f}"
+            )
         select_best = bool(self.get_parameter("select_best_trajectory_candidate").value)
         plan_retries = max(1, int(self.get_parameter("plan_retries_per_grasp_candidate").value))
         use_early_exit = bool(self.get_parameter("use_excellent_trajectory_early_exit").value)

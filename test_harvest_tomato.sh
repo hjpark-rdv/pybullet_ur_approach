@@ -69,6 +69,9 @@
 cd /root/pybullet_ur_approach
 
 RANK=1
+GRIPPER_X_SIGN="${GRIPPER_X_SIGN:-0.0}"
+USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
+RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
 
 ./run_tomato_harvest_fast.sh both 0 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
@@ -84,6 +87,9 @@ RANK=1
   -p cartesian_slow_b_to_c:=false \
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
   -p use_excellent_trajectory_early_exit:=false \
+  -p use_gripper_spin_search:=$USE_GRIPPER_SPIN_SEARCH \
+  -p right_gripper_spin_deg:=0.0 \
+  -p left_gripper_spin_deg:=0.0 \
   -p best_trajectory_selection_metric:=duration \
   -p stop_after_grasp_pose:=false \
   -p min_grasp_gripper_spin_deg:=-90.0 \
@@ -93,4 +99,6 @@ RANK=1
   -p grasp_gripper_spin_limit_tolerance_deg:=999.0 \
   -p grasp_gripper_spin_final_tolerance_deg:=30.0 \
   -p limit_wrist_2_from_start:=false \
+  -p return_home_before_each_target:=$RETURN_HOME_BEFORE_EACH_TARGET \
+  -p force_gripper_x_sign:=$GRIPPER_X_SIGN \
   -p force_valid_candidate_rank:=$RANK
