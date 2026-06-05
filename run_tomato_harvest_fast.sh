@@ -27,6 +27,7 @@ exec "${repo_dir}/run_tomato_harvest_test.sh" \
   -p planner_selects_gripper_spin:="${planner_selects_gripper_spin}" \
   -p plan_retries_per_grasp_candidate:=2 \
   -p home_plan_retries:=2 \
+  -p grasp_gripper_spin_final_tolerance_deg:="${GRASP_GRIPPER_SPIN_FINAL_TOLERANCE_DEG:-30.0}" \
   -p return_home_on_start:=true \
   -p return_home_before_each_target:=true \
   -p return_home_on_finish:=true \

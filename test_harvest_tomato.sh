@@ -60,4 +60,5 @@ cd /root/pybullet_ur_approach
   -p max_grasp_gripper_spin_deg:=90.0\
   -p min_gripper_spin_deg:=-180.0\
   -p max_gripper_spin_deg:=180.0\
-  -p grasp_gripper_spin_limit_tolerance_deg:=30.0
+  -p grasp_gripper_spin_limit_tolerance_deg:=30.0\
+  -p grasp_gripper_spin_final_tolerance_deg:=30.0
