@@ -73,6 +73,9 @@ class TomatoSceneNode(Node):
             [""],
             ParameterDescriptor(type=ParameterType.PARAMETER_STRING_ARRAY),
         )
+        self.declare_parameter("attached_tomato_id", "")
+        self.declare_parameter("attached_tomato_frame", "grasp_tf")
+        self.declare_parameter("attached_tomato_offset_xyz", [0.0, 0.0, 0.0], numeric_descriptor)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)
@@ -119,6 +122,12 @@ class TomatoSceneNode(Node):
         self.robot_side_wall_thickness = float(self.get_parameter("robot_side_wall_thickness").value)
         self.robot_side_wall_depth = float(self.get_parameter("robot_side_wall_depth").value)
         self.robot_side_wall_height = float(self.get_parameter("robot_side_wall_height").value)
+        self.attached_tomato_id = str(self.get_parameter("attached_tomato_id").value)
+        self.attached_tomato_frame = str(self.get_parameter("attached_tomato_frame").value)
+        self.attached_tomato_offset_xyz = np.array(
+            self.get_parameter("attached_tomato_offset_xyz").value,
+            dtype=float,
+        )
         self._recompute_layout()
         self._planning_scene_applied = False
         self.target_harvested = False
@@ -270,6 +279,21 @@ class TomatoSceneNode(Node):
                     harvest_state_changed = True
                 elif parameter.name == "suppressed_collision_ids":
                     harvest_state_changed = True
+                elif parameter.name == "attached_tomato_id":
+                    self.attached_tomato_id = str(parameter.value)
+                    harvest_state_changed = True
+                elif parameter.name == "attached_tomato_frame":
+                    self.attached_tomato_frame = str(parameter.value)
+                    harvest_state_changed = True
+                elif parameter.name == "attached_tomato_offset_xyz":
+                    offset = np.array(parameter.value, dtype=float)
+                    if offset.size != 3:
+                        return SetParametersResult(
+                            successful=False,
+                            reason="attached_tomato_offset_xyz must contain exactly 3 values.",
+                        )
+                    self.attached_tomato_offset_xyz = offset
+                    harvest_state_changed = True
         except (TypeError, ValueError) as exc:
             return SetParametersResult(successful=False, reason=str(exc))
 
@@ -296,6 +320,9 @@ class TomatoSceneNode(Node):
             self._planning_scene_applied = False
 
         return SetParametersResult(successful=True)
+
+    def _attached_tomato_id(self) -> str:
+        return str(getattr(self, "attached_tomato_id", "")).strip()
 
     def _recompute_layout(self) -> None:
         self.main_start, self.main_end = self._main_vine_points()
@@ -605,7 +632,12 @@ class TomatoSceneNode(Node):
         self._append_ceiling_marker(markers, stamp)
         self._append_robot_side_wall_markers(markers, stamp)
 
-        target_harvested = self.target_harvested or "target_tomato" in self._harvested_tomato_ids()
+        attached_tomato_id = self._attached_tomato_id()
+        target_harvested = (
+            self.target_harvested
+            or "target_tomato" in self._harvested_tomato_ids()
+            or attached_tomato_id == "target_tomato"
+        )
         if target_harvested:
             for ns, marker_ids in (
                 ("target_tomato", [0]),
@@ -677,10 +709,16 @@ class TomatoSceneNode(Node):
 
         if self.show_other_tomatoes:
             self._append_other_tomato_markers(markers, stamp)
+        self._append_attached_tomato_marker(markers, stamp)
         return markers
 
     def _append_target_only_markers(self, markers: MarkerArray, stamp) -> None:
-        if self.target_harvested or "target_tomato" in self._harvested_tomato_ids():
+        attached_tomato_id = self._attached_tomato_id()
+        if (
+            self.target_harvested
+            or "target_tomato" in self._harvested_tomato_ids()
+            or attached_tomato_id == "target_tomato"
+        ):
             markers.markers.append(self._delete_marker(0, stamp, "target_tomato"))
         else:
             markers.markers.append(
@@ -724,6 +762,7 @@ class TomatoSceneNode(Node):
         for ns, marker_ids in delete_specs:
             for marker_id in marker_ids:
                 markers.markers.append(self._delete_marker(int(marker_id), stamp, ns))
+        self._append_attached_tomato_marker(markers, stamp)
 
     def _delete_marker(self, marker_id, stamp, ns) -> Marker:
         marker = Marker()
@@ -1004,11 +1043,13 @@ class TomatoSceneNode(Node):
 
     def _append_other_tomato_markers(self, markers: MarkerArray, stamp) -> None:
         harvested = self._harvested_tomato_ids()
+        attached_tomato_id = self._attached_tomato_id()
         for entry in self.tomato_entries:
             if bool(entry["target"]):
                 continue
             marker_id = int(entry["index"])
-            if f"other_tomato_{marker_id}" in harvested:
+            object_id = f"other_tomato_{marker_id}"
+            if object_id in harvested or object_id == attached_tomato_id:
                 markers.markers.append(self._delete_marker(marker_id, stamp, "other_tomato"))
                 markers.markers.append(self._delete_marker(marker_id, stamp, "other_calyx_stem"))
                 for leaf_index in range(6):
@@ -1104,6 +1145,34 @@ class TomatoSceneNode(Node):
                         z_spin_deg,
                     )
                 )
+
+    def _append_attached_tomato_marker(self, markers: MarkerArray, stamp) -> None:
+        attached_tomato_id = self._attached_tomato_id()
+        if not attached_tomato_id:
+            markers.markers.append(self._delete_marker(0, stamp, "attached_tomato"))
+            return
+
+        marker = Marker()
+        marker.header.frame_id = str(self.attached_tomato_frame)
+        marker.header.stamp.sec = 0
+        marker.header.stamp.nanosec = 0
+        marker.ns = "attached_tomato"
+        marker.id = 0
+        marker.type = Marker.SPHERE
+        marker.action = Marker.ADD
+        marker.frame_locked = True
+        marker.pose.position.x = float(self.attached_tomato_offset_xyz[0])
+        marker.pose.position.y = float(self.attached_tomato_offset_xyz[1])
+        marker.pose.position.z = float(self.attached_tomato_offset_xyz[2])
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = self.tomato_radius * 2.0
+        marker.scale.y = self.tomato_radius * 2.0
+        marker.scale.z = self.tomato_radius * 2.0
+        marker.color.r = 0.92
+        marker.color.g = 0.05
+        marker.color.b = 0.035
+        marker.color.a = 1.0
+        markers.markers.append(marker)
 
     def _sphere_marker(self, marker_id, stamp, ns, pos, radius, color) -> Marker:
         marker = Marker()

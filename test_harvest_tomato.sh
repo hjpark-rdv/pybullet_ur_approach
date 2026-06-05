@@ -55,4 +55,8 @@ cd /root/pybullet_ur_approach
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
   -p use_excellent_trajectory_early_exit:=false \
   -p grasp_twist_segment_duration_sec:=0.35 \
-  -p grasp_twist_steps_per_segment:=12
+  -p grasp_twist_steps_per_segment:=12 \
+  -p min_grasp_gripper_spin_deg:=-90.0\
+  -p max_grasp_gripper_spin_deg:=90.0\
+  -p min_gripper_spin_deg:=-180.0\
+  -p max_gripper_spin_deg:=180.0
