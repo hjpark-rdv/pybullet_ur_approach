@@ -199,7 +199,7 @@ def append_tool_gripper(
     <child link="tool_gripper_spin_link"/>
     <origin xyz="0 0 0" rpy="0 0 0"/>
     <axis xyz="0 0 1"/>
-    <limit lower="0.0" upper="3.14159265359" effort="1.0" velocity="3.14159265359"/>
+    <limit lower="-3.14159265359" upper="3.14159265359" effort="1.0" velocity="3.14159265359"/>
   </joint>
 
   <link name="tool_gripper_link">

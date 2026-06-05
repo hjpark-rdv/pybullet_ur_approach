@@ -88,11 +88,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("use_gripper_spin_search", True)
         self.declare_parameter("planner_selects_gripper_spin", False)
         self.declare_parameter("gripper_spin_step_deg", 30.0)
-        self.declare_parameter("min_gripper_spin_deg", 0.0)
+        self.declare_parameter("min_gripper_spin_deg", -180.0)
         self.declare_parameter("max_gripper_spin_deg", 180.0)
         self.declare_parameter("max_gripper_spin_candidates", 0)
         self.declare_parameter("twist_gripper_after_grasp", True)
-        self.declare_parameter("grasp_twist_direction_mode", "calyx_stem")
+        self.declare_parameter("grasp_twist_direction_mode", "tomato_z_to_y")
         self.declare_parameter("grasp_twist_angle_deg", 90.0)
         self.declare_parameter("grasp_twist_segment_duration_sec", 1.5)
         self.declare_parameter("grasp_twist_steps_per_segment", 45)
@@ -1968,20 +1968,30 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         )
         duration_sec = max(0.0, float(self.get_parameter("grasp_twist_segment_duration_sec").value))
         steps = max(1, int(self.get_parameter("grasp_twist_steps_per_segment").value))
-        requested_targets = [
-            base_spin_deg + direction_sign * twist_angle_deg,
-            base_spin_deg - direction_sign * twist_angle_deg,
+        requested_targets = self._post_grasp_twist_targets(
             base_spin_deg,
-        ]
+            direction_sign,
+            twist_angle_deg,
+        )
 
         self.get_logger().info(
             "Post-grasp gripper Z twist start "
+            f"mode={str(self.get_parameter('grasp_twist_direction_mode').value).strip().lower()} "
             f"base={base_spin_deg:.1f}deg direction={direction_sign:+.0f} "
             f"requested_direction={requested_direction_sign:+.0f} "
-            f"angle=+/-{twist_angle_deg:.1f}deg "
+            f"relative_angle={direction_sign * twist_angle_deg:+.1f}deg "
             f"duration_per_segment={duration_sec:.2f}s steps={steps}"
         )
-        for segment_index, requested_target in enumerate(requested_targets, start=1):
+        for segment_index, target_command in enumerate(requested_targets, start=1):
+            if isinstance(target_command, tuple) and target_command[0] == "wrap":
+                wrap_target_deg = float(target_command[1])
+                self.get_logger().info(
+                    "Post-grasp gripper twist wraps equivalent joint angle "
+                    f"{self.current_gripper_spin_deg:.1f}deg -> {wrap_target_deg:.1f}deg"
+                )
+                self._set_runtime_gripper_spin_deg(wrap_target_deg, log=False)
+                continue
+            requested_target = float(target_command)
             target_deg = self._clamp_gripper_spin_deg(requested_target)
             if abs(target_deg - requested_target) > 1e-6:
                 self.get_logger().info(
@@ -1992,6 +2002,32 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(
             f"Post-grasp gripper Z twist complete; returned to {self.current_gripper_spin_deg:.1f}deg."
         )
+
+    def _post_grasp_twist_targets(
+        self,
+        base_spin_deg: float,
+        direction_sign: float,
+        twist_angle_deg: float,
+    ) -> list[float | tuple[str, float]]:
+        base_spin_deg = float(base_spin_deg)
+        direction_sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
+        twist_angle_deg = abs(float(twist_angle_deg))
+        min_spin_deg = float(self.get_parameter("min_gripper_spin_deg").value)
+        max_spin_deg = float(self.get_parameter("max_gripper_spin_deg").value)
+        if min_spin_deg > max_spin_deg:
+            min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
+
+        requested_target = base_spin_deg + direction_sign * twist_angle_deg
+        span_deg = max_spin_deg - min_spin_deg
+        if span_deg >= 359.0 and requested_target > max_spin_deg:
+            overflow_deg = requested_target - max_spin_deg
+            wrapped_target = min_spin_deg + overflow_deg
+            return [max_spin_deg, ("wrap", min_spin_deg), wrapped_target, min_spin_deg, ("wrap", max_spin_deg), base_spin_deg]
+        if span_deg >= 359.0 and requested_target < min_spin_deg:
+            underflow_deg = min_spin_deg - requested_target
+            wrapped_target = max_spin_deg - underflow_deg
+            return [min_spin_deg, ("wrap", max_spin_deg), wrapped_target, max_spin_deg, ("wrap", min_spin_deg), base_spin_deg]
+        return [requested_target, base_spin_deg]
 
     def _bounded_post_grasp_twist_direction_sign(
         self,
@@ -2013,6 +2049,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         opposite_motion = abs(opposite_clamped - float(base_spin_deg))
 
         if requested_motion + 1e-6 < min(opposite_motion, abs(float(twist_angle_deg)) * 0.5):
+            mode = str(self.get_parameter("grasp_twist_direction_mode").value).strip().lower()
+            if mode in {"tomato_z_to_y", "tomato_z_y", "z_to_y"}:
+                self.get_logger().warn(
+                    "Post-grasp gripper twist direction is blocked by the spin joint limit, "
+                    "but tomato_z_to_y mode will not flip it to the opposite visual direction "
+                    f"base={base_spin_deg:.1f}deg requested_target={requested_target:.1f}deg "
+                    f"clamped={requested_clamped:.1f}deg requested_motion={requested_motion:.1f}deg "
+                    f"range=[{min_spin_deg:.1f}, {max_spin_deg:.1f}]deg"
+                )
+                return direction_sign
             flipped_direction = -direction_sign
             self.get_logger().info(
                 "Post-grasp gripper twist direction flipped because the requested first segment "
@@ -2034,11 +2080,81 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return 1.0
         if mode in {"negative", "minus", "-", "-1", "cw"}:
             return -1.0
+        if mode in {"tomato_z_to_y", "tomato_z_y", "z_to_y"}:
+            return self._tomato_z_to_y_twist_direction_sign()
         if mode not in {"calyx_stem", "stem_calyx", "auto"}:
             self.get_logger().warn(
                 f"Unknown grasp_twist_direction_mode={mode!r}; falling back to calyx_stem."
             )
         return self._calyx_stem_twist_direction_sign()
+
+    def _tomato_z_to_y_twist_direction_sign(self) -> float:
+        record = self.last_grasp_record
+        if not record:
+            self.get_logger().warn("No last grasp record is available; using positive post-grasp twist direction.")
+            return 1.0
+
+        entry = record.get("entry", {})
+        candidate = record.get("candidate", {})
+        if not isinstance(entry, dict) or not isinstance(candidate, dict):
+            self.get_logger().warn("Last grasp record has no entry/candidate data; using positive twist direction.")
+            return 1.0
+
+        return self._tomato_z_to_y_twist_direction_sign_from(entry, candidate)
+
+    def _tomato_z_to_y_twist_direction_sign_from(
+        self,
+        entry: dict[str, object],
+        candidate: dict[str, object],
+        log: bool = True,
+    ) -> float:
+        tomato_rotation = np.array(candidate.get("tomato_rotation"), dtype=float)
+        if tomato_rotation.shape != (3, 3):
+            tomato_rotation = self._base_to_tomato_transform(entry)[:3, :3]
+
+        spin_axis = self._tomato_z_to_y_reference_axis(tomato_rotation, candidate)
+        tomato_y = tomato_rotation[:, 1]
+        tomato_z = tomato_rotation[:, 2]
+        spin_axis_norm = float(np.linalg.norm(spin_axis))
+        tomato_y_norm = float(np.linalg.norm(tomato_y))
+        tomato_z_norm = float(np.linalg.norm(tomato_z))
+        if spin_axis_norm < 1e-9 or tomato_y_norm < 1e-9 or tomato_z_norm < 1e-9:
+            self.get_logger().warn(
+                "Tomato Z-to-Y twist direction has a degenerate axis; using positive direction."
+            )
+            return 1.0
+
+        spin_axis = spin_axis / spin_axis_norm
+        tomato_y = tomato_y / tomato_y_norm
+        tomato_z = tomato_z / tomato_z_norm
+
+        positive_toward_y = float(np.dot(np.cross(spin_axis, tomato_z), tomato_y))
+        if abs(positive_toward_y) < 1e-6:
+            self.get_logger().warn(
+                "Tomato Z-to-Y twist direction is nearly ambiguous; using positive direction. "
+                f"positive_toward_y={positive_toward_y:+.6f}"
+            )
+            return 1.0
+
+        direction_sign = 1.0 if positive_toward_y > 0.0 else -1.0
+        if log:
+            self.get_logger().info(
+                "Tomato Z-to-Y post-grasp twist direction "
+                f"positive_toward_y={positive_toward_y:+.4f} direction={direction_sign:+.0f} "
+                f"spin_axis=({spin_axis[0]:+.4f},{spin_axis[1]:+.4f},{spin_axis[2]:+.4f}) "
+                f"tomato_y=({tomato_y[0]:+.4f},{tomato_y[1]:+.4f},{tomato_y[2]:+.4f}) "
+                f"tomato_z=({tomato_z[0]:+.4f},{tomato_z[1]:+.4f},{tomato_z[2]:+.4f})"
+            )
+        return direction_sign
+
+    def _tomato_z_to_y_reference_axis(
+        self,
+        tomato_rotation: np.ndarray,
+        candidate: dict[str, object],
+    ) -> np.ndarray:
+        approach_sign = float(candidate.get("approach_sign", self._tomato_y_back_approach_sign()))
+        gripper_x_sign = float(candidate.get("gripper_x_sign", 1.0))
+        return approach_sign * gripper_x_sign * tomato_rotation[:, 0]
 
     def _calyx_stem_twist_direction_sign(self) -> float:
         record = self.last_grasp_record

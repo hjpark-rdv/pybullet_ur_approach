@@ -46,7 +46,7 @@ class HomeJointStatePublisher(Node):
         self.declare_parameter("output_path", "/root/pybullet_ur_approach/taught_grasps_moveit.json")
         self.declare_parameter("gripper_spin_joint_name", "tool_gripper_z_joint")
         self.declare_parameter("gripper_z_rot_deg", 74.404294644383)
-        self.declare_parameter("min_gripper_z_rot_deg", 0.0)
+        self.declare_parameter("min_gripper_z_rot_deg", -180.0)
         self.declare_parameter("max_gripper_z_rot_deg", 180.0)
         self.joint_names = [str(name) for name in self.get_parameter("joint_names").value]
         self.joint_positions = [float(pos) for pos in self.get_parameter("joint_positions").value]

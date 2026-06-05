@@ -40,7 +40,7 @@
 
 cd /root/pybullet_ur_approach
 
-./run_tomato_harvest_fast.sh both 180 8 true -40 \
+./run_tomato_harvest_fast.sh both 180 2 true -40 \
   -p use_cartesian_grasp_approach:=true \
   -p planner_selects_gripper_spin:=false \
   -p cartesian_approach_mode:=top_view \
@@ -51,6 +51,8 @@ cd /root/pybullet_ur_approach
   -p cartesian_stop_at_c_pre:=false \
   -p cartesian_fraction_threshold:=0.95 \
   -p cartesian_max_step:=0.005 \
-  -p cartesian_slow_b_to_c:=true \
+  -p cartesian_slow_b_to_c:=false \
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
-  -p use_excellent_trajectory_early_exit:=false
+  -p use_excellent_trajectory_early_exit:=false \
+  -p grasp_twist_segment_duration_sec:=0.35 \
+  -p grasp_twist_steps_per_segment:=12
