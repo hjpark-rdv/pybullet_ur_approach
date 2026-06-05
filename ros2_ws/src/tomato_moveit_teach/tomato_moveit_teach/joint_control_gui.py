@@ -19,7 +19,7 @@ JOINTS = [
     ("wrist_2_joint", -180.0, 180.0, -79.749640794978),
     ("wrist_3_joint", -180.0, 180.0, -65.343179652703),
     ("tool_bend_joint", -45.0, 45.0, 32.084589755562),
-    ("tool_gripper_z_joint", -180.0, 180.0, 74.404294644383),
+    ("tool_gripper_z_joint", -180.0, 180.0, 0.0),
 ]
 
 ACTION_NAME = "/fake_ur5_controller/follow_joint_trajectory"

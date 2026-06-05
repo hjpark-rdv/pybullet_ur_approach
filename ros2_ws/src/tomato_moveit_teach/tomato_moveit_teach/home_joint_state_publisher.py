@@ -39,13 +39,13 @@ class HomeJointStatePublisher(Node):
                 -1.3918938091551463,
                 -1.140453628661841,
                 0.559981730386205,
-                1.2985999191684643,
+                0.0,
             ],
         )
         self.declare_parameter("controller_action_name", "/fake_ur5_controller/follow_joint_trajectory")
         self.declare_parameter("output_path", "/root/pybullet_ur_approach/taught_grasps_moveit.json")
         self.declare_parameter("gripper_spin_joint_name", "tool_gripper_z_joint")
-        self.declare_parameter("gripper_z_rot_deg", 74.404294644383)
+        self.declare_parameter("gripper_z_rot_deg", 0.0)
         self.declare_parameter("min_gripper_z_rot_deg", -180.0)
         self.declare_parameter("max_gripper_z_rot_deg", 180.0)
         self.joint_names = [str(name) for name in self.get_parameter("joint_names").value]

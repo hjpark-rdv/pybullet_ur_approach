@@ -27,7 +27,7 @@
     <joint name="wrist_2_joint" value="-1.3918938091551463"/>
     <joint name="wrist_3_joint" value="-1.140453628661841"/>
     <joint name="tool_bend_joint" value="0.559981730386205"/>
-    <joint name="tool_gripper_z_joint" value="1.2985999191684643"/>
+    <joint name="tool_gripper_z_joint" value="0.0"/>
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>

@@ -160,11 +160,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 -1.3918938091551463,
                 -1.140453628661841,
                 0.559981730386205,
-                1.2985999191684643,
+                0.0,
             ],
         )
         self.declare_parameter("home_joint_tolerance", 0.01)
-        self.declare_parameter("home_gripper_spin_deg", 74.404294644383)
+        self.declare_parameter("home_gripper_spin_deg", 0.0)
         self.declare_parameter("use_direct_home_trajectory", True)
         self.declare_parameter("direct_home_duration_sec", 2.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)

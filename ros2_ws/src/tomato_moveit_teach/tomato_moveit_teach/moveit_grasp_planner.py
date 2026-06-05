@@ -86,6 +86,7 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("tool_gripper_under_offset_ratio", 0.5)
         self.declare_parameter("gripper_opening", OPENING)
         self.declare_parameter("gripper_x_roll_deg", 90.0)
+        self.declare_parameter("gripper_spin_zero_offset_deg", 90.0)
         self.declare_parameter("gripper_z_rot_deg", 0.0)
         self.declare_parameter("use_start_relative_pose_joint_constraints", True)
         self.declare_parameter("start_relative_joint_state_timeout_sec", 0.5)
@@ -142,6 +143,9 @@ class MoveItGraspPlanner(Node):
         )
         self.gripper_opening = float(self.get_parameter("gripper_opening").value)
         self.gripper_x_roll_rad = math.radians(float(self.get_parameter("gripper_x_roll_deg").value))
+        self.gripper_spin_zero_offset_rad = math.radians(
+            float(self.get_parameter("gripper_spin_zero_offset_deg").value)
+        )
         self.gripper_z_rot_rad = math.radians(float(self.get_parameter("gripper_z_rot_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
         self.main_start, self.main_end = self._vine_points()
@@ -1082,7 +1086,9 @@ class MoveItGraspPlanner(Node):
         if self.target_link == "tool_gripper_spin_link":
             return self._pose_from_position_rotation(spin_link_position, spin_link_rotation)
         if self.target_link == "tool_tip_link":
-            tool_tip_rotation = spin_link_rotation @ self._gripper_z_spin_matrix(gripper_spin_rad).T
+            tool_tip_rotation = spin_link_rotation @ self._gripper_z_spin_matrix(
+                self._gripper_physical_spin_rad(gripper_spin_rad)
+            ).T
             return self._pose_from_position_rotation(spin_link_position, tool_tip_rotation)
         return self._pose_from_position_rotation(grasp_tf_position, gripper_rotation)
 
@@ -1130,6 +1136,9 @@ class MoveItGraspPlanner(Node):
             ],
             dtype=float,
         )
+
+    def _gripper_physical_spin_rad(self, logical_spin_rad: float) -> float:
+        return float(logical_spin_rad) + self.gripper_spin_zero_offset_rad
 
     def _tool_tilt_matrix(self) -> np.ndarray:
         cx = math.cos(self.tool_tilt_x_rad)
@@ -1230,7 +1239,9 @@ class MoveItGraspPlanner(Node):
             grasp_tf_position,
             gripper_rotation,
         )
-        tool_tip_rotation = tool_tip_rotation @ self._gripper_z_spin_matrix(gripper_spin_rad).T
+        tool_tip_rotation = tool_tip_rotation @ self._gripper_z_spin_matrix(
+            self._gripper_physical_spin_rad(gripper_spin_rad)
+        ).T
         tool0_rotation = tool_tip_rotation @ self._tool_tilt_matrix().T
         tool0_position = tool_gripper_link_position - tool0_rotation @ self._tool_tip_offset_from_tool0()
 

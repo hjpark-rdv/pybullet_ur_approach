@@ -25,6 +25,7 @@ def load_robot_description(
     tool_gripper_under_offset_ratio: float,
     gripper_opening: float,
     gripper_x_roll_deg: float,
+    gripper_spin_zero_offset_rad: float,
     gripper_z_rot_rad: float,
 ) -> str:
     urdf_path = repo_root / "assets" / "ur5" / "urdf" / "ur5.urdf"
@@ -41,6 +42,7 @@ def load_robot_description(
         tool_gripper_under_offset_ratio,
         gripper_opening,
         gripper_x_roll_deg,
+        gripper_spin_zero_offset_rad,
         gripper_z_rot_rad,
     )
 
@@ -55,6 +57,7 @@ def append_tool_gripper(
     tool_gripper_under_offset_ratio: float,
     gripper_opening: float,
     gripper_x_roll_deg: float,
+    gripper_spin_zero_offset_rad: float,
     gripper_z_rot_rad: float,
 ) -> str:
     finger_len = 0.075 * 0.70
@@ -197,7 +200,7 @@ def append_tool_gripper(
   <joint name="tool_gripper_z_joint" type="revolute">
     <parent link="tool_tip_link"/>
     <child link="tool_gripper_spin_link"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 0" rpy="0 0 {gripper_spin_zero_offset_rad:.12f}"/>
     <axis xyz="0 0 1"/>
     <limit lower="-3.14159265359" upper="3.14159265359" effort="1.0" velocity="3.14159265359"/>
   </joint>
@@ -319,6 +322,10 @@ def launch_setup(context, *args, **kwargs):
     )
     gripper_opening = float(LaunchConfiguration("gripper_opening").perform(context))
     gripper_x_roll_deg = float(LaunchConfiguration("gripper_x_roll_deg").perform(context))
+    gripper_spin_zero_offset_deg = float(
+        LaunchConfiguration("gripper_spin_zero_offset_deg").perform(context)
+    )
+    gripper_spin_zero_offset_rad = gripper_spin_zero_offset_deg * 3.141592653589793 / 180.0
     gripper_z_rot_deg = float(LaunchConfiguration("gripper_z_rot_deg").perform(context))
     gripper_z_rot = gripper_z_rot_deg * 3.141592653589793 / 180.0
     include_ground_collision = LaunchConfiguration("include_ground_collision").perform(context).lower() in {
@@ -394,7 +401,7 @@ def launch_setup(context, *args, **kwargs):
         -1.3918938091551463,
         -1.140453628661841,
         0.559981730386205,
-        1.2985999191684643,
+        0.0,
     ]
 
     robot_description = {
@@ -408,6 +415,7 @@ def launch_setup(context, *args, **kwargs):
             tool_gripper_under_offset_ratio,
             gripper_opening,
             gripper_x_roll_deg,
+            gripper_spin_zero_offset_rad,
             gripper_z_rot,
         )
     }
@@ -609,7 +617,8 @@ def generate_launch_description():
             DeclareLaunchArgument("tool_gripper_under_offset_ratio", default_value="0.5"),
             DeclareLaunchArgument("gripper_opening", default_value="0.0525"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
-            DeclareLaunchArgument("gripper_z_rot_deg", default_value="74.404294644383"),
+            DeclareLaunchArgument("gripper_spin_zero_offset_deg", default_value="90.0"),
+            DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
             DeclareLaunchArgument("include_ceiling_collision", default_value="true"),
             DeclareLaunchArgument("ceiling_z", default_value="0.80"),
