@@ -9,7 +9,7 @@ import rclpy
 from rclpy.duration import Duration
 from geometry_msgs.msg import Pose
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import SetParameters
+from rcl_interfaces.srv import GetParameters, SetParameters
 from moveit_msgs.msg import (
     AllowedCollisionEntry,
     AllowedCollisionMatrix,
@@ -178,6 +178,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("direct_home_duration_sec", 2.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
         self.declare_parameter("sync_scene_on_start", True)
+        self.declare_parameter("reset_harvested_tomatoes_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
         self.declare_parameter("sync_robot_workspace_box_on_start", False)
         self.declare_parameter("include_robot_workspace_box_collision", False)
@@ -188,6 +189,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("robot_workspace_box_wall_thickness", 0.040)
         self.declare_parameter("robot_workspace_box_height", 1.20)
         self.declare_parameter("tomato_scene_set_parameters_service", "/tomato_scene_node/set_parameters")
+        self.declare_parameter("mobile_base_set_parameters_service", "/mobile_base_tf_publisher/set_parameters")
         self.declare_parameter("joint_state_set_parameters_service", "/home_joint_state_publisher/set_parameters")
         self.declare_parameter(
             "target_touch_links",
@@ -222,6 +224,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             SetParameters,
             str(self.get_parameter("tomato_scene_set_parameters_service").value),
         )
+        scene_set_service = str(self.get_parameter("tomato_scene_set_parameters_service").value)
+        scene_get_service = (
+            scene_set_service[: -len("/set_parameters")] + "/get_parameters"
+            if scene_set_service.endswith("/set_parameters")
+            else "/tomato_scene_node/get_parameters"
+        )
+        self.scene_get_param_client = self.create_client(GetParameters, scene_get_service)
+        self.mobile_base_param_client = self.create_client(
+            SetParameters,
+            str(self.get_parameter("mobile_base_set_parameters_service").value),
+        )
         self.joint_state_param_client = self.create_client(
             SetParameters,
             str(self.get_parameter("joint_state_set_parameters_service").value),
@@ -235,7 +248,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
     def run_sequence(self) -> bool:
         plan_candidates_only = bool(self.get_parameter("plan_candidates_only").value)
         self.execute = not plan_candidates_only
-        self.harvested_tomato_ids.clear()
+        if bool(self.get_parameter("reset_harvested_tomatoes_on_start").value):
+            self.harvested_tomato_ids.clear()
+        else:
+            self.harvested_tomato_ids = self._load_scene_harvested_tomato_ids()
         if bool(self.get_parameter("sync_scene_on_start").value):
             self._sync_scene_for_current_run()
 
@@ -349,11 +365,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("taught_tomato_z_spin_deg", self.taught_tomato_z_spin_deg),
             self._scene_double_parameter("right_tomato_z_spin_offset_deg", self.right_tomato_z_spin_offset_deg),
             self._scene_double_parameter("left_tomato_z_spin_offset_deg", self.left_tomato_z_spin_offset_deg),
+            self._scene_double_parameter("scene_y_offset", self.scene_y_offset),
+            self._scene_double_parameter("robot_y_offset", self.robot_y_offset),
             self._scene_double_parameter("tomato_radius_scale", self.tomato_radius_scale),
             self._scene_string_parameter("attached_tomato_id", ""),
-            self._scene_string_array_parameter("harvested_tomato_ids", set()),
+            self._scene_string_array_parameter("harvested_tomato_ids", self.harvested_tomato_ids),
             self._scene_string_array_parameter("suppressed_collision_ids", self._base_suppressed_collision_ids()),
         ]
+        self._set_mobile_base_robot_offset()
         if bool(self.get_parameter("sync_robot_workspace_box_on_start").value):
             parameters.extend(self._robot_workspace_box_scene_parameters())
         if not self._set_scene_parameters(parameters, timeout_sec=5.0):
@@ -369,6 +388,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
             f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
             f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
+            f"robot_y_offset={self.robot_y_offset:.3f}, "
             f"tomato_radius_scale={self.tomato_radius_scale:.2f}, "
             f"robot_workspace_box={'on' if bool(self.get_parameter('include_robot_workspace_box_collision').value) else 'off'}, "
             f"waiting {wait_sec:.1f}s for RViz/PlanningScene update"
@@ -376,6 +396,28 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         deadline = time.monotonic() + max(wait_sec, 0.0)
         while time.monotonic() < deadline and rclpy.ok():
             rclpy.spin_once(self, timeout_sec=min(0.1, max(deadline - time.monotonic(), 0.0)))
+
+    def _set_mobile_base_robot_offset(self) -> None:
+        if not self.mobile_base_param_client.wait_for_service(timeout_sec=1.0):
+            self.get_logger().warn(
+                "mobile_base_tf_publisher parameter service was not found; world->base_link TF may keep its previous offset."
+            )
+            return
+        parameter = Parameter()
+        parameter.name = "robot_y_offset"
+        parameter.value = ParameterValue()
+        parameter.value.type = ParameterType.PARAMETER_DOUBLE
+        parameter.value.double_value = float(self.robot_y_offset)
+        request = SetParameters.Request()
+        request.parameters = [parameter]
+        future = self.mobile_base_param_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
+        response = future.result()
+        if response is None or not response.results or not response.results[0].successful:
+            reason = ""
+            if response is not None and response.results:
+                reason = response.results[0].reason
+            self.get_logger().warn(f"Could not update mobile_base_tf_publisher robot_y_offset: {reason}")
 
     def _robot_workspace_box_scene_parameters(self) -> list[Parameter]:
         include_box = bool(self.get_parameter("include_robot_workspace_box_collision").value)
@@ -2753,6 +2795,29 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if not self._set_scene_parameters([parameter], timeout_sec=5.0):
             self.get_logger().warn(f"tomato_scene_node parameter service was not found; {name} was not updated.")
 
+    def _load_scene_harvested_tomato_ids(self) -> set[str]:
+        if not self.scene_get_param_client.wait_for_service(timeout_sec=2.0):
+            self.get_logger().warn(
+                "tomato_scene_node get_parameters service was not found; starting with an empty harvested list."
+            )
+            return set()
+        request = GetParameters.Request()
+        request.names = ["harvested_tomato_ids"]
+        future = self.scene_get_param_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        response = future.result()
+        if response is None or not response.values:
+            self.get_logger().warn("Could not read harvested_tomato_ids from tomato_scene_node.")
+            return set()
+        values = {
+            str(value)
+            for value in response.values[0].string_array_value
+            if str(value)
+        }
+        if values:
+            self.get_logger().info(f"Loaded preserved harvested tomatoes from scene: {sorted(values)}")
+        return values
+
     def _set_scene_parameters(self, parameters: list[Parameter], timeout_sec: float = 2.0) -> bool:
         if not self.scene_param_client.wait_for_service(timeout_sec=timeout_sec):
             return False
@@ -2915,6 +2980,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _tomato_layout_entries(self) -> list[dict[str, object]]:
         main_start, main_end = self._vine_points()
+        map_main_start, map_main_end = self._vine_points(apply_scene_offset=False)
+        scene_translation = self._scene_translation()
         tomato_specs = [
             {"offset": [0.20, -0.35, 5.35], "stem_segment_len": 1.20, "target": False},
             {"offset": [0.45, 2.85, 4.25], "stem_segment_len": 1.30, "target": False},
@@ -2930,14 +2997,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             base_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
             if bool(spec["target"]):
                 base_tomato_pos = self.base_object_position.copy()
-            tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
+            scene_tomato_pos = base_tomato_pos + scene_translation
+            tomato_pos = self._spin_point_around_main_vine(scene_tomato_pos)
             base_branch_start = self._branch_start_for_down_angle(
-                main_start,
-                main_end,
+                map_main_start,
+                map_main_end,
                 base_tomato_pos,
                 45.0,
             )
-            branch_start = self._spin_point_around_main_vine(base_branch_start)
+            branch_start = self._spin_point_around_main_vine(base_branch_start + scene_translation)
             base_stem_axis = target_stem_axis(base_tomato_pos)
             stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
@@ -2966,11 +3034,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         transform[:3, 3] = np.array(entry["position"], dtype=float)
         return transform
 
-    def _vine_points(self):
-        main_start = self.base_object_position + np.array(
+    def _vine_points(self, object_position=None, apply_scene_offset: bool = True):
+        if object_position is None:
+            object_position = self.base_object_position
+        object_position = np.array(object_position, dtype=float)
+        if apply_scene_offset:
+            object_position = self._scene_position(object_position)
+        main_start = object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.base_object_position + np.array(
+        main_end = object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end

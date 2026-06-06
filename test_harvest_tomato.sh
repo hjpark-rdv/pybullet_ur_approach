@@ -73,7 +73,7 @@ GRIPPER_X_SIGN="${GRIPPER_X_SIGN:-0.0}"
 USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
 RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
 
-./run_tomato_harvest_fast.sh both 180 8 true -40 \
+./run_tomato_harvest_fast.sh both 0 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
   -p planner_selects_gripper_spin:=false \
   -p cartesian_approach_mode:=top_view \

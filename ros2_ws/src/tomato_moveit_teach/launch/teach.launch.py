@@ -17,6 +17,10 @@ def load_yaml(path: Path) -> dict:
 
 def load_robot_description(
     repo_root: Path,
+    mobile_base_size_x: float,
+    mobile_base_size_y: float,
+    mobile_base_size_z: float,
+    mobile_base_center_z: float,
     tool_length: float,
     tool_radius: float,
     tool_tilt_x_deg: float,
@@ -32,6 +36,13 @@ def load_robot_description(
     urdf = urdf_path.read_text(encoding="utf-8")
     mesh_root = (repo_root / "assets" / "ur5" / "meshes").resolve()
     urdf = urdf.replace('filename="../meshes/', f'filename="file://{mesh_root}/')
+    urdf = append_mobile_base(
+        urdf,
+        mobile_base_size_x,
+        mobile_base_size_y,
+        mobile_base_size_z,
+        mobile_base_center_z,
+    )
     return append_tool_gripper(
         urdf,
         tool_length,
@@ -45,6 +56,41 @@ def load_robot_description(
         gripper_spin_zero_offset_rad,
         gripper_z_rot_rad,
     )
+
+
+def append_mobile_base(
+    urdf: str,
+    size_x: float,
+    size_y: float,
+    size_z: float,
+    center_z: float,
+) -> str:
+    mobile_base_xml = f"""
+  <material name="mobile_base_dark">
+    <color rgba="0.02 0.18 0.08 1.0"/>
+  </material>
+  <link name="mobile_base_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
+      </geometry>
+      <material name="mobile_base_dark"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="base_link_to_mobile_base" type="fixed">
+    <parent link="base_link"/>
+    <child link="mobile_base_link"/>
+    <origin xyz="0 0 {float(center_z):.6f}" rpy="0 0 0"/>
+  </joint>
+"""
+    return urdf.replace("</robot>", f"{mobile_base_xml}\n</robot>")
 
 
 def append_tool_gripper(
@@ -299,6 +345,8 @@ def launch_setup(context, *args, **kwargs):
         float(LaunchConfiguration("object_y").perform(context)),
         float(LaunchConfiguration("object_z").perform(context)),
     ]
+    scene_y_offset = float(LaunchConfiguration("scene_y_offset").perform(context))
+    robot_y_offset = float(LaunchConfiguration("robot_y_offset").perform(context))
     object_radius = float(LaunchConfiguration("object_radius").perform(context))
     tomato_radius_scale = float(LaunchConfiguration("tomato_radius_scale").perform(context))
     main_vine_visual_length_scale = float(LaunchConfiguration("main_vine_visual_length_scale").perform(context))
@@ -311,6 +359,10 @@ def launch_setup(context, *args, **kwargs):
         LaunchConfiguration("left_tomato_z_spin_offset_deg").perform(context)
     )
     output_path = str(Path(LaunchConfiguration("output_path").perform(context)).expanduser().resolve())
+    mobile_base_size_x = float(LaunchConfiguration("mobile_base_size_x").perform(context))
+    mobile_base_size_y = float(LaunchConfiguration("mobile_base_size_y").perform(context))
+    mobile_base_size_z = float(LaunchConfiguration("mobile_base_size_z").perform(context))
+    mobile_base_center_z = float(LaunchConfiguration("mobile_base_center_z").perform(context))
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
@@ -378,6 +430,15 @@ def launch_setup(context, *args, **kwargs):
     robot_side_wall_thickness = float(LaunchConfiguration("robot_side_wall_thickness").perform(context))
     robot_side_wall_depth = float(LaunchConfiguration("robot_side_wall_depth").perform(context))
     robot_side_wall_height = float(LaunchConfiguration("robot_side_wall_height").perform(context))
+    include_rail_pipe_collision = LaunchConfiguration("include_rail_pipe_collision").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    rail_pipe_length = float(LaunchConfiguration("rail_pipe_length").perform(context))
+    rail_pipe_diameter = float(LaunchConfiguration("rail_pipe_diameter").perform(context))
+    rail_pipe_center_spacing = float(LaunchConfiguration("rail_pipe_center_spacing").perform(context))
+    rail_pipe_center_z = float(LaunchConfiguration("rail_pipe_center_z").perform(context))
     show_target_tomato_only = LaunchConfiguration("show_target_tomato_only").perform(context).lower() in {
         "1",
         "true",
@@ -407,6 +468,10 @@ def launch_setup(context, *args, **kwargs):
     robot_description = {
         "robot_description": load_robot_description(
             repo_root,
+            mobile_base_size_x,
+            mobile_base_size_y,
+            mobile_base_size_z,
+            mobile_base_center_z,
             tool_length,
             tool_radius,
             tool_tilt_x_deg,
@@ -453,9 +518,16 @@ def launch_setup(context, *args, **kwargs):
 
     return [
         Node(
-            package="tf2_ros",
-            executable="static_transform_publisher",
-            arguments=["0", "0", "0", "0", "0", "0", "world", "base_link"],
+            package="tomato_moveit_teach",
+            executable="mobile_base_tf_publisher",
+            parameters=[
+                {
+                    "world_frame": "world",
+                    "base_frame": "base_link",
+                    "robot_y_offset": robot_y_offset,
+                }
+            ],
+            output="screen",
         ),
         Node(
             package="robot_state_publisher",
@@ -489,8 +561,11 @@ def launch_setup(context, *args, **kwargs):
             parameters=[
                 {
                     "base_frame": "base_link",
+                    "floor_frame": "floor_tf",
                     "tomato_frame": "tomato_tf",
                     "object_position": object_position,
+                    "scene_y_offset": scene_y_offset,
+                    "robot_y_offset": robot_y_offset,
                     "object_radius": object_radius,
                     "tomato_radius_scale": tomato_radius_scale,
                     "main_vine_visual_length_scale": main_vine_visual_length_scale,
@@ -527,21 +602,13 @@ def launch_setup(context, *args, **kwargs):
                     "robot_side_wall_thickness": robot_side_wall_thickness,
                     "robot_side_wall_depth": robot_side_wall_depth,
                     "robot_side_wall_height": robot_side_wall_height,
+                    "include_rail_pipe_collision": include_rail_pipe_collision,
+                    "rail_pipe_length": rail_pipe_length,
+                    "rail_pipe_diameter": rail_pipe_diameter,
+                    "rail_pipe_center_spacing": rail_pipe_center_spacing,
+                    "rail_pipe_center_z": rail_pipe_center_z,
                 }
             ],
-            output="screen",
-        ),
-        Node(
-            package="tomato_moveit_teach",
-            executable="joint_angle_marker",
-            parameters=[
-                {
-                    "reference_frame": "base_link",
-                    "position": [-0.55, -0.55, 0.85],
-                    "text_height": 0.035,
-                }
-            ],
-            condition=IfCondition(LaunchConfiguration("show_joint_angle_markers")),
             output="screen",
         ),
         Node(
@@ -601,6 +668,8 @@ def generate_launch_description():
             DeclareLaunchArgument("object_x", default_value="0.455"),
             DeclareLaunchArgument("object_y", default_value="-0.175"),
             DeclareLaunchArgument("object_z", default_value="0.34"),
+            DeclareLaunchArgument("scene_y_offset", default_value="0.0"),
+            DeclareLaunchArgument("robot_y_offset", default_value="0.0"),
             DeclareLaunchArgument("object_radius", default_value="0.036"),
             DeclareLaunchArgument("tomato_radius_scale", default_value="0.5"),
             DeclareLaunchArgument("main_vine_visual_length_scale", default_value="5.0"),
@@ -609,6 +678,10 @@ def generate_launch_description():
             DeclareLaunchArgument("right_tomato_z_spin_offset_deg", default_value="-30.0"),
             DeclareLaunchArgument("left_tomato_z_spin_offset_deg", default_value="250.0"),
             DeclareLaunchArgument("output_path", default_value="/root/pybullet_ur_approach/taught_grasps_moveit.json"),
+            DeclareLaunchArgument("mobile_base_size_x", default_value="0.60"),
+            DeclareLaunchArgument("mobile_base_size_y", default_value="1.00"),
+            DeclareLaunchArgument("mobile_base_size_z", default_value="0.10"),
+            DeclareLaunchArgument("mobile_base_center_z", default_value="-0.05"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),
@@ -645,8 +718,12 @@ def generate_launch_description():
             DeclareLaunchArgument("robot_side_wall_thickness", default_value="0.040"),
             DeclareLaunchArgument("robot_side_wall_depth", default_value="1.60"),
             DeclareLaunchArgument("robot_side_wall_height", default_value="1.20"),
+            DeclareLaunchArgument("include_rail_pipe_collision", default_value="true"),
+            DeclareLaunchArgument("rail_pipe_length", default_value="10.0"),
+            DeclareLaunchArgument("rail_pipe_diameter", default_value="0.050"),
+            DeclareLaunchArgument("rail_pipe_center_spacing", default_value="0.55"),
+            DeclareLaunchArgument("rail_pipe_center_z", default_value="-0.127"),
             DeclareLaunchArgument("show_target_tomato_only", default_value="false"),
-            DeclareLaunchArgument("show_joint_angle_markers", default_value="true"),
             DeclareLaunchArgument("use_rviz", default_value="true"),
             OpaqueFunction(function=launch_setup),
         ]

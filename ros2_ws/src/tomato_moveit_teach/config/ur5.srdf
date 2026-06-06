@@ -31,6 +31,9 @@
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>
+  <disable_collisions link1="base_link" link2="mobile_base_link" reason="Mobile base fixed mount"/>
+  <disable_collisions link1="base_link_inertia" link2="mobile_base_link" reason="Mobile base fixed mount"/>
+  <disable_collisions link1="mobile_base_link" link2="shoulder_link" reason="Mobile base fixed mount"/>
   <disable_collisions link1="base_link_inertia" link2="shoulder_link" reason="Adjacent"/>
   <disable_collisions link1="shoulder_link" link2="upper_arm_link" reason="Adjacent"/>
   <disable_collisions link1="upper_arm_link" link2="forearm_link" reason="Adjacent"/>

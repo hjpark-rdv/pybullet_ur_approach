@@ -21,7 +21,13 @@ Examples:
 Environment overrides:
   TOMATO_Z_SPIN_DEG
   TAUGHT_TOMATO_Z_SPIN_DEG
+  ROBOT_Y_OFFSET
+  SCENE_Y_OFFSET
   TOMATO_RADIUS_SCALE
+  MOBILE_BASE_SIZE_X
+  MOBILE_BASE_SIZE_Y
+  MOBILE_BASE_SIZE_Z
+  MOBILE_BASE_CENTER_Z
   INCLUDE_GROUND_COLLISION
   INCLUDE_CEILING_COLLISION
   CEILING_Z
@@ -49,6 +55,11 @@ Environment overrides:
   ROBOT_SIDE_WALL_THICKNESS
   ROBOT_SIDE_WALL_DEPTH
   ROBOT_SIDE_WALL_HEIGHT
+  INCLUDE_RAIL_PIPE_COLLISION
+  RAIL_PIPE_LENGTH
+  RAIL_PIPE_DIAMETER
+  RAIL_PIPE_CENTER_SPACING
+  RAIL_PIPE_CENTER_Z
   SHOW_TARGET_TOMATO_ONLY
 EOF
   exit 0
@@ -56,6 +67,11 @@ fi
 
 tomato_z_spin_deg="${1:-${TOMATO_Z_SPIN_DEG:-0}}"
 taught_tomato_z_spin_deg="${2:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
+robot_y_offset="${ROBOT_Y_OFFSET:-${SCENE_Y_OFFSET:-0.0}}"
+mobile_base_size_x="${MOBILE_BASE_SIZE_X:-0.60}"
+mobile_base_size_y="${MOBILE_BASE_SIZE_Y:-1.00}"
+mobile_base_size_z="${MOBILE_BASE_SIZE_Z:-0.10}"
+mobile_base_center_z="${MOBILE_BASE_CENTER_Z:--0.05}"
 include_ground_collision="${INCLUDE_GROUND_COLLISION:-true}"
 include_ceiling_collision="${INCLUDE_CEILING_COLLISION:-true}"
 ceiling_z="${CEILING_Z:-0.80}"
@@ -84,6 +100,11 @@ robot_side_wall_y="${ROBOT_SIDE_WALL_Y:-0.50}"
 robot_side_wall_thickness="${ROBOT_SIDE_WALL_THICKNESS:-0.040}"
 robot_side_wall_depth="${ROBOT_SIDE_WALL_DEPTH:-1.60}"
 robot_side_wall_height="${ROBOT_SIDE_WALL_HEIGHT:-1.20}"
+include_rail_pipe_collision="${INCLUDE_RAIL_PIPE_COLLISION:-true}"
+rail_pipe_length="${RAIL_PIPE_LENGTH:-10.0}"
+rail_pipe_diameter="${RAIL_PIPE_DIAMETER:-0.050}"
+rail_pipe_center_spacing="${RAIL_PIPE_CENTER_SPACING:-0.55}"
+rail_pipe_center_z="${RAIL_PIPE_CENTER_Z:--0.127}"
 show_target_tomato_only="${SHOW_TARGET_TOMATO_ONLY:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -94,7 +115,12 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   use_rviz:=true \
   tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  robot_y_offset:="${robot_y_offset}" \
   tomato_radius_scale:="${tomato_radius_scale}" \
+  mobile_base_size_x:="${mobile_base_size_x}" \
+  mobile_base_size_y:="${mobile_base_size_y}" \
+  mobile_base_size_z:="${mobile_base_size_z}" \
+  mobile_base_center_z:="${mobile_base_center_z}" \
   include_ground_collision:="${include_ground_collision}" \
   include_ceiling_collision:="${include_ceiling_collision}" \
   ceiling_z:="${ceiling_z}" \
@@ -122,5 +148,10 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   robot_side_wall_thickness:="${robot_side_wall_thickness}" \
   robot_side_wall_depth:="${robot_side_wall_depth}" \
   robot_side_wall_height:="${robot_side_wall_height}" \
+  include_rail_pipe_collision:="${include_rail_pipe_collision}" \
+  rail_pipe_length:="${rail_pipe_length}" \
+  rail_pipe_diameter:="${rail_pipe_diameter}" \
+  rail_pipe_center_spacing:="${rail_pipe_center_spacing}" \
+  rail_pipe_center_z:="${rail_pipe_center_z}" \
   show_target_tomato_only:="${show_target_tomato_only}" \
   "$@"

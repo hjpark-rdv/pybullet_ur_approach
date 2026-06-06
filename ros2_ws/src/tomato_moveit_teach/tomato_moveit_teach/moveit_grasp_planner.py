@@ -53,6 +53,8 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("group_name", "ur5_harvest")
         self.declare_parameter("target_link", "grasp_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
+        self.declare_parameter("scene_y_offset", 0.0)
+        self.declare_parameter("robot_y_offset", 0.0)
         self.declare_parameter("object_radius", 0.036)
         self.declare_parameter("tomato_radius_scale", 0.5)
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
@@ -122,6 +124,10 @@ class MoveItGraspPlanner(Node):
         self.target_link = str(self.get_parameter("target_link").value)
         self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_position = self.base_object_position.copy()
+        self.scene_y_offset = float(self.get_parameter("scene_y_offset").value)
+        self.robot_y_offset = float(self.get_parameter("robot_y_offset").value)
+        if abs(self.robot_y_offset) < 1e-12 and abs(self.scene_y_offset) > 1e-12:
+            self.robot_y_offset = self.scene_y_offset
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_radius_scale = float(self.get_parameter("tomato_radius_scale").value)
         self.tomato_radius = self.object_radius * self.tomato_radius_scale
@@ -148,18 +154,26 @@ class MoveItGraspPlanner(Node):
         )
         self.gripper_z_rot_rad = math.radians(float(self.get_parameter("gripper_z_rot_deg").value))
         self.execute = bool(self.get_parameter("execute").value)
+        scene_object_position = self._scene_position(self.base_object_position)
         self.main_start, self.main_end = self._vine_points()
-        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
+        self.object_position = self._spin_point_around_main_vine(scene_object_position)
         self.base_stem_axis = target_stem_axis(self.base_object_position)
         self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
         base_branch_start = self._branch_start_for_down_angle(
             self.main_start,
             self.main_end,
-            self.base_object_position,
+            scene_object_position,
             45.0,
         )
         self.branch_start = self._spin_point_around_main_vine(base_branch_start)
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
+        map_main_start, map_main_end = self._vine_points(self.base_object_position, apply_scene_offset=False)
+        map_branch_start = self._branch_start_for_down_angle(
+            map_main_start,
+            map_main_end,
+            self.base_object_position,
+            45.0,
+        )
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(map_branch_start, self.base_object_position)
 
         self.client = ActionClient(self, MoveGroup, str(self.get_parameter("move_group_action").value))
         self.trajectory_client = ActionClient(
@@ -1290,11 +1304,22 @@ class MoveItGraspPlanner(Node):
         pose.orientation.w = 1.0
         return pose
 
-    def _vine_points(self):
-        main_start = self.base_object_position + np.array(
+    def _scene_translation(self) -> np.ndarray:
+        return np.array([0.0, -float(getattr(self, "robot_y_offset", 0.0)), 0.0], dtype=float)
+
+    def _scene_position(self, position) -> np.ndarray:
+        return np.array(position, dtype=float) + self._scene_translation()
+
+    def _vine_points(self, object_position=None, apply_scene_offset: bool = True):
+        if object_position is None:
+            object_position = self.base_object_position
+        object_position = np.array(object_position, dtype=float)
+        if apply_scene_offset:
+            object_position = self._scene_position(object_position)
+        main_start = object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.base_object_position + np.array(
+        main_end = object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end

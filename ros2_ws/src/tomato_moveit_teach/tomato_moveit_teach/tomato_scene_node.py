@@ -20,10 +20,14 @@ class TomatoSceneNode(Node):
     def __init__(self) -> None:
         super().__init__("tomato_scene_node")
         self.declare_parameter("base_frame", "base_link")
+        self.declare_parameter("world_frame", "world")
+        self.declare_parameter("floor_frame", "floor_tf")
         self.declare_parameter("tomato_frame", "tomato_tf")
         self.declare_parameter("main_vine_frame", "main_vine_tf")
         self.declare_parameter("object_position", [0.455, -0.175, 0.34])
         numeric_descriptor = ParameterDescriptor(dynamic_typing=True)
+        self.declare_parameter("scene_y_offset", 0.0, numeric_descriptor)
+        self.declare_parameter("robot_y_offset", 0.0, numeric_descriptor)
         self.declare_parameter("object_radius", 0.036, numeric_descriptor)
         self.declare_parameter("tomato_radius_scale", 0.5, numeric_descriptor)
         self.declare_parameter("main_vine_visual_length_scale", 5.0, numeric_descriptor)
@@ -63,6 +67,11 @@ class TomatoSceneNode(Node):
         self.declare_parameter("robot_side_wall_thickness", 0.040, numeric_descriptor)
         self.declare_parameter("robot_side_wall_depth", 1.60, numeric_descriptor)
         self.declare_parameter("robot_side_wall_height", 1.20, numeric_descriptor)
+        self.declare_parameter("include_rail_pipe_collision", True)
+        self.declare_parameter("rail_pipe_length", 10.0, numeric_descriptor)
+        self.declare_parameter("rail_pipe_diameter", 0.050, numeric_descriptor)
+        self.declare_parameter("rail_pipe_center_spacing", 0.55, numeric_descriptor)
+        self.declare_parameter("rail_pipe_center_z", -0.127, numeric_descriptor)
         self.declare_parameter(
             "suppressed_collision_ids",
             [""],
@@ -78,10 +87,14 @@ class TomatoSceneNode(Node):
         self.declare_parameter("attached_tomato_offset_xyz", [0.0, 0.0, 0.0], numeric_descriptor)
 
         self.base_frame = str(self.get_parameter("base_frame").value)
+        self.world_frame = str(self.get_parameter("world_frame").value)
+        self.floor_frame = str(self.get_parameter("floor_frame").value)
         self.tomato_frame = str(self.get_parameter("tomato_frame").value)
         self.main_vine_frame = str(self.get_parameter("main_vine_frame").value)
         self.base_object_position = np.array(self.get_parameter("object_position").value, dtype=float)
         self.object_position = self.base_object_position.copy()
+        self.scene_y_offset = float(self.get_parameter("scene_y_offset").value)
+        self.robot_y_offset = float(self.get_parameter("robot_y_offset").value)
         self.object_radius = float(self.get_parameter("object_radius").value)
         self.tomato_radius_scale = float(self.get_parameter("tomato_radius_scale").value)
         self.tomato_radius = self.object_radius * self.tomato_radius_scale
@@ -122,6 +135,11 @@ class TomatoSceneNode(Node):
         self.robot_side_wall_thickness = float(self.get_parameter("robot_side_wall_thickness").value)
         self.robot_side_wall_depth = float(self.get_parameter("robot_side_wall_depth").value)
         self.robot_side_wall_height = float(self.get_parameter("robot_side_wall_height").value)
+        self.include_rail_pipe_collision = bool(self.get_parameter("include_rail_pipe_collision").value)
+        self.rail_pipe_length = float(self.get_parameter("rail_pipe_length").value)
+        self.rail_pipe_diameter = float(self.get_parameter("rail_pipe_diameter").value)
+        self.rail_pipe_center_spacing = float(self.get_parameter("rail_pipe_center_spacing").value)
+        self.rail_pipe_center_z = float(self.get_parameter("rail_pipe_center_z").value)
         self.attached_tomato_id = str(self.get_parameter("attached_tomato_id").value)
         self.attached_tomato_frame = str(self.get_parameter("attached_tomato_frame").value)
         self.attached_tomato_offset_xyz = np.array(
@@ -157,6 +175,13 @@ class TomatoSceneNode(Node):
             for parameter in parameters:
                 if parameter.name == "object_position":
                     self.base_object_position = np.array(parameter.value, dtype=float)
+                    layout_changed = True
+                elif parameter.name == "scene_y_offset":
+                    self.scene_y_offset = float(parameter.value)
+                    self.robot_y_offset = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "robot_y_offset":
+                    self.robot_y_offset = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "object_radius":
                     self.object_radius = float(parameter.value)
@@ -274,6 +299,21 @@ class TomatoSceneNode(Node):
                 elif parameter.name == "robot_side_wall_height":
                     self.robot_side_wall_height = float(parameter.value)
                     layout_changed = True
+                elif parameter.name == "include_rail_pipe_collision":
+                    self.include_rail_pipe_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rail_pipe_length":
+                    self.rail_pipe_length = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rail_pipe_diameter":
+                    self.rail_pipe_diameter = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rail_pipe_center_spacing":
+                    self.rail_pipe_center_spacing = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "rail_pipe_center_z":
+                    self.rail_pipe_center_z = float(parameter.value)
+                    layout_changed = True
                 elif parameter.name == "harvested_tomato_ids":
                     next_harvested = {str(object_id) for object_id in parameter.value if str(object_id)}
                     harvest_state_changed = True
@@ -307,6 +347,7 @@ class TomatoSceneNode(Node):
                 f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
                 f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
                 f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
+                f"robot_y_offset={self.robot_y_offset:.3f}, "
                 f"target_xyz=({self.object_position[0]:.4f}, "
                 f"{self.object_position[1]:.4f}, {self.object_position[2]:.4f})"
             )
@@ -324,22 +365,38 @@ class TomatoSceneNode(Node):
     def _attached_tomato_id(self) -> str:
         return str(getattr(self, "attached_tomato_id", "")).strip()
 
+    def _scene_translation(self) -> np.ndarray:
+        return np.array([0.0, -float(self.robot_y_offset), 0.0], dtype=float)
+
+    def _scene_position(self, position) -> np.ndarray:
+        return np.array(position, dtype=float) + self._scene_translation()
+
     def _recompute_layout(self) -> None:
-        self.main_start, self.main_end = self._main_vine_points()
+        scene_object_position = self._scene_position(self.base_object_position)
+        self.main_start, self.main_end = self._main_vine_points(scene_object_position)
         self.main_visual_start, self.main_visual_end = self._scaled_main_vine_points(
             self.main_start,
             self.main_end,
         )
-        self.object_position = self._spin_point_around_main_vine(self.base_object_position)
+        self.object_position = self._spin_point_around_main_vine(scene_object_position)
         self.base_stem_axis = target_stem_axis(self.base_object_position)
         self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
-        self.branch_start, self.calyx_tip = self._target_vine_points()
-        self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
+        self.branch_start, self.calyx_tip = self._target_vine_points(scene_object_position)
+        map_main_start, map_main_end = self._main_vine_points(self.base_object_position)
+        map_branch_start = self._branch_start_for_down_angle(
+            map_main_start,
+            map_main_end,
+            self.base_object_position,
+            45.0,
+        )
+        self.target_z_spin_deg = self._local_tomato_z_spin_deg(map_branch_start, self.base_object_position)
         self.tomato_entries = self._tomato_layout_entries()
 
     def publish_scene(self) -> None:
         now = self.get_clock().now().to_msg()
         transforms = [
+            self._floor_transform(now),
+            self._main_vine_transform(now),
             self._tomato_transform(
                 now,
                 self.tomato_frame,
@@ -347,7 +404,6 @@ class TomatoSceneNode(Node):
                 self.base_stem_axis,
                 self.target_z_spin_deg,
             ),
-            self._main_vine_transform(now),
         ]
         transforms.extend(
             self._tomato_transform(
@@ -363,33 +419,48 @@ class TomatoSceneNode(Node):
         self.marker_pub.publish(self._markers(now))
 
     def _tomato_transform(self, stamp, child_frame_id: str, position, base_stem_axis, z_spin_deg) -> TransformStamped:
+        position = np.array(position, dtype=float)
+        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._spun_tomato_frame_axes_for(base_stem_axis, z_spin_deg)
+        tomato_base = self._matrix_from_position_axes(position, tomato_x_axis, tomato_y_axis, tomato_z_axis)
+        main_base = self._main_vine_matrix_in_base()
+        tomato_in_main = np.linalg.inv(main_base) @ tomato_base
+        return self._transform_from_matrix(stamp, self.main_vine_frame, child_frame_id, tomato_in_main)
+
+    def _floor_transform(self, stamp) -> TransformStamped:
         transform = TransformStamped()
         transform.header.stamp = stamp
-        transform.header.frame_id = self.base_frame
-        transform.child_frame_id = str(child_frame_id)
-        position = np.array(position, dtype=float)
-        transform.transform.translation.x = float(position[0])
-        transform.transform.translation.y = float(position[1])
-        transform.transform.translation.z = float(position[2])
-        tomato_x_axis, tomato_y_axis, tomato_z_axis = self._spun_tomato_frame_axes_for(base_stem_axis, z_spin_deg)
-        qx, qy, qz, qw = quaternion_from_matrix(np.column_stack((tomato_x_axis, tomato_y_axis, tomato_z_axis)))
-        transform.transform.rotation.x = qx
-        transform.transform.rotation.y = qy
-        transform.transform.rotation.z = qz
-        transform.transform.rotation.w = qw
+        transform.header.frame_id = self.world_frame
+        transform.child_frame_id = self.floor_frame
+        transform.transform.rotation.w = 1.0
         return transform
 
     def _main_vine_transform(self, stamp) -> TransformStamped:
-        transform = TransformStamped()
-        transform.header.stamp = stamp
-        transform.header.frame_id = self.base_frame
-        transform.child_frame_id = self.main_vine_frame
+        main_base = self._main_vine_matrix_in_base()
+        main_in_floor = np.eye(4)
+        main_in_floor[:3, :3] = main_base[:3, :3]
+        main_in_floor[:3, 3] = main_base[:3, 3] - self._scene_translation()
+        return self._transform_from_matrix(stamp, self.floor_frame, self.main_vine_frame, main_in_floor)
+
+    def _main_vine_matrix_in_base(self) -> np.ndarray:
         center = (self.main_start + self.main_end) * 0.5
         main_x_axis, main_y_axis, main_z_axis = self._main_vine_frame_axes()
-        qx, qy, qz, qw = quaternion_from_matrix(np.column_stack((main_x_axis, main_y_axis, main_z_axis)))
-        transform.transform.translation.x = float(center[0])
-        transform.transform.translation.y = float(center[1])
-        transform.transform.translation.z = float(center[2])
+        return self._matrix_from_position_axes(center, main_x_axis, main_y_axis, main_z_axis)
+
+    def _matrix_from_position_axes(self, position, x_axis, y_axis, z_axis) -> np.ndarray:
+        matrix = np.eye(4)
+        matrix[:3, :3] = np.column_stack((x_axis, y_axis, z_axis))
+        matrix[:3, 3] = np.array(position, dtype=float)
+        return matrix
+
+    def _transform_from_matrix(self, stamp, parent_frame: str, child_frame: str, matrix: np.ndarray) -> TransformStamped:
+        transform = TransformStamped()
+        transform.header.stamp = stamp
+        transform.header.frame_id = str(parent_frame)
+        transform.child_frame_id = str(child_frame)
+        transform.transform.translation.x = float(matrix[0, 3])
+        transform.transform.translation.y = float(matrix[1, 3])
+        transform.transform.translation.z = float(matrix[2, 3])
+        qx, qy, qz, qw = quaternion_from_matrix(matrix[:3, :3])
         transform.transform.rotation.x = qx
         transform.transform.rotation.y = qy
         transform.transform.rotation.z = qz
@@ -477,7 +548,7 @@ class TomatoSceneNode(Node):
         if self.include_other_tomato_collision and not self.show_target_tomato_only:
             objects.extend(self._other_tomato_collision_objects())
         if self.include_ground_collision:
-            objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.019], [1.6, 1.6, 0.030]))
+            objects.append(self._box_collision_object("ground_guard", [0.0, 0.0, -0.180], [1.6, 1.6, 0.030]))
         if self.include_ceiling_collision:
             ceiling_position, ceiling_size = self._ceiling_pose_and_size()
             objects.append(self._box_collision_object("ceiling_guard", ceiling_position, ceiling_size))
@@ -500,6 +571,9 @@ class TomatoSceneNode(Node):
         if self.include_robot_side_wall_collision:
             for wall_id, wall_position, wall_size in self._robot_side_wall_specs():
                 objects.append(self._box_collision_object(wall_id, wall_position, wall_size))
+        if self.include_rail_pipe_collision:
+            for object_id, start, end, radius in self._rail_pipe_specs():
+                objects.append(self._cylinder_collision_object(object_id, start, end, radius))
         for object_id in sorted(harvested):
             objects.append(self._remove_collision_object(object_id))
         for object_id in sorted(suppressed):
@@ -614,6 +688,7 @@ class TomatoSceneNode(Node):
             self._append_robot_front_wall_marker(markers, stamp)
             self._append_ceiling_marker(markers, stamp)
             self._append_robot_side_wall_markers(markers, stamp)
+            self._append_rail_pipe_markers(markers, stamp)
             return markers
 
         markers.markers.append(
@@ -631,6 +706,7 @@ class TomatoSceneNode(Node):
         self._append_robot_front_wall_marker(markers, stamp)
         self._append_ceiling_marker(markers, stamp)
         self._append_robot_side_wall_markers(markers, stamp)
+        self._append_rail_pipe_markers(markers, stamp)
 
         attached_tomato_id = self._attached_tomato_id()
         target_harvested = (
@@ -766,12 +842,24 @@ class TomatoSceneNode(Node):
 
     def _delete_marker(self, marker_id, stamp, ns) -> Marker:
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = ns
         marker.id = marker_id
         marker.action = Marker.DELETE
         return marker
+
+    def _set_visual_marker_header(self, marker: Marker) -> None:
+        marker.header.frame_id = self.world_frame
+        # RViz can flicker when base_link markers are stamped slightly ahead of
+        # the latest base_link TF. Time(0) tells RViz to use the newest TF.
+        marker.header.stamp.sec = 0
+        marker.header.stamp.nanosec = 0
+
+    def _world_visual_position(self, position) -> np.ndarray:
+        return np.array(position, dtype=float) - self._scene_translation()
+
+    def _visual_pose(self, position, orientation=None) -> Pose:
+        return self._pose(self._world_visual_position(position), orientation)
 
     def _rear_wall_pose_and_size(self) -> tuple[np.ndarray, list[float], tuple[float, float, float, float]]:
         points = [np.array(entry["position"], dtype=float) for entry in self.tomato_entries]
@@ -810,13 +898,12 @@ class TomatoSceneNode(Node):
             return
         wall_position, wall_size, wall_orientation = self._rear_wall_pose_and_size()
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = "tomato_rear_guard_wall"
         marker.id = 0
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
-        marker.pose = self._pose(wall_position, wall_orientation)
+        marker.pose = self._visual_pose(wall_position, wall_orientation)
         marker.scale.x = wall_size[0]
         marker.scale.y = wall_size[1]
         marker.scale.z = wall_size[2]
@@ -844,13 +931,12 @@ class TomatoSceneNode(Node):
             return
         wall_position, wall_size = self._robot_rear_wall_pose_and_size()
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = "robot_rear_guard_wall"
         marker.id = 0
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
-        marker.pose = self._pose(wall_position)
+        marker.pose = self._visual_pose(wall_position)
         marker.scale.x = wall_size[0]
         marker.scale.y = wall_size[1]
         marker.scale.z = wall_size[2]
@@ -878,13 +964,12 @@ class TomatoSceneNode(Node):
             return
         wall_position, wall_size = self._robot_front_wall_pose_and_size()
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = "robot_front_guard_wall"
         marker.id = 0
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
-        marker.pose = self._pose(wall_position)
+        marker.pose = self._visual_pose(wall_position)
         marker.scale.x = wall_size[0]
         marker.scale.y = wall_size[1]
         marker.scale.z = wall_size[2]
@@ -914,13 +999,12 @@ class TomatoSceneNode(Node):
             return
         for wall_id, wall_position, wall_size in self._robot_side_wall_specs():
             marker = Marker()
-            marker.header.frame_id = self.base_frame
-            marker.header.stamp = stamp
+            self._set_visual_marker_header(marker)
             marker.ns = wall_id
             marker.id = 0
             marker.type = Marker.CUBE
             marker.action = Marker.ADD
-            marker.pose = self._pose(wall_position)
+            marker.pose = self._visual_pose(wall_position)
             marker.scale.x = wall_size[0]
             marker.scale.y = wall_size[1]
             marker.scale.z = wall_size[2]
@@ -929,6 +1013,45 @@ class TomatoSceneNode(Node):
             marker.color.b = 0.55
             marker.color.a = 0.22
             markers.markers.append(marker)
+
+    def _rail_pipe_specs(self) -> list[tuple[str, np.ndarray, np.ndarray, float]]:
+        half_length = max(0.0, float(self.rail_pipe_length)) * 0.5
+        half_spacing = max(0.0, float(self.rail_pipe_center_spacing)) * 0.5
+        radius = max(0.0, float(self.rail_pipe_diameter)) * 0.5
+        z_center = float(self.rail_pipe_center_z)
+        scene_translation = self._scene_translation()
+        return [
+            (
+                "rail_pipe_pos_x",
+                np.array([half_spacing, -half_length, z_center], dtype=float) + scene_translation,
+                np.array([half_spacing, half_length, z_center], dtype=float) + scene_translation,
+                radius,
+            ),
+            (
+                "rail_pipe_neg_x",
+                np.array([-half_spacing, -half_length, z_center], dtype=float) + scene_translation,
+                np.array([-half_spacing, half_length, z_center], dtype=float) + scene_translation,
+                radius,
+            ),
+        ]
+
+    def _append_rail_pipe_markers(self, markers: MarkerArray, stamp) -> None:
+        if not self.include_rail_pipe_collision:
+            markers.markers.append(self._delete_marker(0, stamp, "rail_pipe"))
+            markers.markers.append(self._delete_marker(1, stamp, "rail_pipe"))
+            return
+        for marker_id, (_object_id, start, end, radius) in enumerate(self._rail_pipe_specs()):
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id,
+                    stamp,
+                    "rail_pipe",
+                    start,
+                    end,
+                    radius,
+                    [0.78, 0.78, 0.74, 1.0],
+                )
+            )
 
     def _ceiling_pose_and_size(self) -> tuple[np.ndarray, list[float]]:
         ceiling_position = np.array(
@@ -948,13 +1071,12 @@ class TomatoSceneNode(Node):
             return
         ceiling_position, ceiling_size = self._ceiling_pose_and_size()
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = "ceiling_guard"
         marker.id = 0
         marker.type = Marker.CUBE
         marker.action = Marker.ADD
-        marker.pose = self._pose(ceiling_position)
+        marker.pose = self._visual_pose(ceiling_position)
         marker.scale.x = ceiling_size[0]
         marker.scale.y = ceiling_size[1]
         marker.scale.z = ceiling_size[2]
@@ -964,11 +1086,14 @@ class TomatoSceneNode(Node):
         marker.color.a = 0.20
         markers.markers.append(marker)
 
-    def _main_vine_points(self):
-        main_start = self.base_object_position + np.array(
+    def _main_vine_points(self, object_position=None):
+        if object_position is None:
+            object_position = self.base_object_position
+        object_position = np.array(object_position, dtype=float)
+        main_start = object_position + np.array(
             [-self.object_radius * 0.75, self.object_radius * 1.35, -self.object_radius * 6.00]
         )
-        main_end = self.base_object_position + np.array(
+        main_end = object_position + np.array(
             [-self.object_radius * 0.35, self.object_radius * 1.15, self.object_radius * 6.80]
         )
         return main_start, main_end
@@ -981,8 +1106,11 @@ class TomatoSceneNode(Node):
         scale = max(float(self.main_vine_visual_length_scale), 1e-6)
         return center - half_axis * scale, center + half_axis * scale
 
-    def _target_vine_points(self):
-        node_z = float(self.base_object_position[2] + self.object_radius * 1.25)
+    def _target_vine_points(self, object_position=None):
+        if object_position is None:
+            object_position = self._scene_position(self.base_object_position)
+        object_position = np.array(object_position, dtype=float)
+        node_z = float(object_position[2] + self.object_radius * 1.25)
         branch_start = self._point_on_segment_at_z(self.main_start, self.main_end, node_z)
         calyx_tip = self.object_position + self.stem_axis * (self.tomato_radius * 1.26 + 0.01)
         return branch_start, calyx_tip
@@ -998,20 +1126,23 @@ class TomatoSceneNode(Node):
             {"offset": [-0.30, -0.45, -2.80], "stem_segment_len": 1.15, "target": False},
             {"offset": [0.25, 1.75, -4.70], "stem_segment_len": 1.10, "target": False},
         ]
+        scene_translation = self._scene_translation()
+        map_main_start, map_main_end = self._main_vine_points(self.base_object_position)
         entries = []
         for index, spec in enumerate(tomato_specs):
-            base_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
+            map_tomato_pos = self.base_object_position + np.array(spec["offset"], dtype=float) * self.object_radius
             if bool(spec["target"]):
-                base_tomato_pos = self.base_object_position.copy()
-            tomato_pos = self._spin_point_around_main_vine(base_tomato_pos)
-            base_branch_start = self._branch_start_for_down_angle(
-                self.main_start,
-                self.main_end,
-                base_tomato_pos,
+                map_tomato_pos = self.base_object_position.copy()
+            scene_tomato_pos = map_tomato_pos + scene_translation
+            tomato_pos = self._spin_point_around_main_vine(scene_tomato_pos)
+            map_branch_start = self._branch_start_for_down_angle(
+                map_main_start,
+                map_main_end,
+                map_tomato_pos,
                 45.0,
             )
-            branch_start = self._spin_point_around_main_vine(base_branch_start)
-            base_stem_axis = target_stem_axis(base_tomato_pos)
+            branch_start = self._spin_point_around_main_vine(map_branch_start + scene_translation)
+            base_stem_axis = target_stem_axis(map_tomato_pos)
             stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
             calyx_tip = tomato_pos + stem_axis * (self.tomato_radius * 1.26 + 0.01)
             branch_vector = calyx_tip - branch_start
@@ -1025,7 +1156,7 @@ class TomatoSceneNode(Node):
                 max(branch_distance, 0.0) * 0.65,
             )
             branch_elbow = calyx_tip - branch_direction * straight_stem_length
-            z_spin_deg = self._local_tomato_z_spin_deg(base_branch_start, base_tomato_pos)
+            z_spin_deg = self._local_tomato_z_spin_deg(map_branch_start, map_tomato_pos)
             entries.append(
                 {
                     "index": index,
@@ -1176,8 +1307,8 @@ class TomatoSceneNode(Node):
 
     def _sphere_marker(self, marker_id, stamp, ns, pos, radius, color) -> Marker:
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
+        pos = self._world_visual_position(pos)
         marker.ns = ns
         marker.id = marker_id
         marker.type = Marker.SPHERE
@@ -1198,8 +1329,7 @@ class TomatoSceneNode(Node):
         ring_radius = self.tomato_radius * 0.18
 
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = "tomato_positive_x_surface"
         marker.id = marker_id
         marker.type = Marker.LINE_STRIP
@@ -1217,19 +1347,19 @@ class TomatoSceneNode(Node):
             point = center + ring_radius * (
                 math.cos(angle) * tomato_y_axis + math.sin(angle) * tomato_z_axis
             )
+            point = self._world_visual_position(point)
             marker.points.append(Point(x=float(point[0]), y=float(point[1]), z=float(point[2])))
         return marker
 
     def _cylinder_marker(self, marker_id, stamp, ns, start, end, radius, color=None) -> Marker:
         if color is None:
             color = [0.24, 0.40, 0.18, 1.0]
-        start = np.array(start, dtype=float)
-        end = np.array(end, dtype=float)
+        start = self._world_visual_position(start)
+        end = self._world_visual_position(end)
         axis = end - start
         length = float(np.linalg.norm(axis))
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = ns
         marker.id = marker_id
         marker.type = Marker.CYLINDER
@@ -1265,9 +1395,9 @@ class TomatoSceneNode(Node):
         angle = 2.0 * math.pi * leaf_index / 6.0
         radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
         center = object_position + axis * (self.tomato_radius * 1.04) + radial * (self.tomato_radius * 0.24)
+        center = self._world_visual_position(center)
         marker = Marker()
-        marker.header.frame_id = self.base_frame
-        marker.header.stamp = stamp
+        self._set_visual_marker_header(marker)
         marker.ns = ns
         marker.id = marker_id
         marker.type = Marker.CUBE
