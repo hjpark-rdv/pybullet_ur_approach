@@ -60,6 +60,16 @@ Environment overrides:
   RAIL_PIPE_DIAMETER
   RAIL_PIPE_CENTER_SPACING
   RAIL_PIPE_CENTER_Z
+  SHOW_VINE_ROW
+  VINE_ROW_START_Y
+  VINE_ROW_END_Y
+  VINE_ROW_SPACING_Y
+  ENABLE_TOOL_CAMERA
+  TOOL_CAMERA_OFFSET_Z
+  TOOL_CAMERA_WIDTH
+  TOOL_CAMERA_HEIGHT
+  TOOL_CAMERA_FPS
+  TOOL_CAMERA_SYNTHETIC_DEPTH_M
   SHOW_TARGET_TOMATO_ONLY
 EOF
   exit 0
@@ -105,6 +115,16 @@ rail_pipe_length="${RAIL_PIPE_LENGTH:-10.0}"
 rail_pipe_diameter="${RAIL_PIPE_DIAMETER:-0.050}"
 rail_pipe_center_spacing="${RAIL_PIPE_CENTER_SPACING:-0.55}"
 rail_pipe_center_z="${RAIL_PIPE_CENTER_Z:--0.127}"
+show_vine_row="${SHOW_VINE_ROW:-true}"
+vine_row_start_y="${VINE_ROW_START_Y:-0.0}"
+vine_row_end_y="${VINE_ROW_END_Y:-5.0}"
+vine_row_spacing_y="${VINE_ROW_SPACING_Y:-0.5}"
+enable_tool_camera="${ENABLE_TOOL_CAMERA:-true}"
+tool_camera_offset_z="${TOOL_CAMERA_OFFSET_Z:-0.10}"
+tool_camera_width="${TOOL_CAMERA_WIDTH:-640}"
+tool_camera_height="${TOOL_CAMERA_HEIGHT:-480}"
+tool_camera_fps="${TOOL_CAMERA_FPS:-15.0}"
+tool_camera_synthetic_depth_m="${TOOL_CAMERA_SYNTHETIC_DEPTH_M:-1.20}"
 show_target_tomato_only="${SHOW_TARGET_TOMATO_ONLY:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -153,5 +173,15 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   rail_pipe_diameter:="${rail_pipe_diameter}" \
   rail_pipe_center_spacing:="${rail_pipe_center_spacing}" \
   rail_pipe_center_z:="${rail_pipe_center_z}" \
+  show_vine_row:="${show_vine_row}" \
+  vine_row_start_y:="${vine_row_start_y}" \
+  vine_row_end_y:="${vine_row_end_y}" \
+  vine_row_spacing_y:="${vine_row_spacing_y}" \
+  enable_tool_camera:="${enable_tool_camera}" \
+  tool_camera_offset_z:="${tool_camera_offset_z}" \
+  tool_camera_width:="${tool_camera_width}" \
+  tool_camera_height:="${tool_camera_height}" \
+  tool_camera_fps:="${tool_camera_fps}" \
+  tool_camera_synthetic_depth_m:="${tool_camera_synthetic_depth_m}" \
   show_target_tomato_only:="${show_target_tomato_only}" \
   "$@"

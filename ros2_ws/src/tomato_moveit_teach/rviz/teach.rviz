@@ -260,6 +260,11 @@ Visualization Manager:
         target_tomato: true
         tomato_positive_x_surface: true
         tomato_rear_guard_wall: true
+        vine_row_branch: true
+        vine_row_calyx_leaf: true
+        vine_row_calyx_stem: true
+        vine_row_main_vine: true
+        vine_row_tomato: true
       Topic:
         Depth: 5
         Durability Policy: Volatile

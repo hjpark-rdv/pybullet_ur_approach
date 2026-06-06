@@ -25,6 +25,7 @@ setup(
         "scripts/grasp_pose_diagnostics",
         "scripts/joint_control_gui",
         "scripts/mobile_base_tf_publisher",
+        "scripts/tool_depth_camera_publisher",
         "scripts/moveit_grasp_planner",
         "scripts/moveit_harvest_sequence",
         "scripts/moveit_right_tomato_pose_test",

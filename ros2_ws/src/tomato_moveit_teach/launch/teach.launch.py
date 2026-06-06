@@ -21,6 +21,11 @@ def load_robot_description(
     mobile_base_size_y: float,
     mobile_base_size_z: float,
     mobile_base_center_z: float,
+    camera_enabled: bool,
+    camera_offset_z: float,
+    camera_size_x: float,
+    camera_size_y: float,
+    camera_size_z: float,
     tool_length: float,
     tool_radius: float,
     tool_tilt_x_deg: float,
@@ -43,6 +48,14 @@ def load_robot_description(
         mobile_base_size_z,
         mobile_base_center_z,
     )
+    if camera_enabled:
+        urdf = append_tool_camera(
+            urdf,
+            camera_offset_z,
+            camera_size_x,
+            camera_size_y,
+            camera_size_z,
+        )
     return append_tool_gripper(
         urdf,
         tool_length,
@@ -91,6 +104,67 @@ def append_mobile_base(
   </joint>
 """
     return urdf.replace("</robot>", f"{mobile_base_xml}\n</robot>")
+
+
+def append_tool_camera(
+    urdf: str,
+    offset_z: float,
+    size_x: float,
+    size_y: float,
+    size_z: float,
+) -> str:
+    lens_size_x = max(float(size_x) * 0.08, 0.003)
+    lens_size_y = max(float(size_y) * 0.50, 0.006)
+    lens_size_z = max(float(size_z) * 0.50, 0.006)
+    lens_origin_x = float(size_x) * 0.5 + lens_size_x * 0.5
+    camera_xml = f"""
+  <material name="tool_camera_body">
+    <color rgba="0.08 0.10 0.12 1.0"/>
+  </material>
+  <material name="tool_camera_lens">
+    <color rgba="0.02 0.02 0.025 1.0"/>
+  </material>
+  <link name="tool_camera_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
+      </geometry>
+      <material name="tool_camera_body"/>
+    </visual>
+    <visual>
+      <origin xyz="{lens_origin_x:.6f} 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{lens_size_x:.6f} {lens_size_y:.6f} {lens_size_z:.6f}"/>
+      </geometry>
+      <material name="tool_camera_lens"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="tool0_to_tool_camera" type="fixed">
+    <parent link="tool0"/>
+    <child link="tool_camera_link"/>
+    <origin xyz="0 0 {float(offset_z):.6f}" rpy="0 0 0"/>
+  </joint>
+  <link name="tool_camera_depth_optical_frame"/>
+  <joint name="tool_camera_to_depth_optical_frame" type="fixed">
+    <parent link="tool_camera_link"/>
+    <child link="tool_camera_depth_optical_frame"/>
+    <origin xyz="{float(size_x) * 0.5:.6f} 0 0" rpy="-1.570796326795 0 -1.570796326795"/>
+  </joint>
+  <link name="tool_camera_color_optical_frame"/>
+  <joint name="tool_camera_to_color_optical_frame" type="fixed">
+    <parent link="tool_camera_link"/>
+    <child link="tool_camera_color_optical_frame"/>
+    <origin xyz="{float(size_x) * 0.5:.6f} 0 0" rpy="-1.570796326795 0 -1.570796326795"/>
+  </joint>
+"""
+    return urdf.replace("</robot>", f"{camera_xml}\n</robot>")
 
 
 def append_tool_gripper(
@@ -363,6 +437,19 @@ def launch_setup(context, *args, **kwargs):
     mobile_base_size_y = float(LaunchConfiguration("mobile_base_size_y").perform(context))
     mobile_base_size_z = float(LaunchConfiguration("mobile_base_size_z").perform(context))
     mobile_base_center_z = float(LaunchConfiguration("mobile_base_center_z").perform(context))
+    camera_enabled = LaunchConfiguration("enable_tool_camera").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    camera_offset_z = float(LaunchConfiguration("tool_camera_offset_z").perform(context))
+    camera_size_x = float(LaunchConfiguration("tool_camera_size_x").perform(context))
+    camera_size_y = float(LaunchConfiguration("tool_camera_size_y").perform(context))
+    camera_size_z = float(LaunchConfiguration("tool_camera_size_z").perform(context))
+    camera_width = int(LaunchConfiguration("tool_camera_width").perform(context))
+    camera_height = int(LaunchConfiguration("tool_camera_height").perform(context))
+    camera_fps = float(LaunchConfiguration("tool_camera_fps").perform(context))
+    camera_depth_m = float(LaunchConfiguration("tool_camera_synthetic_depth_m").perform(context))
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
@@ -444,6 +531,14 @@ def launch_setup(context, *args, **kwargs):
         "true",
         "yes",
     }
+    show_vine_row = LaunchConfiguration("show_vine_row").perform(context).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    vine_row_start_y = float(LaunchConfiguration("vine_row_start_y").perform(context))
+    vine_row_end_y = float(LaunchConfiguration("vine_row_end_y").perform(context))
+    vine_row_spacing_y = float(LaunchConfiguration("vine_row_spacing_y").perform(context))
     joint_names = [
         "shoulder_pan_joint",
         "shoulder_lift_joint",
@@ -472,6 +567,11 @@ def launch_setup(context, *args, **kwargs):
             mobile_base_size_y,
             mobile_base_size_z,
             mobile_base_center_z,
+            camera_enabled,
+            camera_offset_z,
+            camera_size_x,
+            camera_size_y,
+            camera_size_z,
             tool_length,
             tool_radius,
             tool_tilt_x_deg,
@@ -537,6 +637,24 @@ def launch_setup(context, *args, **kwargs):
         ),
         Node(
             package="tomato_moveit_teach",
+            executable="tool_depth_camera_publisher",
+            parameters=[
+                {
+                    "depth_frame_id": "tool_camera_depth_optical_frame",
+                    "color_frame_id": "tool_camera_color_optical_frame",
+                    "width": camera_width,
+                    "height": camera_height,
+                    "fps": camera_fps,
+                    "synthetic_depth_m": camera_depth_m,
+                    "publish_point_cloud": True,
+                    "point_cloud_stride": 4,
+                }
+            ],
+            condition=IfCondition(LaunchConfiguration("enable_tool_camera")),
+            output="screen",
+        ),
+        Node(
+            package="tomato_moveit_teach",
             executable="home_joint_state_publisher",
             parameters=[
                 {
@@ -569,6 +687,10 @@ def launch_setup(context, *args, **kwargs):
                     "object_radius": object_radius,
                     "tomato_radius_scale": tomato_radius_scale,
                     "main_vine_visual_length_scale": main_vine_visual_length_scale,
+                    "show_vine_row": show_vine_row,
+                    "vine_row_start_y": vine_row_start_y,
+                    "vine_row_end_y": vine_row_end_y,
+                    "vine_row_spacing_y": vine_row_spacing_y,
                     "tomato_z_spin_deg": tomato_z_spin_deg,
                     "taught_tomato_z_spin_deg": taught_tomato_z_spin_deg,
                     "right_tomato_z_spin_offset_deg": right_tomato_z_spin_offset_deg,
@@ -673,6 +795,10 @@ def generate_launch_description():
             DeclareLaunchArgument("object_radius", default_value="0.036"),
             DeclareLaunchArgument("tomato_radius_scale", default_value="0.5"),
             DeclareLaunchArgument("main_vine_visual_length_scale", default_value="5.0"),
+            DeclareLaunchArgument("show_vine_row", default_value="true"),
+            DeclareLaunchArgument("vine_row_start_y", default_value="0.0"),
+            DeclareLaunchArgument("vine_row_end_y", default_value="5.0"),
+            DeclareLaunchArgument("vine_row_spacing_y", default_value="0.5"),
             DeclareLaunchArgument("tomato_z_spin_deg", default_value="0.0"),
             DeclareLaunchArgument("taught_tomato_z_spin_deg", default_value="-40.0"),
             DeclareLaunchArgument("right_tomato_z_spin_offset_deg", default_value="-30.0"),
@@ -682,6 +808,15 @@ def generate_launch_description():
             DeclareLaunchArgument("mobile_base_size_y", default_value="1.00"),
             DeclareLaunchArgument("mobile_base_size_z", default_value="0.10"),
             DeclareLaunchArgument("mobile_base_center_z", default_value="-0.05"),
+            DeclareLaunchArgument("enable_tool_camera", default_value="true"),
+            DeclareLaunchArgument("tool_camera_offset_z", default_value="0.10"),
+            DeclareLaunchArgument("tool_camera_size_x", default_value="0.085"),
+            DeclareLaunchArgument("tool_camera_size_y", default_value="0.028"),
+            DeclareLaunchArgument("tool_camera_size_z", default_value="0.028"),
+            DeclareLaunchArgument("tool_camera_width", default_value="640"),
+            DeclareLaunchArgument("tool_camera_height", default_value="480"),
+            DeclareLaunchArgument("tool_camera_fps", default_value="15.0"),
+            DeclareLaunchArgument("tool_camera_synthetic_depth_m", default_value="1.20"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
             DeclareLaunchArgument("tool_tilt_x_deg", default_value="0.0"),

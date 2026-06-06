@@ -31,6 +31,10 @@ class TomatoSceneNode(Node):
         self.declare_parameter("object_radius", 0.036, numeric_descriptor)
         self.declare_parameter("tomato_radius_scale", 0.5, numeric_descriptor)
         self.declare_parameter("main_vine_visual_length_scale", 5.0, numeric_descriptor)
+        self.declare_parameter("show_vine_row", True)
+        self.declare_parameter("vine_row_start_y", 0.0, numeric_descriptor)
+        self.declare_parameter("vine_row_end_y", 5.0, numeric_descriptor)
+        self.declare_parameter("vine_row_spacing_y", 0.5, numeric_descriptor)
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
@@ -99,6 +103,10 @@ class TomatoSceneNode(Node):
         self.tomato_radius_scale = float(self.get_parameter("tomato_radius_scale").value)
         self.tomato_radius = self.object_radius * self.tomato_radius_scale
         self.main_vine_visual_length_scale = float(self.get_parameter("main_vine_visual_length_scale").value)
+        self.show_vine_row = bool(self.get_parameter("show_vine_row").value)
+        self.vine_row_start_y = float(self.get_parameter("vine_row_start_y").value)
+        self.vine_row_end_y = float(self.get_parameter("vine_row_end_y").value)
+        self.vine_row_spacing_y = float(self.get_parameter("vine_row_spacing_y").value)
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
@@ -193,6 +201,17 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "main_vine_visual_length_scale":
                     self.main_vine_visual_length_scale = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "show_vine_row":
+                    self.show_vine_row = bool(parameter.value)
+                elif parameter.name == "vine_row_start_y":
+                    self.vine_row_start_y = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "vine_row_end_y":
+                    self.vine_row_end_y = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "vine_row_spacing_y":
+                    self.vine_row_spacing_y = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "tomato_z_spin_deg":
                     self.tomato_z_spin_deg = float(parameter.value)
@@ -689,6 +708,7 @@ class TomatoSceneNode(Node):
             self._append_ceiling_marker(markers, stamp)
             self._append_robot_side_wall_markers(markers, stamp)
             self._append_rail_pipe_markers(markers, stamp)
+            self._append_vine_row_markers(markers, stamp)
             return markers
 
         markers.markers.append(
@@ -707,6 +727,7 @@ class TomatoSceneNode(Node):
         self._append_ceiling_marker(markers, stamp)
         self._append_robot_side_wall_markers(markers, stamp)
         self._append_rail_pipe_markers(markers, stamp)
+        self._append_vine_row_markers(markers, stamp)
 
         attached_tomato_id = self._attached_tomato_id()
         target_harvested = (
@@ -1052,6 +1073,169 @@ class TomatoSceneNode(Node):
                     [0.78, 0.78, 0.74, 1.0],
                 )
             )
+
+    def _vine_row_offsets(self) -> list[float]:
+        start = float(self.vine_row_start_y)
+        end = float(self.vine_row_end_y)
+        spacing = abs(float(self.vine_row_spacing_y))
+        if spacing < 1e-6:
+            return [start]
+        step = spacing if end >= start else -spacing
+        offsets = []
+        value = start
+        if step > 0.0:
+            while value <= end + 1e-9:
+                offsets.append(value)
+                value += step
+        else:
+            while value >= end - 1e-9:
+                offsets.append(value)
+                value += step
+        return offsets
+
+    def _vine_row_specs(self) -> list[tuple[int, np.ndarray, np.ndarray, float]]:
+        specs = []
+        radius = self.object_radius * 0.15
+        for marker_id, y_offset in enumerate(self._vine_row_offsets()):
+            if abs(y_offset) < 1e-9:
+                continue
+            shift = np.array([0.0, y_offset, 0.0], dtype=float)
+            specs.append((marker_id, self.main_visual_start + shift, self.main_visual_end + shift, radius))
+        return specs
+
+    def _append_vine_row_markers(self, markers: MarkerArray, stamp) -> None:
+        max_delete_count = min(len(self._vine_row_offsets()) + 2, 512)
+        if not self.show_vine_row:
+            for marker_id in range(max_delete_count):
+                markers.markers.append(self._delete_marker(marker_id, stamp, "vine_row_main_vine"))
+            self._append_vine_row_tomato_deletes(markers, stamp, max_delete_count)
+            return
+        active_ids = set()
+        for marker_id, start, end, radius in self._vine_row_specs():
+            active_ids.add(marker_id)
+            markers.markers.append(
+                self._cylinder_marker(
+                    marker_id,
+                    stamp,
+                    "vine_row_main_vine",
+                    start,
+                    end,
+                    radius,
+                    [0.24, 0.40, 0.18, 0.82],
+                )
+            )
+        for marker_id in range(max_delete_count):
+            if marker_id not in active_ids:
+                markers.markers.append(self._delete_marker(marker_id, stamp, "vine_row_main_vine"))
+        self._append_vine_row_tomato_markers(markers, stamp)
+
+    def _append_vine_row_tomato_deletes(self, markers: MarkerArray, stamp, row_count: int) -> None:
+        for row_index in range(row_count):
+            self._append_vine_row_tomato_row_deletes(markers, stamp, row_index)
+
+    def _append_vine_row_tomato_row_deletes(self, markers: MarkerArray, stamp, row_index: int) -> None:
+        tomato_count = len(self.tomato_entries)
+        for tomato_index in range(tomato_count):
+            base_id = row_index * 1000 + tomato_index
+            markers.markers.append(self._delete_marker(base_id, stamp, "vine_row_tomato"))
+            markers.markers.append(self._delete_marker(base_id * 2, stamp, "vine_row_branch"))
+            markers.markers.append(self._delete_marker(base_id * 2 + 1, stamp, "vine_row_branch"))
+            markers.markers.append(self._delete_marker(base_id, stamp, "vine_row_calyx_stem"))
+            for leaf_index in range(6):
+                markers.markers.append(
+                    self._delete_marker(base_id * 10 + leaf_index, stamp, "vine_row_calyx_leaf")
+                )
+
+    def _append_vine_row_tomato_markers(self, markers: MarkerArray, stamp) -> None:
+        active_row_ids = set()
+        harvested = self._harvested_tomato_ids()
+        attached_tomato_id = self._attached_tomato_id()
+        for row_index, y_offset in enumerate(self._vine_row_offsets()):
+            if abs(y_offset) < 1e-9:
+                continue
+            active_row_ids.add(row_index)
+            shift = np.array([0.0, y_offset, 0.0], dtype=float)
+            for entry in self.tomato_entries:
+                tomato_index = int(entry["index"])
+                base_id = row_index * 1000 + tomato_index
+                object_id = f"vine_row_tomato_{row_index}_{tomato_index}"
+                tomato_pos = np.array(entry["position"], dtype=float) + shift
+                branch_start = np.array(entry["branch_start"], dtype=float) + shift
+                branch_elbow = np.array(entry["branch_elbow"], dtype=float) + shift
+                calyx_tip = np.array(entry["calyx_tip"], dtype=float) + shift
+                stem_axis = np.array(entry["stem_axis"], dtype=float)
+                base_stem_axis = np.array(entry["base_stem_axis"], dtype=float)
+                z_spin_deg = float(entry["z_spin_deg"])
+                fruit_hidden = object_id in harvested or object_id == attached_tomato_id
+
+                if fruit_hidden:
+                    markers.markers.append(self._delete_marker(base_id, stamp, "vine_row_tomato"))
+                    markers.markers.append(self._delete_marker(base_id, stamp, "vine_row_calyx_stem"))
+                    for leaf_index in range(6):
+                        markers.markers.append(
+                            self._delete_marker(base_id * 10 + leaf_index, stamp, "vine_row_calyx_leaf")
+                        )
+                else:
+                    markers.markers.append(
+                        self._sphere_marker(
+                            base_id,
+                            stamp,
+                            "vine_row_tomato",
+                            tomato_pos,
+                            self.tomato_radius,
+                            [0.88, 0.04, 0.03, 0.95],
+                        )
+                    )
+                    markers.markers.append(
+                        self._cylinder_marker(
+                            base_id,
+                            stamp,
+                            "vine_row_calyx_stem",
+                            tomato_pos + stem_axis * self.tomato_radius,
+                            calyx_tip,
+                            self.tomato_radius * 0.11,
+                            [0.02, 0.60, 0.11, 0.95],
+                        )
+                    )
+                    for leaf_index in range(6):
+                        markers.markers.append(
+                            self._leaf_marker_for(
+                                base_id * 10 + leaf_index,
+                                stamp,
+                                "vine_row_calyx_leaf",
+                                leaf_index,
+                                tomato_pos,
+                                base_stem_axis,
+                                z_spin_deg,
+                            )
+                        )
+                markers.markers.append(
+                    self._cylinder_marker(
+                        base_id * 2,
+                        stamp,
+                        "vine_row_branch",
+                        branch_start,
+                        branch_elbow,
+                        self.object_radius * 0.06,
+                        [0.23, 0.39, 0.18, 0.90],
+                    )
+                )
+                markers.markers.append(
+                    self._cylinder_marker(
+                        base_id * 2 + 1,
+                        stamp,
+                        "vine_row_branch",
+                        branch_elbow,
+                        calyx_tip,
+                        self.object_radius * 0.06,
+                        [0.23, 0.39, 0.18, 0.90],
+                    )
+                )
+
+        max_delete_count = min(len(self._vine_row_offsets()) + 2, 512)
+        for row_index in range(max_delete_count):
+            if row_index not in active_row_ids:
+                self._append_vine_row_tomato_row_deletes(markers, stamp, row_index)
 
     def _ceiling_pose_and_size(self) -> tuple[np.ndarray, list[float]]:
         ceiling_position = np.array(

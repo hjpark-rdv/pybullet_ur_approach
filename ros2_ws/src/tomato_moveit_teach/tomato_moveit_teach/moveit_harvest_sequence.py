@@ -180,6 +180,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("reset_harvested_tomatoes_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
+        self.declare_parameter("show_vine_row", True)
+        self.declare_parameter("use_nearest_vine_row_for_harvest", True)
+        self.declare_parameter("vine_row_start_y", 0.0)
+        self.declare_parameter("vine_row_end_y", 5.0)
+        self.declare_parameter("vine_row_spacing_y", 0.5)
         self.declare_parameter("sync_robot_workspace_box_on_start", False)
         self.declare_parameter("include_robot_workspace_box_collision", False)
         self.declare_parameter("robot_workspace_box_rear_x", -0.50)
@@ -210,6 +215,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.target_z_spin_deg = self._local_tomato_z_spin_deg(self.branch_start, self.base_object_position)
         self.side = str(self.get_parameter("side").value).lower()
         self.include_target_tomato = bool(self.get_parameter("include_target_tomato").value)
+        self.show_vine_row = bool(self.get_parameter("show_vine_row").value)
+        self.use_nearest_vine_row_for_harvest = bool(
+            self.get_parameter("use_nearest_vine_row_for_harvest").value
+        )
+        self.vine_row_start_y = float(self.get_parameter("vine_row_start_y").value)
+        self.vine_row_end_y = float(self.get_parameter("vine_row_end_y").value)
+        self.vine_row_spacing_y = float(self.get_parameter("vine_row_spacing_y").value)
         self.harvested_tomato_ids: set[str] = set()
         self.current_gripper_spin_deg = self._clamp_gripper_spin_deg(
             float(self.get_parameter("home_gripper_spin_deg").value)
@@ -368,6 +380,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("scene_y_offset", self.scene_y_offset),
             self._scene_double_parameter("robot_y_offset", self.robot_y_offset),
             self._scene_double_parameter("tomato_radius_scale", self.tomato_radius_scale),
+            self._scene_bool_parameter("show_vine_row", self.show_vine_row),
+            self._scene_double_parameter("vine_row_start_y", self.vine_row_start_y),
+            self._scene_double_parameter("vine_row_end_y", self.vine_row_end_y),
+            self._scene_double_parameter("vine_row_spacing_y", self.vine_row_spacing_y),
             self._scene_string_parameter("attached_tomato_id", ""),
             self._scene_string_array_parameter("harvested_tomato_ids", self.harvested_tomato_ids),
             self._scene_string_array_parameter("suppressed_collision_ids", self._base_suppressed_collision_ids()),
@@ -389,6 +405,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
             f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
             f"robot_y_offset={self.robot_y_offset:.3f}, "
+            f"harvest_vine_row_y={self._nearest_vine_row_offset():.3f}, "
             f"tomato_radius_scale={self.tomato_radius_scale:.2f}, "
             f"robot_workspace_box={'on' if bool(self.get_parameter('include_robot_workspace_box_collision').value) else 'off'}, "
             f"waiting {wait_sec:.1f}s for RViz/PlanningScene update"
@@ -546,6 +563,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 f"Harvesting {'side-spin rule' if use_rule_grasp else 'taught'} grasp target "
                 f"side={entry['side']} rank={rank}/{len(entries)} index={entry['index']} "
                 f"object_id={object_id} "
+                f"vine_row_y={float(entry.get('vine_row_y_offset', 0.0)):.3f} "
                 f"tomato_xyz=({entry['position'][0]:.4f}, {entry['position'][1]:.4f}, {entry['position'][2]:.4f})"
             )
             self._prepare_tomato_for_grasp(object_id)
@@ -2959,7 +2977,45 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if response is None or not response.success:
             self.get_logger().warn(f"Could not allow target tomato touch links for: {object_id}")
 
+    def _vine_row_offsets(self) -> list[float]:
+        start = float(getattr(self, "vine_row_start_y", 0.0))
+        end = float(getattr(self, "vine_row_end_y", 0.0))
+        spacing = abs(float(getattr(self, "vine_row_spacing_y", 0.5)))
+        if spacing < 1e-6:
+            return [start]
+        step = spacing if end >= start else -spacing
+        offsets = []
+        value = start
+        if step > 0.0:
+            while value <= end + 1e-9:
+                offsets.append(value)
+                value += step
+        else:
+            while value >= end - 1e-9:
+                offsets.append(value)
+                value += step
+        return offsets
+
+    def _nearest_vine_row_offset(self) -> float:
+        if not bool(getattr(self, "use_nearest_vine_row_for_harvest", True)):
+            return 0.0
+        offsets = self._vine_row_offsets()
+        if not offsets:
+            return 0.0
+        robot_y = float(getattr(self, "robot_y_offset", 0.0))
+        return float(min(offsets, key=lambda offset: abs(float(offset) - robot_y)))
+
+    def _vine_row_index_for_offset(self, y_offset: float) -> int:
+        for row_index, row_y in enumerate(self._vine_row_offsets()):
+            if abs(float(row_y) - float(y_offset)) < 1e-6:
+                return row_index
+        return 0
+
     def _entry_collision_id(self, entry: dict[str, object]) -> str:
+        row_index = int(entry.get("vine_row_index", 0))
+        row_y_offset = float(entry.get("vine_row_y_offset", 0.0))
+        if row_index != 0 or abs(row_y_offset) > 1e-9:
+            return f"vine_row_tomato_{row_index}_{int(entry['index'])}"
         if bool(entry["target"]):
             return str(self.get_parameter("target_collision_id").value)
         return f"other_tomato_{int(entry['index'])}"
@@ -2979,6 +3035,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return sorted(selected, key=lambda entry: float(entry["position"][2]), reverse=True)
 
     def _tomato_layout_entries(self) -> list[dict[str, object]]:
+        row_y_offset = self._nearest_vine_row_offset()
+        row_index = self._vine_row_index_for_offset(row_y_offset)
+        row_shift = np.array([0.0, row_y_offset, 0.0], dtype=float)
         main_start, main_end = self._vine_points()
         map_main_start, map_main_end = self._vine_points(apply_scene_offset=False)
         scene_translation = self._scene_translation()
@@ -3014,14 +3073,23 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 {
                     "index": index,
                     "target": bool(spec["target"]),
-                    "position": tomato_pos,
-                    "branch_start": branch_start,
+                    "position": tomato_pos + row_shift,
+                    "branch_start": branch_start + row_shift,
                     "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,
                     "side": "left" if is_left else "right",
+                    "vine_row_index": row_index,
+                    "vine_row_y_offset": row_y_offset,
                 }
             )
+        if abs(row_y_offset) > 1e-9:
+            for entry in entries:
+                entry["side"] = (
+                    "left"
+                    if self._is_left_of_vine_from_robot(entry["branch_start"], entry["position"])
+                    else "right"
+                )
         return entries
 
     def _base_to_tomato_transform(self, entry: dict[str, object]) -> np.ndarray:
