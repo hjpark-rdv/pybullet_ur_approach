@@ -20,6 +20,7 @@ Examples:
   ./run_tomato_harvest_test.sh
   ./run_tomato_harvest_test.sh right
   ./run_tomato_harvest_test.sh left 20
+  ./run_tomato_harvest_test.sh both random
   ./run_tomato_harvest_test.sh both 30 1 false
   ./run_tomato_harvest_test.sh both 0 1 false -40 -p target_tomato_index:=0
 
@@ -33,7 +34,9 @@ Notes:
 
 Environment overrides:
   TOMATO_SIDE
-  TOMATO_Z_SPIN_DEG
+  TOMATO_Z_SPIN_DEG            set to a number, or random/rand/랜덤
+  TOMATO_Z_SPIN_RANDOM_MIN     default 0
+  TOMATO_Z_SPIN_RANDOM_MAX     default 360
   MAX_TOMATOES
   CONTINUE_ON_FAILURE
   TAUGHT_TOMATO_Z_SPIN_DEG
@@ -49,12 +52,47 @@ Environment overrides:
   HARVEST_CAMERA_VISIBLE_ONLY
   HARVEST_CAMERA_HORIZONTAL_FOV_DEG
   HARVEST_CAMERA_VERTICAL_FOV_DEG
+  RESET_HARVESTED_TOMATOES_ON_START
 EOF
   exit 0
 fi
 
 side="${1:-${TOMATO_SIDE:-both}}"
-tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-0}}"
+
+random_tomato_z_spin_deg() {
+  local min="${TOMATO_Z_SPIN_RANDOM_MIN:-0}"
+  local max="${TOMATO_Z_SPIN_RANDOM_MAX:-360}"
+  local python_cmd
+  python_cmd="$(command -v python3.10 || command -v python3)"
+  "${python_cmd}" - "${min}" "${max}" <<'PY'
+import random
+import sys
+
+lower = float(sys.argv[1])
+upper = float(sys.argv[2])
+if upper < lower:
+    lower, upper = upper, lower
+print(f"{random.uniform(lower, upper):.3f}")
+PY
+}
+
+resolve_tomato_z_spin_deg() {
+  local requested="${1:-0}"
+  case "${requested,,}" in
+    random|rand|랜덤)
+      random_tomato_z_spin_deg
+      ;;
+    *)
+      printf '%s\n' "${requested}"
+      ;;
+  esac
+}
+
+raw_tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-0}}"
+tomato_z_spin_deg="$(resolve_tomato_z_spin_deg "${raw_tomato_z_spin_deg}")"
+if [[ "${raw_tomato_z_spin_deg}" != "${tomato_z_spin_deg}" ]]; then
+  echo "[tomato] random tomato_z_spin_deg=${tomato_z_spin_deg}deg" >&2
+fi
 max_tomatoes="${3:-${MAX_TOMATOES:-0}}"
 continue_on_failure="${4:-${CONTINUE_ON_FAILURE:-true}}"
 taught_tomato_z_spin_deg="${5:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
@@ -80,6 +118,7 @@ vine_row_spacing_y="${VINE_ROW_SPACING_Y:-0.5}"
 harvest_camera_visible_only="${HARVEST_CAMERA_VISIBLE_ONLY:-false}"
 harvest_camera_horizontal_fov_deg="${HARVEST_CAMERA_HORIZONTAL_FOV_DEG:-87.0}"
 harvest_camera_vertical_fov_deg="${HARVEST_CAMERA_VERTICAL_FOV_DEG:-58.0}"
+reset_harvested_tomatoes_on_start="${RESET_HARVESTED_TOMATOES_ON_START:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -103,6 +142,7 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p harvest_camera_visible_only:="${harvest_camera_visible_only}" \
   -p harvest_camera_horizontal_fov_deg:="${harvest_camera_horizontal_fov_deg}" \
   -p harvest_camera_vertical_fov_deg:="${harvest_camera_vertical_fov_deg}" \
+  -p reset_harvested_tomatoes_on_start:="${reset_harvested_tomatoes_on_start}" \
   -p max_tomatoes:="${max_tomatoes}" \
   -p include_target_tomato:=true \
   -p continue_on_failure:="${continue_on_failure}" \

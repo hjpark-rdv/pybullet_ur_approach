@@ -16,10 +16,13 @@ Defaults:
 Examples:
   ./run_tomato_rviz.sh
   ./run_tomato_rviz.sh 10
+  ./run_tomato_rviz.sh random
   ./run_tomato_rviz.sh 30 -40 show_target_tomato_only:=true
 
 Environment overrides:
-  TOMATO_Z_SPIN_DEG
+  TOMATO_Z_SPIN_DEG            set to a number, or random/rand/랜덤
+  TOMATO_Z_SPIN_RANDOM_MIN     default 0
+  TOMATO_Z_SPIN_RANDOM_MAX     default 360
   TAUGHT_TOMATO_Z_SPIN_DEG
   ROBOT_Y_OFFSET
   SCENE_Y_OFFSET
@@ -75,7 +78,40 @@ EOF
   exit 0
 fi
 
-tomato_z_spin_deg="${1:-${TOMATO_Z_SPIN_DEG:-0}}"
+random_tomato_z_spin_deg() {
+  local min="${TOMATO_Z_SPIN_RANDOM_MIN:-0}"
+  local max="${TOMATO_Z_SPIN_RANDOM_MAX:-360}"
+  local python_cmd
+  python_cmd="$(command -v python3.10 || command -v python3)"
+  "${python_cmd}" - "${min}" "${max}" <<'PY'
+import random
+import sys
+
+lower = float(sys.argv[1])
+upper = float(sys.argv[2])
+if upper < lower:
+    lower, upper = upper, lower
+print(f"{random.uniform(lower, upper):.3f}")
+PY
+}
+
+resolve_tomato_z_spin_deg() {
+  local requested="${1:-0}"
+  case "${requested,,}" in
+    random|rand|랜덤)
+      random_tomato_z_spin_deg
+      ;;
+    *)
+      printf '%s\n' "${requested}"
+      ;;
+  esac
+}
+
+raw_tomato_z_spin_deg="${1:-${TOMATO_Z_SPIN_DEG:-0}}"
+tomato_z_spin_deg="$(resolve_tomato_z_spin_deg "${raw_tomato_z_spin_deg}")"
+if [[ "${raw_tomato_z_spin_deg}" != "${tomato_z_spin_deg}" ]]; then
+  echo "[tomato] random tomato_z_spin_deg=${tomato_z_spin_deg}deg" >&2
+fi
 taught_tomato_z_spin_deg="${2:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
 robot_y_offset="${ROBOT_Y_OFFSET:-${SCENE_Y_OFFSET:-0.0}}"
 mobile_base_size_x="${MOBILE_BASE_SIZE_X:-0.60}"

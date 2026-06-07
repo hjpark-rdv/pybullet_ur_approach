@@ -3048,6 +3048,19 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _selected_tomato_entries(self) -> list[dict[str, object]]:
         entries = self._tomato_layout_entries()
+        if self.harvested_tomato_ids:
+            before_count = len(entries)
+            entries = [
+                entry
+                for entry in entries
+                if self._entry_collision_id(entry) not in self.harvested_tomato_ids
+            ]
+            removed_count = before_count - len(entries)
+            if removed_count > 0:
+                self.get_logger().info(
+                    f"Skipping {removed_count} already harvested tomato(s): "
+                    f"{sorted(self.harvested_tomato_ids)}"
+                )
         target_tomato_index = int(self.get_parameter("target_tomato_index").value)
         if target_tomato_index >= 0:
             selected = [entry for entry in entries if int(entry["index"]) == target_tomato_index]
