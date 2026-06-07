@@ -11,23 +11,63 @@
   </group>
 
   <group_state name="home" group="ur5_arm">
-    <joint name="shoulder_pan_joint" value="-0.30414612680710146"/>
-    <joint name="shoulder_lift_joint" value="-2.2688644155911715"/>
-    <joint name="elbow_joint" value="2.1555033367061687"/>
-    <joint name="wrist_1_joint" value="-1.0285417177143332"/>
-    <joint name="wrist_2_joint" value="-1.3918938091551463"/>
-    <joint name="wrist_3_joint" value="-1.140453628661841"/>
+    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
+    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
+    <joint name="elbow_joint" value="1.7815454700655498"/>
+    <joint name="wrist_1_joint" value="1.5296236766370754"/>
+    <joint name="wrist_2_joint" value="1.5714380175053146"/>
+    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
+  </group_state>
+
+  <group_state name="camera_pose_1" group="ur5_arm">
+    <joint name="shoulder_pan_joint" value="-2.0833208673687627"/>
+    <joint name="shoulder_lift_joint" value="-2.2110201405771672"/>
+    <joint name="elbow_joint" value="2.065575540187694"/>
+    <joint name="wrist_1_joint" value="-1.4005050279378464"/>
+    <joint name="wrist_2_joint" value="-1.5889925652798451"/>
+    <joint name="wrist_3_joint" value="2.4489445202703615"/>
+  </group_state>
+
+  <group_state name="home_right" group="ur5_arm">
+    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
+    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
+    <joint name="elbow_joint" value="1.7815454700655498"/>
+    <joint name="wrist_1_joint" value="1.5296236766370754"/>
+    <joint name="wrist_2_joint" value="1.5714380175053146"/>
+    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
   </group_state>
 
   <group_state name="home" group="ur5_harvest">
-    <joint name="shoulder_pan_joint" value="-0.30414612680710146"/>
-    <joint name="shoulder_lift_joint" value="-2.2688644155911715"/>
-    <joint name="elbow_joint" value="2.1555033367061687"/>
-    <joint name="wrist_1_joint" value="-1.0285417177143332"/>
-    <joint name="wrist_2_joint" value="-1.3918938091551463"/>
-    <joint name="wrist_3_joint" value="-1.140453628661841"/>
-    <joint name="tool_bend_joint" value="0.559981730386205"/>
-    <joint name="tool_gripper_z_joint" value="0.0"/>
+    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
+    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
+    <joint name="elbow_joint" value="1.7815454700655498"/>
+    <joint name="wrist_1_joint" value="1.5296236766370754"/>
+    <joint name="wrist_2_joint" value="1.5714380175053146"/>
+    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
+    <joint name="tool_bend_joint" value="0.7853274181506107"/>
+    <joint name="tool_gripper_z_joint" value="0.00013821118953632447"/>
+  </group_state>
+
+  <group_state name="camera_pose_1" group="ur5_harvest">
+    <joint name="shoulder_pan_joint" value="-2.0833208673687627"/>
+    <joint name="shoulder_lift_joint" value="-2.2110201405771672"/>
+    <joint name="elbow_joint" value="2.065575540187694"/>
+    <joint name="wrist_1_joint" value="-1.4005050279378464"/>
+    <joint name="wrist_2_joint" value="-1.5889925652798451"/>
+    <joint name="wrist_3_joint" value="2.4489445202703615"/>
+    <joint name="tool_bend_joint" value="0.7853623578606673"/>
+    <joint name="tool_gripper_z_joint" value="4.9755180068314074e-05"/>
+  </group_state>
+
+  <group_state name="home_right" group="ur5_harvest">
+    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
+    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
+    <joint name="elbow_joint" value="1.7815454700655498"/>
+    <joint name="wrist_1_joint" value="1.5296236766370754"/>
+    <joint name="wrist_2_joint" value="1.5714380175053146"/>
+    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
+    <joint name="tool_bend_joint" value="0.7853274181506107"/>
+    <joint name="tool_gripper_z_joint" value="0.00013821118953632447"/>
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>

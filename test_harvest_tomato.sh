@@ -72,6 +72,7 @@ RANK=1
 GRIPPER_X_SIGN="${GRIPPER_X_SIGN:-0.0}"
 USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
 RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
+HARVEST_CAMERA_VISIBLE_ONLY="${HARVEST_CAMERA_VISIBLE_ONLY:-true}"
 
 ./run_tomato_harvest_fast.sh both 0 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
@@ -86,6 +87,7 @@ RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
   -p cartesian_max_step:=0.005 \
   -p cartesian_slow_b_to_c:=false \
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
+  -p harvest_camera_visible_only:=$HARVEST_CAMERA_VISIBLE_ONLY \
   -p use_excellent_trajectory_early_exit:=false \
   -p use_gripper_spin_search:=$USE_GRIPPER_SPIN_SEARCH \
   -p right_gripper_spin_deg:=0.0 \

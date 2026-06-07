@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from rclpy.duration import Duration
+from rclpy.time import Time
 from geometry_msgs.msg import Pose
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import GetParameters, SetParameters
@@ -162,18 +163,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter(
             "home_joint_positions",
             [
-                -0.30414612680710146,
-                -2.2688644155911715,
-                2.1555033367061687,
-                -1.0285417177143332,
-                -1.3918938091551463,
-                -1.140453628661841,
-                0.559981730386205,
-                0.0,
+                -1.4697272500599503,
+                -1.709368339146288,
+                1.7815454700655498,
+                1.5296236766370754,
+                1.5714380175053146,
+                -0.07934115505435917,
+                0.7853274181506107,
+                0.00013821118953632447,
             ],
         )
         self.declare_parameter("home_joint_tolerance", 0.01)
-        self.declare_parameter("home_gripper_spin_deg", 0.0)
+        self.declare_parameter("home_gripper_spin_deg", 0.007918917841914078)
         self.declare_parameter("use_direct_home_trajectory", True)
         self.declare_parameter("direct_home_duration_sec", 2.0)
         self.declare_parameter("disable_tomato_collision_for_rule_test", True)
@@ -185,6 +186,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("vine_row_start_y", 0.0)
         self.declare_parameter("vine_row_end_y", 5.0)
         self.declare_parameter("vine_row_spacing_y", 0.5)
+        self.declare_parameter("harvest_camera_visible_only", False)
+        self.declare_parameter("harvest_camera_frame", "tool_camera_depth_optical_frame")
+        self.declare_parameter("harvest_camera_horizontal_fov_deg", 87.0)
+        self.declare_parameter("harvest_camera_vertical_fov_deg", 58.0)
+        self.declare_parameter("harvest_camera_near_m", 0.03)
+        self.declare_parameter("harvest_camera_far_m", 1.20)
+        self.declare_parameter("harvest_camera_visibility_timeout_sec", 2.0)
         self.declare_parameter("sync_robot_workspace_box_on_start", False)
         self.declare_parameter("include_robot_workspace_box_collision", False)
         self.declare_parameter("robot_workspace_box_rear_x", -0.50)
@@ -520,6 +528,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return False
 
         entries = self._selected_tomato_entries()
+        if bool(self.get_parameter("harvest_camera_visible_only").value):
+            entries = self._filter_camera_visible_tomato_entries(entries)
         target_tomato_index = int(self.get_parameter("target_tomato_index").value)
         if target_tomato_index >= 0:
             self.get_logger().info(
@@ -772,6 +782,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     )
                     candidate["entry_index"] = int(entry["index"])
                     candidate["entry_side"] = str(entry["side"])
+                    candidate["entry_vine_row_index"] = int(entry.get("vine_row_index", 0))
+                    candidate["entry_vine_row_y_offset"] = float(entry.get("vine_row_y_offset", 0.0))
                     target_pose = candidate["pose"]
                     planning_pose = (
                         self._cartesian_start_pose_for_target(target_pose, candidate=candidate)
@@ -1853,6 +1865,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if isinstance(cached, tuple) and len(cached) == 3:
             return cached
 
+        if self._candidate_is_vine_row_target(candidate):
+            return None
+
         frame_id = self._tomato_tf_frame_id(candidate)
         if not frame_id:
             return None
@@ -1893,6 +1908,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         context = (origin_xyz, axis / norm, frame_id)
         candidate["_tomato_tf_axis_context"] = context
         return context
+
+    def _candidate_is_vine_row_target(self, candidate: dict[str, object]) -> bool:
+        try:
+            row_index = int(candidate.get("entry_vine_row_index", 0))
+        except (TypeError, ValueError):
+            row_index = 0
+        try:
+            row_y_offset = float(candidate.get("entry_vine_row_y_offset", 0.0))
+        except (TypeError, ValueError):
+            row_y_offset = 0.0
+        return row_index != 0 or abs(row_y_offset) > 1e-9
 
     def _tomato_tf_frame_id(self, candidate: dict[str, object]) -> str | None:
         frame_id = candidate.get("tomato_tf_frame")
@@ -3033,6 +3059,95 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         else:
             selected = [entry for entry in entries if str(entry["side"]) == self.side]
         return sorted(selected, key=lambda entry: float(entry["position"][2]), reverse=True)
+
+    def _lookup_camera_from_base_matrix(self) -> np.ndarray | None:
+        camera_frame = str(self.get_parameter("harvest_camera_frame").value)
+        timeout_sec = max(0.0, float(self.get_parameter("harvest_camera_visibility_timeout_sec").value))
+        deadline = time.monotonic() + timeout_sec
+        last_error: Exception | None = None
+        while rclpy.ok():
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    camera_frame,
+                    self.base_frame,
+                    Time(seconds=0, nanoseconds=0),
+                    timeout=Duration(seconds=0.05),
+                )
+                translation = transform.transform.translation
+                rotation = transform.transform.rotation
+                return transform_matrix(
+                    [translation.x, translation.y, translation.z],
+                    [rotation.x, rotation.y, rotation.z, rotation.w],
+                )
+            except TransformException as exc:
+                last_error = exc
+                if time.monotonic() >= deadline:
+                    break
+                rclpy.spin_once(self, timeout_sec=0.05)
+        self.get_logger().error(
+            "Camera-visible harvest filtering is enabled, but camera TF was unavailable: "
+            f"{self.base_frame} -> {camera_frame}: {last_error}"
+        )
+        return None
+
+    def _camera_visibility_for_entry(
+        self,
+        entry: dict[str, object],
+        camera_from_base: np.ndarray,
+    ) -> tuple[bool, np.ndarray, float, float]:
+        position_base = np.array(entry["position"], dtype=float)
+        position_camera = (camera_from_base @ np.array([*position_base, 1.0], dtype=float))[:3]
+        z = float(position_camera[2])
+        near_m = max(0.0, float(self.get_parameter("harvest_camera_near_m").value))
+        far_m = max(near_m, float(self.get_parameter("harvest_camera_far_m").value))
+        if z < near_m or z > far_m:
+            return False, position_camera, math.inf, math.inf
+
+        horizontal_angle = math.atan2(float(position_camera[0]), z)
+        vertical_angle = math.atan2(float(position_camera[1]), z)
+        half_horizontal = math.radians(float(self.get_parameter("harvest_camera_horizontal_fov_deg").value) * 0.5)
+        half_vertical = math.radians(float(self.get_parameter("harvest_camera_vertical_fov_deg").value) * 0.5)
+        radius_angle = math.atan2(float(getattr(self, "tomato_radius", self.object_radius)), max(z, 1e-6))
+        visible = (
+            abs(horizontal_angle) <= half_horizontal + radius_angle
+            and abs(vertical_angle) <= half_vertical + radius_angle
+        )
+        return visible, position_camera, math.degrees(horizontal_angle), math.degrees(vertical_angle)
+
+    def _filter_camera_visible_tomato_entries(self, entries: list[dict[str, object]]) -> list[dict[str, object]]:
+        if not entries:
+            return entries
+        camera_from_base = self._lookup_camera_from_base_matrix()
+        if camera_from_base is None:
+            return []
+
+        visible_entries = []
+        hidden_summaries = []
+        for entry in entries:
+            visible, camera_xyz, horizontal_deg, vertical_deg = self._camera_visibility_for_entry(entry, camera_from_base)
+            object_id = self._entry_collision_id(entry)
+            if visible:
+                visible_entries.append(entry)
+                self.get_logger().info(
+                    "Camera-visible harvest target accepted: "
+                    f"{object_id} idx={entry['index']} side={entry['side']} "
+                    f"camera_xyz=({camera_xyz[0]:.3f}, {camera_xyz[1]:.3f}, {camera_xyz[2]:.3f}) "
+                    f"angles=({horizontal_deg:.1f}deg, {vertical_deg:.1f}deg)"
+                )
+            else:
+                hidden_summaries.append(
+                    f"{object_id}:idx{entry['index']} "
+                    f"cam=({camera_xyz[0]:.2f},{camera_xyz[1]:.2f},{camera_xyz[2]:.2f})"
+                )
+        if hidden_summaries:
+            self.get_logger().info(
+                "Camera-visible harvest target filter removed "
+                f"{len(hidden_summaries)}/{len(entries)} tomato(s): " + ", ".join(hidden_summaries)
+            )
+        self.get_logger().info(
+            f"Camera-visible harvest target filter kept {len(visible_entries)}/{len(entries)} tomato(s)."
+        )
+        return visible_entries
 
     def _tomato_layout_entries(self) -> list[dict[str, object]]:
         row_y_offset = self._nearest_vine_row_offset()

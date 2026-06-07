@@ -120,10 +120,12 @@ vine_row_start_y="${VINE_ROW_START_Y:-0.0}"
 vine_row_end_y="${VINE_ROW_END_Y:-5.0}"
 vine_row_spacing_y="${VINE_ROW_SPACING_Y:-0.5}"
 enable_tool_camera="${ENABLE_TOOL_CAMERA:-true}"
-tool_camera_offset_z="${TOOL_CAMERA_OFFSET_Z:-0.10}"
+tool_camera_offset_z="${TOOL_CAMERA_OFFSET_Z:-0.05}"
 tool_camera_width="${TOOL_CAMERA_WIDTH:-640}"
 tool_camera_height="${TOOL_CAMERA_HEIGHT:-480}"
 tool_camera_fps="${TOOL_CAMERA_FPS:-15.0}"
+tool_camera_horizontal_fov_deg="${TOOL_CAMERA_HORIZONTAL_FOV_DEG:-87.0}"
+tool_camera_vertical_fov_deg="${TOOL_CAMERA_VERTICAL_FOV_DEG:-58.0}"
 tool_camera_synthetic_depth_m="${TOOL_CAMERA_SYNTHETIC_DEPTH_M:-1.20}"
 show_target_tomato_only="${SHOW_TARGET_TOMATO_ONLY:-false}"
 
@@ -182,6 +184,8 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   tool_camera_width:="${tool_camera_width}" \
   tool_camera_height:="${tool_camera_height}" \
   tool_camera_fps:="${tool_camera_fps}" \
+  tool_camera_horizontal_fov_deg:="${tool_camera_horizontal_fov_deg}" \
+  tool_camera_vertical_fov_deg:="${tool_camera_vertical_fov_deg}" \
   tool_camera_synthetic_depth_m:="${tool_camera_synthetic_depth_m}" \
   show_target_tomato_only:="${show_target_tomato_only}" \
   "$@"

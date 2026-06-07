@@ -12,14 +12,14 @@ from trajectory_msgs.msg import JointTrajectoryPoint
 
 
 JOINTS = [
-    ("shoulder_pan_joint", -180.0, 180.0, -17.426289421298),
-    ("shoulder_lift_joint", -130.0, 45.0, -129.99635530079),
-    ("elbow_joint", -15.0, 180.0, 123.50124391963),
-    ("wrist_1_joint", -180.0, 180.0, -58.931099478167),
-    ("wrist_2_joint", -180.0, 180.0, -79.749640794978),
-    ("wrist_3_joint", -180.0, 180.0, -65.343179652703),
-    ("tool_bend_joint", -45.0, 45.0, 32.084589755562),
-    ("tool_gripper_z_joint", -180.0, 180.0, 0.0),
+    ("shoulder_pan_joint", -180.0, 180.0, -84.209168),
+    ("shoulder_lift_joint", -130.0, 45.0, -97.939591),
+    ("elbow_joint", -15.0, 180.0, 102.075036),
+    ("wrist_1_joint", -180.0, 180.0, 87.640981),
+    ("wrist_2_joint", -180.0, 180.0, 90.036766),
+    ("wrist_3_joint", -180.0, 180.0, -4.545913),
+    ("tool_bend_joint", -45.0, 45.0, 44.995947),
+    ("tool_gripper_z_joint", -180.0, 180.0, 0.007919),
 ]
 
 ACTION_NAME = "/fake_ur5_controller/follow_joint_trajectory"

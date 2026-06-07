@@ -46,6 +46,9 @@ Environment overrides:
   VINE_ROW_START_Y
   VINE_ROW_END_Y
   VINE_ROW_SPACING_Y
+  HARVEST_CAMERA_VISIBLE_ONLY
+  HARVEST_CAMERA_HORIZONTAL_FOV_DEG
+  HARVEST_CAMERA_VERTICAL_FOV_DEG
 EOF
   exit 0
 fi
@@ -74,6 +77,9 @@ use_nearest_vine_row_for_harvest="${USE_NEAREST_VINE_ROW_FOR_HARVEST:-true}"
 vine_row_start_y="${VINE_ROW_START_Y:-0.0}"
 vine_row_end_y="${VINE_ROW_END_Y:-5.0}"
 vine_row_spacing_y="${VINE_ROW_SPACING_Y:-0.5}"
+harvest_camera_visible_only="${HARVEST_CAMERA_VISIBLE_ONLY:-false}"
+harvest_camera_horizontal_fov_deg="${HARVEST_CAMERA_HORIZONTAL_FOV_DEG:-87.0}"
+harvest_camera_vertical_fov_deg="${HARVEST_CAMERA_VERTICAL_FOV_DEG:-58.0}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -94,6 +100,9 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p vine_row_start_y:="${vine_row_start_y}" \
   -p vine_row_end_y:="${vine_row_end_y}" \
   -p vine_row_spacing_y:="${vine_row_spacing_y}" \
+  -p harvest_camera_visible_only:="${harvest_camera_visible_only}" \
+  -p harvest_camera_horizontal_fov_deg:="${harvest_camera_horizontal_fov_deg}" \
+  -p harvest_camera_vertical_fov_deg:="${harvest_camera_vertical_fov_deg}" \
   -p max_tomatoes:="${max_tomatoes}" \
   -p include_target_tomato:=true \
   -p continue_on_failure:="${continue_on_failure}" \

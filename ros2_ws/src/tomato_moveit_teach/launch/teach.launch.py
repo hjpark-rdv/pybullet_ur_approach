@@ -450,6 +450,8 @@ def launch_setup(context, *args, **kwargs):
     camera_height = int(LaunchConfiguration("tool_camera_height").perform(context))
     camera_fps = float(LaunchConfiguration("tool_camera_fps").perform(context))
     camera_depth_m = float(LaunchConfiguration("tool_camera_synthetic_depth_m").perform(context))
+    camera_horizontal_fov_deg = float(LaunchConfiguration("tool_camera_horizontal_fov_deg").perform(context))
+    camera_vertical_fov_deg = float(LaunchConfiguration("tool_camera_vertical_fov_deg").perform(context))
     tool_length = float(LaunchConfiguration("tool_length").perform(context))
     tool_radius = float(LaunchConfiguration("tool_radius").perform(context))
     tool_tilt_x_deg = float(LaunchConfiguration("tool_tilt_x_deg").perform(context))
@@ -550,14 +552,14 @@ def launch_setup(context, *args, **kwargs):
         "tool_gripper_z_joint",
     ]
     joint_positions = [
-        -0.30414612680710146,
-        -2.2688644155911715,
-        2.1555033367061687,
-        -1.0285417177143332,
-        -1.3918938091551463,
-        -1.140453628661841,
-        0.559981730386205,
-        0.0,
+        -1.4697272500599503,
+        -1.709368339146288,
+        1.7815454700655498,
+        1.5296236766370754,
+        1.5714380175053146,
+        -0.07934115505435917,
+        0.7853274181506107,
+        0.00013821118953632447,
     ]
 
     robot_description = {
@@ -645,6 +647,8 @@ def launch_setup(context, *args, **kwargs):
                     "width": camera_width,
                     "height": camera_height,
                     "fps": camera_fps,
+                    "horizontal_fov_deg": camera_horizontal_fov_deg,
+                    "vertical_fov_deg": camera_vertical_fov_deg,
                     "synthetic_depth_m": camera_depth_m,
                     "publish_point_cloud": True,
                     "point_cloud_stride": 4,
@@ -809,13 +813,15 @@ def generate_launch_description():
             DeclareLaunchArgument("mobile_base_size_z", default_value="0.10"),
             DeclareLaunchArgument("mobile_base_center_z", default_value="-0.05"),
             DeclareLaunchArgument("enable_tool_camera", default_value="true"),
-            DeclareLaunchArgument("tool_camera_offset_z", default_value="0.10"),
+            DeclareLaunchArgument("tool_camera_offset_z", default_value="0.05"),
             DeclareLaunchArgument("tool_camera_size_x", default_value="0.085"),
             DeclareLaunchArgument("tool_camera_size_y", default_value="0.028"),
             DeclareLaunchArgument("tool_camera_size_z", default_value="0.028"),
             DeclareLaunchArgument("tool_camera_width", default_value="640"),
             DeclareLaunchArgument("tool_camera_height", default_value="480"),
             DeclareLaunchArgument("tool_camera_fps", default_value="15.0"),
+            DeclareLaunchArgument("tool_camera_horizontal_fov_deg", default_value="87.0"),
+            DeclareLaunchArgument("tool_camera_vertical_fov_deg", default_value="58.0"),
             DeclareLaunchArgument("tool_camera_synthetic_depth_m", default_value="1.20"),
             DeclareLaunchArgument("tool_length", default_value="0.15"),
             DeclareLaunchArgument("tool_radius", default_value="0.006"),
@@ -826,7 +832,7 @@ def generate_launch_description():
             DeclareLaunchArgument("gripper_opening", default_value="0.0525"),
             DeclareLaunchArgument("gripper_x_roll_deg", default_value="90.0"),
             DeclareLaunchArgument("gripper_spin_zero_offset_deg", default_value="90.0"),
-            DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.0"),
+            DeclareLaunchArgument("gripper_z_rot_deg", default_value="0.007918917841914078"),
             DeclareLaunchArgument("include_ground_collision", default_value="true"),
             DeclareLaunchArgument("include_ceiling_collision", default_value="true"),
             DeclareLaunchArgument("ceiling_z", default_value="0.80"),
