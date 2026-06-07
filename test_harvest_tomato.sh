@@ -73,8 +73,9 @@ GRIPPER_X_SIGN="${GRIPPER_X_SIGN:-0.0}"
 USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
 RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
 HARVEST_CAMERA_VISIBLE_ONLY="${HARVEST_CAMERA_VISIBLE_ONLY:-true}"
+TOMATO_Z_SPIN_DEG="${TOMATO_Z_SPIN_DEG:-current}"
 
-./run_tomato_harvest_fast.sh both 0 8 true -40 \
+./run_tomato_harvest_fast.sh both "$TOMATO_Z_SPIN_DEG" 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
   -p planner_selects_gripper_spin:=false \
   -p cartesian_approach_mode:=top_view \

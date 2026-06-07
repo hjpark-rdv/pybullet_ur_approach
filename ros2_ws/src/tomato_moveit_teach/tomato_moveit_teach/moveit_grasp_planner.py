@@ -61,6 +61,11 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("tomato_z_spin_deg", 0.0, numeric_descriptor)
         self.declare_parameter("taught_tomato_z_spin_deg", -40.0, numeric_descriptor)
         self.declare_parameter("right_tomato_z_spin_offset_deg", -30.0, numeric_descriptor)
+        self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0, numeric_descriptor)
+        self.declare_parameter("randomize_individual_stem_spin", False)
+        self.declare_parameter("individual_stem_spin_seed", 0, numeric_descriptor)
+        self.declare_parameter("individual_stem_spin_min_deg", 0.0, numeric_descriptor)
+        self.declare_parameter("individual_stem_spin_max_deg", 360.0, numeric_descriptor)
         self.declare_parameter("position_tolerance", 0.003)
         self.declare_parameter("orientation_tolerance_deg", 1.0)
         self.declare_parameter("allowed_planning_time", 8.0)
@@ -134,6 +139,11 @@ class MoveItGraspPlanner(Node):
         self.tomato_z_spin_deg = float(self.get_parameter("tomato_z_spin_deg").value)
         self.taught_tomato_z_spin_deg = float(self.get_parameter("taught_tomato_z_spin_deg").value)
         self.right_tomato_z_spin_offset_deg = float(self.get_parameter("right_tomato_z_spin_offset_deg").value)
+        self.left_tomato_z_spin_offset_deg = float(self.get_parameter("left_tomato_z_spin_offset_deg").value)
+        self.randomize_individual_stem_spin = bool(self.get_parameter("randomize_individual_stem_spin").value)
+        self.individual_stem_spin_seed = int(self.get_parameter("individual_stem_spin_seed").value)
+        self.individual_stem_spin_min_deg = float(self.get_parameter("individual_stem_spin_min_deg").value)
+        self.individual_stem_spin_max_deg = float(self.get_parameter("individual_stem_spin_max_deg").value)
         self.position_tolerance = float(self.get_parameter("position_tolerance").value)
         self.orientation_tolerance = math.radians(float(self.get_parameter("orientation_tolerance_deg").value))
         self.tool_length = float(self.get_parameter("tool_length").value)
@@ -156,16 +166,23 @@ class MoveItGraspPlanner(Node):
         self.execute = bool(self.get_parameter("execute").value)
         scene_object_position = self._scene_position(self.base_object_position)
         self.main_start, self.main_end = self._vine_points()
-        self.object_position = self._spin_point_around_main_vine(scene_object_position)
+        self.target_main_vine_spin_deg = self._individual_main_vine_spin_deg(4, 0)
+        self.object_position = self._spin_point_around_main_vine(
+            scene_object_position,
+            self.target_main_vine_spin_deg,
+        )
         self.base_stem_axis = target_stem_axis(self.base_object_position)
-        self.stem_axis = self._spin_vector_around_main_vine(self.base_stem_axis)
+        self.stem_axis = self._spin_vector_around_main_vine(
+            self.base_stem_axis,
+            self.target_main_vine_spin_deg,
+        )
         base_branch_start = self._branch_start_for_down_angle(
             self.main_start,
             self.main_end,
             scene_object_position,
             45.0,
         )
-        self.branch_start = self._spin_point_around_main_vine(base_branch_start)
+        self.branch_start = self._spin_point_around_main_vine(base_branch_start, self.target_main_vine_spin_deg)
         map_main_start, map_main_end = self._vine_points(self.base_object_position, apply_scene_offset=False)
         map_branch_start = self._branch_start_for_down_angle(
             map_main_start,
@@ -1408,12 +1425,39 @@ class MoveItGraspPlanner(Node):
             z_spin_deg += float(getattr(self, "right_tomato_z_spin_offset_deg", 0.0))
         return z_spin_deg
 
-    def _tomato_frame_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return self._spun_tomato_frame_axes_for(self.base_stem_axis, self.target_z_spin_deg)
+    def _individual_stem_spin_offset_deg(self, tomato_index: int, row_index: int = 0) -> float:
+        if not bool(getattr(self, "randomize_individual_stem_spin", False)):
+            return 0.0
+        lower = float(getattr(self, "individual_stem_spin_min_deg", 0.0))
+        upper = float(getattr(self, "individual_stem_spin_max_deg", 360.0))
+        if upper < lower:
+            lower, upper = upper, lower
+        seed = int(getattr(self, "individual_stem_spin_seed", 0))
+        raw = math.sin(
+            (seed + 1) * 12.9898
+            + (int(row_index) + 1) * 37.719
+        ) * 43758.5453123
+        fraction = raw - math.floor(raw)
+        return lower + (upper - lower) * fraction
 
-    def _spun_tomato_frame_axes_for(self, base_stem_axis, z_spin_deg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _individual_main_vine_spin_deg(self, tomato_index: int, row_index: int = 0) -> float:
+        return float(self.tomato_z_spin_deg) + self._individual_stem_spin_offset_deg(tomato_index, row_index)
+
+    def _tomato_frame_axes(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return self._spun_tomato_frame_axes_for(
+            self.base_stem_axis,
+            self.target_z_spin_deg,
+            self.target_main_vine_spin_deg,
+        )
+
+    def _spun_tomato_frame_axes_for(
+        self,
+        base_stem_axis,
+        z_spin_deg,
+        main_vine_spin_deg=None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         base_axes = np.column_stack(self._tomato_frame_axes_for(base_stem_axis, z_spin_deg))
-        spun_axes = self._main_vine_spin_matrix() @ base_axes
+        spun_axes = self._main_vine_spin_matrix(main_vine_spin_deg) @ base_axes
         return spun_axes[:, 0], spun_axes[:, 1], spun_axes[:, 2]
 
     def _tomato_frame_axes_for(self, stem_axis, z_spin_deg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

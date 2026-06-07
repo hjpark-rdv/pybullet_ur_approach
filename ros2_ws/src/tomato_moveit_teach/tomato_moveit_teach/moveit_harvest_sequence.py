@@ -71,13 +71,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("use_taught_relative_grasp", True)
         self.declare_parameter("relative_translation", [0.009, -0.022, 0.0])
         self.declare_parameter("relative_rotation_xyzw", [-0.519, 0.484, 0.494, 0.502])
-        self.declare_parameter("left_tomato_z_spin_offset_deg", 250.0)
         self.declare_parameter("side", "both")
         self.declare_parameter("include_target_tomato", True)
         self.declare_parameter("target_tomato_index", -1)
         self.declare_parameter("start_rank", 1)
         self.declare_parameter("max_tomatoes", 0)
         self.declare_parameter("continue_on_failure", True)
+        self.declare_parameter("allow_empty_harvest_targets", False)
         self.declare_parameter("plan_candidates_only", False)
         self.declare_parameter("stop_after_grasp_pose", False)
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
@@ -271,7 +271,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if bool(self.get_parameter("reset_harvested_tomatoes_on_start").value):
             self.harvested_tomato_ids.clear()
         else:
-            self.harvested_tomato_ids = self._load_scene_harvested_tomato_ids()
+            loaded_harvested_ids = self._load_scene_harvested_tomato_ids()
+            if loaded_harvested_ids is None:
+                return False
+            self.harvested_tomato_ids = loaded_harvested_ids
         if bool(self.get_parameter("sync_scene_on_start").value):
             self._sync_scene_for_current_run()
 
@@ -385,6 +388,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("taught_tomato_z_spin_deg", self.taught_tomato_z_spin_deg),
             self._scene_double_parameter("right_tomato_z_spin_offset_deg", self.right_tomato_z_spin_offset_deg),
             self._scene_double_parameter("left_tomato_z_spin_offset_deg", self.left_tomato_z_spin_offset_deg),
+            self._scene_bool_parameter("randomize_individual_stem_spin", self.randomize_individual_stem_spin),
+            self._scene_double_parameter("individual_stem_spin_seed", self.individual_stem_spin_seed),
+            self._scene_double_parameter("individual_stem_spin_min_deg", self.individual_stem_spin_min_deg),
+            self._scene_double_parameter("individual_stem_spin_max_deg", self.individual_stem_spin_max_deg),
             self._scene_double_parameter("scene_y_offset", self.scene_y_offset),
             self._scene_double_parameter("robot_y_offset", self.robot_y_offset),
             self._scene_double_parameter("tomato_radius_scale", self.tomato_radius_scale),
@@ -412,6 +419,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"taught_tomato_z_spin_deg={self.taught_tomato_z_spin_deg:.1f}, "
             f"right_tomato_z_spin_offset_deg={self.right_tomato_z_spin_offset_deg:.1f}, "
             f"left_tomato_z_spin_offset_deg={self.left_tomato_z_spin_offset_deg:.1f}, "
+            f"individual_stem_spin={'on' if self.randomize_individual_stem_spin else 'off'}, "
+            f"individual_stem_spin_seed={self.individual_stem_spin_seed}, "
             f"robot_y_offset={self.robot_y_offset:.3f}, "
             f"harvest_vine_row_y={self._nearest_vine_row_offset():.3f}, "
             f"tomato_radius_scale={self.tomato_radius_scale:.2f}, "
@@ -544,6 +553,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if max_tomatoes > 0:
                 entries = entries[:max_tomatoes]
         if not entries:
+            if (
+                target_tomato_index < 0
+                and bool(self.get_parameter("allow_empty_harvest_targets").value)
+            ):
+                self.get_logger().info(
+                    f"No tomato entries matched side={self.side!r} target_tomato_index={target_tomato_index}; "
+                    "treating this as an empty harvest step and continuing."
+                )
+                return True
             self.get_logger().error(
                 f"No tomato entries matched side={self.side!r} target_tomato_index={target_tomato_index}."
             )
@@ -1117,6 +1135,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "taught_tomato_z_spin_deg": self.taught_tomato_z_spin_deg,
             "right_tomato_z_spin_offset_deg": self.right_tomato_z_spin_offset_deg,
             "left_tomato_z_spin_offset_deg": self.left_tomato_z_spin_offset_deg,
+            "randomize_individual_stem_spin": self.randomize_individual_stem_spin,
+            "individual_stem_spin_seed": self.individual_stem_spin_seed,
+            "individual_stem_spin_min_deg": self.individual_stem_spin_min_deg,
+            "individual_stem_spin_max_deg": self.individual_stem_spin_max_deg,
             "target_tomato_index": int(self.get_parameter("target_tomato_index").value),
             "plan_candidates_only": bool(self.get_parameter("plan_candidates_only").value),
             "select_best_trajectory_candidate": bool(self.get_parameter("select_best_trajectory_candidate").value),
@@ -2839,20 +2861,20 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if not self._set_scene_parameters([parameter], timeout_sec=5.0):
             self.get_logger().warn(f"tomato_scene_node parameter service was not found; {name} was not updated.")
 
-    def _load_scene_harvested_tomato_ids(self) -> set[str]:
-        if not self.scene_get_param_client.wait_for_service(timeout_sec=2.0):
-            self.get_logger().warn(
-                "tomato_scene_node get_parameters service was not found; starting with an empty harvested list."
+    def _load_scene_harvested_tomato_ids(self) -> set[str] | None:
+        if not self.scene_get_param_client.wait_for_service(timeout_sec=10.0):
+            self.get_logger().error(
+                "tomato_scene_node get_parameters service was not found; refusing to reset preserved harvested state."
             )
-            return set()
+            return None
         request = GetParameters.Request()
         request.names = ["harvested_tomato_ids"]
         future = self.scene_get_param_client.call_async(request)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=5.0)
         response = future.result()
         if response is None or not response.values:
-            self.get_logger().warn("Could not read harvested_tomato_ids from tomato_scene_node.")
-            return set()
+            self.get_logger().error("Could not read harvested_tomato_ids from tomato_scene_node.")
+            return None
         values = {
             str(value)
             for value in response.values[0].string_array_value
@@ -3185,16 +3207,20 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if bool(spec["target"]):
                 base_tomato_pos = self.base_object_position.copy()
             scene_tomato_pos = base_tomato_pos + scene_translation
-            tomato_pos = self._spin_point_around_main_vine(scene_tomato_pos)
+            main_vine_spin_deg = self._individual_main_vine_spin_deg(index, row_index)
+            tomato_pos = self._spin_point_around_main_vine(scene_tomato_pos, main_vine_spin_deg)
             base_branch_start = self._branch_start_for_down_angle(
                 map_main_start,
                 map_main_end,
                 base_tomato_pos,
                 45.0,
             )
-            branch_start = self._spin_point_around_main_vine(base_branch_start + scene_translation)
+            branch_start = self._spin_point_around_main_vine(
+                base_branch_start + scene_translation,
+                main_vine_spin_deg,
+            )
             base_stem_axis = target_stem_axis(base_tomato_pos)
-            stem_axis = self._spin_vector_around_main_vine(base_stem_axis)
+            stem_axis = self._spin_vector_around_main_vine(base_stem_axis, main_vine_spin_deg)
             is_left = self._is_left_of_vine_from_robot(branch_start, tomato_pos)
             z_spin_deg = self._local_tomato_z_spin_deg(base_branch_start, base_tomato_pos)
             entries.append(
@@ -3206,6 +3232,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     "base_stem_axis": base_stem_axis,
                     "stem_axis": stem_axis,
                     "z_spin_deg": z_spin_deg,
+                    "main_vine_spin_deg": main_vine_spin_deg,
                     "side": "left" if is_left else "right",
                     "vine_row_index": row_index,
                     "vine_row_y_offset": row_y_offset,
@@ -3224,6 +3251,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         tomato_x, tomato_y, tomato_z = self._spun_tomato_frame_axes_for(
             entry.get("base_stem_axis", entry["stem_axis"]),
             float(entry["z_spin_deg"]),
+            float(entry.get("main_vine_spin_deg", self.tomato_z_spin_deg)),
         )
         transform = np.eye(4)
         transform[:3, :3] = np.column_stack((tomato_x, tomato_y, tomato_z))

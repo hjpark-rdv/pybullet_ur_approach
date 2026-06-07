@@ -21,8 +21,13 @@ Examples:
 
 Environment overrides:
   TOMATO_Z_SPIN_DEG            set to a number, or random/rand/랜덤
+  TOMATO_Z_SPIN_BASE_DEG       base whole-vine angle used when TOMATO_Z_SPIN_DEG=random, default 0
   TOMATO_Z_SPIN_RANDOM_MIN     default 0
   TOMATO_Z_SPIN_RANDOM_MAX     default 360
+  RANDOMIZE_INDIVIDUAL_STEM_SPIN
+  INDIVIDUAL_STEM_SPIN_SEED
+  INDIVIDUAL_STEM_SPIN_MIN_DEG
+  INDIVIDUAL_STEM_SPIN_MAX_DEG
   TAUGHT_TOMATO_Z_SPIN_DEG
   ROBOT_Y_OFFSET
   SCENE_Y_OFFSET
@@ -78,39 +83,41 @@ EOF
   exit 0
 fi
 
-random_tomato_z_spin_deg() {
-  local min="${TOMATO_Z_SPIN_RANDOM_MIN:-0}"
-  local max="${TOMATO_Z_SPIN_RANDOM_MAX:-360}"
+random_integer_seed() {
   local python_cmd
   python_cmd="$(command -v python3.10 || command -v python3)"
-  "${python_cmd}" - "${min}" "${max}" <<'PY'
+  "${python_cmd}" - <<'PY'
 import random
-import sys
-
-lower = float(sys.argv[1])
-upper = float(sys.argv[2])
-if upper < lower:
-    lower, upper = upper, lower
-print(f"{random.uniform(lower, upper):.3f}")
+print(random.randint(1, 2147483647))
 PY
 }
 
-resolve_tomato_z_spin_deg() {
+is_random_tomato_z_spin_request() {
   local requested="${1:-0}"
   case "${requested,,}" in
     random|rand|랜덤)
-      random_tomato_z_spin_deg
+      return 0
       ;;
     *)
-      printf '%s\n' "${requested}"
+      return 1
       ;;
   esac
 }
 
 raw_tomato_z_spin_deg="${1:-${TOMATO_Z_SPIN_DEG:-0}}"
-tomato_z_spin_deg="$(resolve_tomato_z_spin_deg "${raw_tomato_z_spin_deg}")"
-if [[ "${raw_tomato_z_spin_deg}" != "${tomato_z_spin_deg}" ]]; then
-  echo "[tomato] random tomato_z_spin_deg=${tomato_z_spin_deg}deg" >&2
+individual_stem_spin_min_deg="${INDIVIDUAL_STEM_SPIN_MIN_DEG:-${TOMATO_Z_SPIN_RANDOM_MIN:-0}}"
+individual_stem_spin_max_deg="${INDIVIDUAL_STEM_SPIN_MAX_DEG:-${TOMATO_Z_SPIN_RANDOM_MAX:-360}}"
+if is_random_tomato_z_spin_request "${raw_tomato_z_spin_deg}"; then
+  tomato_z_spin_deg="${TOMATO_Z_SPIN_BASE_DEG:-0}"
+  randomize_individual_stem_spin="${RANDOMIZE_INDIVIDUAL_STEM_SPIN:-true}"
+  individual_stem_spin_seed="${INDIVIDUAL_STEM_SPIN_SEED:-$(random_integer_seed)}"
+  echo \
+    "[tomato] randomizing each vine row around its main stem: base=${tomato_z_spin_deg}deg " \
+    "seed=${individual_stem_spin_seed} range=${individual_stem_spin_min_deg}..${individual_stem_spin_max_deg}deg" >&2
+else
+  tomato_z_spin_deg="${raw_tomato_z_spin_deg}"
+  randomize_individual_stem_spin="${RANDOMIZE_INDIVIDUAL_STEM_SPIN:-false}"
+  individual_stem_spin_seed="${INDIVIDUAL_STEM_SPIN_SEED:-0}"
 fi
 taught_tomato_z_spin_deg="${2:-${TAUGHT_TOMATO_Z_SPIN_DEG:--40}}"
 robot_y_offset="${ROBOT_Y_OFFSET:-${SCENE_Y_OFFSET:-0.0}}"
@@ -173,6 +180,10 @@ exec "${ros2_cmd}" launch tomato_moveit_teach teach.launch.py \
   use_rviz:=true \
   tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  randomize_individual_stem_spin:="${randomize_individual_stem_spin}" \
+  individual_stem_spin_seed:="${individual_stem_spin_seed}" \
+  individual_stem_spin_min_deg:="${individual_stem_spin_min_deg}" \
+  individual_stem_spin_max_deg:="${individual_stem_spin_max_deg}" \
   robot_y_offset:="${robot_y_offset}" \
   tomato_radius_scale:="${tomato_radius_scale}" \
   mobile_base_size_x:="${mobile_base_size_x}" \

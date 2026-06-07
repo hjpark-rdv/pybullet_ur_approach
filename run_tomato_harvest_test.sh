@@ -11,7 +11,7 @@ Usage:
 
 Defaults:
   side=both
-  tomato_z_spin_deg=0
+  tomato_z_spin_deg=current
   max_tomatoes=0
   continue_on_failure=true
   taught_tomato_z_spin_deg=-40
@@ -28,6 +28,7 @@ Notes:
   Keep RViz/MoveIt running once, for example with ./run_tomato_rviz.sh 0.
   This command updates the active tomato_scene_node to tomato_z_spin_deg before harvesting,
   so you can try different angles without restarting RViz.
+  Use tomato_z_spin_deg=current to preserve the active /tomato_scene_node rotation parameters.
   target_tomato_index selects the actual tomato_N_tf index and ignores side/start_rank/max_tomatoes.
   If ROBOT_Y_OFFSET is not set, the script reuses the active /mobile_base_tf_publisher
   robot_y_offset parameter when available, so set_robot_y_offset.sh carries into harvest tests.
@@ -35,8 +36,13 @@ Notes:
 Environment overrides:
   TOMATO_SIDE
   TOMATO_Z_SPIN_DEG            set to a number, or random/rand/랜덤
+  TOMATO_Z_SPIN_BASE_DEG       base whole-vine angle used when TOMATO_Z_SPIN_DEG=random, default 0
   TOMATO_Z_SPIN_RANDOM_MIN     default 0
   TOMATO_Z_SPIN_RANDOM_MAX     default 360
+  RANDOMIZE_INDIVIDUAL_STEM_SPIN
+  INDIVIDUAL_STEM_SPIN_SEED
+  INDIVIDUAL_STEM_SPIN_MIN_DEG
+  INDIVIDUAL_STEM_SPIN_MAX_DEG
   MAX_TOMATOES
   CONTINUE_ON_FAILURE
   TAUGHT_TOMATO_Z_SPIN_DEG
@@ -53,45 +59,109 @@ Environment overrides:
   HARVEST_CAMERA_HORIZONTAL_FOV_DEG
   HARVEST_CAMERA_VERTICAL_FOV_DEG
   RESET_HARVESTED_TOMATOES_ON_START
+  ALLOW_EMPTY_HARVEST_TARGETS
 EOF
   exit 0
 fi
 
 side="${1:-${TOMATO_SIDE:-both}}"
 
-random_tomato_z_spin_deg() {
-  local min="${TOMATO_Z_SPIN_RANDOM_MIN:-0}"
-  local max="${TOMATO_Z_SPIN_RANDOM_MAX:-360}"
+random_integer_seed() {
   local python_cmd
   python_cmd="$(command -v python3.10 || command -v python3)"
-  "${python_cmd}" - "${min}" "${max}" <<'PY'
+  "${python_cmd}" - <<'PY'
 import random
-import sys
-
-lower = float(sys.argv[1])
-upper = float(sys.argv[2])
-if upper < lower:
-    lower, upper = upper, lower
-print(f"{random.uniform(lower, upper):.3f}")
+print(random.randint(1, 2147483647))
 PY
 }
 
-resolve_tomato_z_spin_deg() {
+get_scene_param_number() {
+  local name="$1"
+  local fallback="$2"
+  local value
+  value="$(
+    "${ros2_cmd}" param get /tomato_scene_node "${name}" 2>/dev/null \
+      | awk '
+          /Double value is:/ {print $4; found=1}
+          /Integer value is:/ {print $4; found=1}
+          END {if (!found) exit 1}
+        ' \
+      || true
+  )"
+  printf '%s\n' "${value:-${fallback}}"
+}
+
+get_scene_param_bool() {
+  local name="$1"
+  local fallback="$2"
+  local value
+  value="$(
+    "${ros2_cmd}" param get /tomato_scene_node "${name}" 2>/dev/null \
+      | awk '
+          /Boolean value is:/ {print tolower($4); found=1}
+          END {if (!found) exit 1}
+        ' \
+      || true
+  )"
+  printf '%s\n' "${value:-${fallback}}"
+}
+
+is_random_tomato_z_spin_request() {
   local requested="${1:-0}"
   case "${requested,,}" in
     random|rand|랜덤)
-      random_tomato_z_spin_deg
+      return 0
       ;;
     *)
-      printf '%s\n' "${requested}"
+      return 1
       ;;
   esac
 }
 
-raw_tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-0}}"
-tomato_z_spin_deg="$(resolve_tomato_z_spin_deg "${raw_tomato_z_spin_deg}")"
-if [[ "${raw_tomato_z_spin_deg}" != "${tomato_z_spin_deg}" ]]; then
-  echo "[tomato] random tomato_z_spin_deg=${tomato_z_spin_deg}deg" >&2
+is_current_tomato_z_spin_request() {
+  local requested="${1:-0}"
+  case "${requested,,}" in
+    current|preserve|scene|keep)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+raw_tomato_z_spin_deg="${2:-${TOMATO_Z_SPIN_DEG:-current}}"
+individual_stem_spin_min_deg="${INDIVIDUAL_STEM_SPIN_MIN_DEG:-${TOMATO_Z_SPIN_RANDOM_MIN:-0}}"
+individual_stem_spin_max_deg="${INDIVIDUAL_STEM_SPIN_MAX_DEG:-${TOMATO_Z_SPIN_RANDOM_MAX:-360}}"
+if is_current_tomato_z_spin_request "${raw_tomato_z_spin_deg}"; then
+  tomato_z_spin_deg="$(get_scene_param_number tomato_z_spin_deg 0)"
+  randomize_individual_stem_spin="$(
+    get_scene_param_bool randomize_individual_stem_spin "${RANDOMIZE_INDIVIDUAL_STEM_SPIN:-false}"
+  )"
+  individual_stem_spin_seed="$(
+    get_scene_param_number individual_stem_spin_seed "${INDIVIDUAL_STEM_SPIN_SEED:-0}"
+  )"
+  individual_stem_spin_min_deg="$(
+    get_scene_param_number individual_stem_spin_min_deg "${individual_stem_spin_min_deg}"
+  )"
+  individual_stem_spin_max_deg="$(
+    get_scene_param_number individual_stem_spin_max_deg "${individual_stem_spin_max_deg}"
+  )"
+  echo \
+    "[tomato] preserving active scene rotation: tomato_z_spin_deg=${tomato_z_spin_deg}deg " \
+    "individual_stem_spin=${randomize_individual_stem_spin} " \
+    "seed=${individual_stem_spin_seed} range=${individual_stem_spin_min_deg}..${individual_stem_spin_max_deg}deg" >&2
+elif is_random_tomato_z_spin_request "${raw_tomato_z_spin_deg}"; then
+  tomato_z_spin_deg="${TOMATO_Z_SPIN_BASE_DEG:-0}"
+  randomize_individual_stem_spin="${RANDOMIZE_INDIVIDUAL_STEM_SPIN:-true}"
+  individual_stem_spin_seed="${INDIVIDUAL_STEM_SPIN_SEED:-$(random_integer_seed)}"
+  echo \
+    "[tomato] randomizing each vine row around its main stem: base=${tomato_z_spin_deg}deg " \
+    "seed=${individual_stem_spin_seed} range=${individual_stem_spin_min_deg}..${individual_stem_spin_max_deg}deg" >&2
+else
+  tomato_z_spin_deg="${raw_tomato_z_spin_deg}"
+  randomize_individual_stem_spin="${RANDOMIZE_INDIVIDUAL_STEM_SPIN:-false}"
+  individual_stem_spin_seed="${INDIVIDUAL_STEM_SPIN_SEED:-0}"
 fi
 max_tomatoes="${3:-${MAX_TOMATOES:-0}}"
 continue_on_failure="${4:-${CONTINUE_ON_FAILURE:-true}}"
@@ -119,6 +189,7 @@ harvest_camera_visible_only="${HARVEST_CAMERA_VISIBLE_ONLY:-false}"
 harvest_camera_horizontal_fov_deg="${HARVEST_CAMERA_HORIZONTAL_FOV_DEG:-87.0}"
 harvest_camera_vertical_fov_deg="${HARVEST_CAMERA_VERTICAL_FOV_DEG:-58.0}"
 reset_harvested_tomatoes_on_start="${RESET_HARVESTED_TOMATOES_ON_START:-false}"
+allow_empty_harvest_targets="${ALLOW_EMPTY_HARVEST_TARGETS:-false}"
 
 shift $(( $# >= 1 ? 1 : 0 ))
 shift $(( $# >= 1 ? 1 : 0 ))
@@ -131,6 +202,10 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p side:="${side}" \
   -p tomato_z_spin_deg:="${tomato_z_spin_deg}" \
   -p taught_tomato_z_spin_deg:="${taught_tomato_z_spin_deg}" \
+  -p randomize_individual_stem_spin:="${randomize_individual_stem_spin}" \
+  -p individual_stem_spin_seed:="${individual_stem_spin_seed}" \
+  -p individual_stem_spin_min_deg:="${individual_stem_spin_min_deg}" \
+  -p individual_stem_spin_max_deg:="${individual_stem_spin_max_deg}" \
   -p robot_y_offset:="${robot_y_offset}" \
   -p tomato_radius_scale:="${tomato_radius_scale}" \
   -p gripper_opening:="${gripper_opening}" \
@@ -143,6 +218,7 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p harvest_camera_horizontal_fov_deg:="${harvest_camera_horizontal_fov_deg}" \
   -p harvest_camera_vertical_fov_deg:="${harvest_camera_vertical_fov_deg}" \
   -p reset_harvested_tomatoes_on_start:="${reset_harvested_tomatoes_on_start}" \
+  -p allow_empty_harvest_targets:="${allow_empty_harvest_targets}" \
   -p max_tomatoes:="${max_tomatoes}" \
   -p include_target_tomato:=true \
   -p continue_on_failure:="${continue_on_failure}" \
