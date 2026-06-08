@@ -74,6 +74,8 @@ USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
 RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
 HARVEST_CAMERA_VISIBLE_ONLY="${HARVEST_CAMERA_VISIBLE_ONLY:-true}"
 TOMATO_Z_SPIN_DEG="${TOMATO_Z_SPIN_DEG:-current}"
+PREPLAN_VISIBLE_HARVEST_TRAJECTORIES="${PREPLAN_VISIBLE_HARVEST_TRAJECTORIES:-false}"
+PREPLAN_EXECUTE_PARTIAL_SUCCESS="${PREPLAN_EXECUTE_PARTIAL_SUCCESS:-true}"
 
 ./run_tomato_harvest_fast.sh both "$TOMATO_Z_SPIN_DEG" 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
@@ -89,6 +91,8 @@ TOMATO_Z_SPIN_DEG="${TOMATO_Z_SPIN_DEG:-current}"
   -p cartesian_slow_b_to_c:=false \
   -p cartesian_b_to_c_step_duration_sec:=0.30 \
   -p harvest_camera_visible_only:=$HARVEST_CAMERA_VISIBLE_ONLY \
+  -p preplan_visible_harvest_trajectories:=$PREPLAN_VISIBLE_HARVEST_TRAJECTORIES \
+  -p preplan_execute_partial_success:=$PREPLAN_EXECUTE_PARTIAL_SUCCESS \
   -p use_excellent_trajectory_early_exit:=false \
   -p use_gripper_spin_search:=$USE_GRIPPER_SPIN_SEARCH \
   -p right_gripper_spin_deg:=0.0 \

@@ -58,6 +58,8 @@ Environment overrides:
   HARVEST_CAMERA_VISIBLE_ONLY
   HARVEST_CAMERA_HORIZONTAL_FOV_DEG
   HARVEST_CAMERA_VERTICAL_FOV_DEG
+  PREPLAN_VISIBLE_HARVEST_TRAJECTORIES
+  PREPLAN_EXECUTE_PARTIAL_SUCCESS
   RESET_HARVESTED_TOMATOES_ON_START
   ALLOW_EMPTY_HARVEST_TARGETS
 EOF
@@ -188,6 +190,8 @@ vine_row_spacing_y="${VINE_ROW_SPACING_Y:-0.5}"
 harvest_camera_visible_only="${HARVEST_CAMERA_VISIBLE_ONLY:-false}"
 harvest_camera_horizontal_fov_deg="${HARVEST_CAMERA_HORIZONTAL_FOV_DEG:-87.0}"
 harvest_camera_vertical_fov_deg="${HARVEST_CAMERA_VERTICAL_FOV_DEG:-58.0}"
+preplan_visible_harvest_trajectories="${PREPLAN_VISIBLE_HARVEST_TRAJECTORIES:-false}"
+preplan_execute_partial_success="${PREPLAN_EXECUTE_PARTIAL_SUCCESS:-true}"
 reset_harvested_tomatoes_on_start="${RESET_HARVESTED_TOMATOES_ON_START:-false}"
 allow_empty_harvest_targets="${ALLOW_EMPTY_HARVEST_TARGETS:-false}"
 
@@ -217,6 +221,8 @@ exec "${ros2_cmd}" run tomato_moveit_teach moveit_harvest_sequence --ros-args \
   -p harvest_camera_visible_only:="${harvest_camera_visible_only}" \
   -p harvest_camera_horizontal_fov_deg:="${harvest_camera_horizontal_fov_deg}" \
   -p harvest_camera_vertical_fov_deg:="${harvest_camera_vertical_fov_deg}" \
+  -p preplan_visible_harvest_trajectories:="${preplan_visible_harvest_trajectories}" \
+  -p preplan_execute_partial_success:="${preplan_execute_partial_success}" \
   -p reset_harvested_tomatoes_on_start:="${reset_harvested_tomatoes_on_start}" \
   -p allow_empty_harvest_targets:="${allow_empty_harvest_targets}" \
   -p max_tomatoes:="${max_tomatoes}" \

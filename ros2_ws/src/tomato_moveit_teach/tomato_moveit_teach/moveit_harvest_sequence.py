@@ -79,6 +79,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("continue_on_failure", True)
         self.declare_parameter("allow_empty_harvest_targets", False)
         self.declare_parameter("plan_candidates_only", False)
+        self.declare_parameter("preplan_visible_harvest_trajectories", False)
+        self.declare_parameter("preplan_reset_gripper_spin_before_each_target", True)
+        self.declare_parameter("preplan_execute_partial_success", True)
         self.declare_parameter("stop_after_grasp_pose", False)
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
         self.declare_parameter("post_grasp_orientation_tolerance_deg", 2.0)
@@ -235,6 +238,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(self.get_parameter("home_gripper_spin_deg").value)
         )
         self.last_grasp_record: dict[str, object] | None = None
+        self._preplan_collect_selected_record = False
+        self._preplan_last_selected_record: dict[str, object] | None = None
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
         self.cartesian_path_client = self.create_client(GetCartesianPath, "compute_cartesian_path")
@@ -571,6 +576,17 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         use_right_rule_grasp = bool(self.get_parameter("use_right_rule_grasp_pose").value)
         relative_transform = None if (use_side_spin_rule_grasp or use_right_rule_grasp) else self._relative_grasp_transform()
         continue_on_failure = bool(self.get_parameter("continue_on_failure").value)
+        if (
+            bool(self.get_parameter("preplan_visible_harvest_trajectories").value)
+            and not bool(self.get_parameter("plan_candidates_only").value)
+        ):
+            return self._preplan_then_execute_harvest_sequence(
+                entries,
+                relative_transform,
+                use_side_spin_rule_grasp,
+                use_right_rule_grasp,
+                continue_on_failure,
+            )
         results = []
 
         for rank, entry in enumerate(entries, start=1):
@@ -652,6 +668,229 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(f"Harvest sequence summary: {summary}")
         self.get_logger().info(f"Harvested count: {success_count}/{len(entries)}")
         return bool(results) and success_count == len(entries)
+
+    def _preplan_then_execute_harvest_sequence(
+        self,
+        entries: list[dict[str, object]],
+        relative_transform: np.ndarray | None,
+        use_side_spin_rule_grasp: bool,
+        use_right_rule_grasp: bool,
+        continue_on_failure: bool,
+    ) -> bool:
+        self.get_logger().info(
+            "Preplan-visible mode enabled: planning all selected/camera-visible grasp trajectories first, "
+            "then executing the valid plans continuously."
+        )
+        if self._cartesian_stop_at_c_pre_enabled():
+            self.get_logger().warn(
+                "preplan_visible_harvest_trajectories is enabled together with cartesian_stop_at_c_pre; "
+                "execution will stop at C_pre for the first executed target."
+            )
+        if bool(self.get_parameter("stop_after_grasp_pose").value):
+            self.get_logger().warn(
+                "preplan_visible_harvest_trajectories is enabled together with stop_after_grasp_pose; "
+                "execution will stop at the first reached grasp pose."
+            )
+
+        planned_records: list[dict[str, object]] = []
+        plan_results: list[tuple[dict[str, object], bool]] = []
+        reset_spin_before_plan = bool(self.get_parameter("preplan_reset_gripper_spin_before_each_target").value)
+        home_gripper_spin_deg = self._clamp_gripper_spin_deg(
+            float(self.get_parameter("home_gripper_spin_deg").value)
+        )
+
+        for rank, entry in enumerate(entries, start=1):
+            object_id = self._entry_collision_id(entry)
+            use_rule_grasp = use_side_spin_rule_grasp or (
+                use_right_rule_grasp and str(entry["side"]) == "right"
+            )
+            self.get_logger().info(
+                f"Preplanning target rank={rank}/{len(entries)} side={entry['side']} "
+                f"index={entry['index']} object_id={object_id} "
+                f"vine_row_y={float(entry.get('vine_row_y_offset', 0.0)):.3f}"
+            )
+            if reset_spin_before_plan:
+                self._set_runtime_gripper_spin_deg(home_gripper_spin_deg, log=False)
+            record = self._preplan_grasp_record_for_entry(
+                entry,
+                object_id,
+                use_rule_grasp,
+                relative_transform,
+            )
+            success = record is not None
+            plan_results.append((entry, success))
+            if success:
+                record["preplanned_rank"] = rank
+                record["preplanned_object_id"] = object_id
+                planned_records.append(record)
+                metrics = record.get("trajectory_metrics", {})
+                duration = (
+                    float(metrics.get("trajectory_duration_sec", 0.0))
+                    if isinstance(metrics, dict)
+                    else 0.0
+                )
+                self.get_logger().info(
+                    f"Preplanned OK rank={rank}/{len(entries)} object_id={object_id} "
+                    f"duration={duration:.3f}s"
+                )
+            else:
+                self._sync_scene_tomato_lists(self.harvested_tomato_ids)
+                self.get_logger().error(
+                    f"Preplanning failed for rank={rank}/{len(entries)} object_id={object_id}."
+                )
+                if not continue_on_failure:
+                    break
+
+        failed_plan_count = sum(1 for _, success in plan_results if not success)
+        if not planned_records:
+            self.get_logger().error("Preplan-visible mode found no executable grasp trajectory.")
+            return False
+        if failed_plan_count and not bool(self.get_parameter("preplan_execute_partial_success").value):
+            self.get_logger().error(
+                f"Preplan-visible mode found {failed_plan_count} failed target(s); "
+                "preplan_execute_partial_success is false, so execution is cancelled."
+            )
+            return False
+
+        self.get_logger().info(
+            f"Preplan-visible mode planning complete: valid={len(planned_records)}/{len(entries)} "
+            f"failed={failed_plan_count}. Executing preplanned trajectories now."
+        )
+        if (
+            bool(self.get_parameter("return_home_on_start").value)
+            or bool(self.get_parameter("return_home_before_each_target").value)
+            or reset_spin_before_plan
+        ):
+            if not self._move_to_home_pose("before_preplanned_execution"):
+                return False
+
+        execution_results: list[tuple[dict[str, object], bool]] = []
+        for execution_rank, record in enumerate(planned_records, start=1):
+            entry = record["entry"]
+            object_id = str(record.get("preplanned_object_id", self._entry_collision_id(entry)))
+            if bool(self.get_parameter("return_home_before_each_target").value) and execution_rank > 1:
+                if not self._move_to_home_pose(f"before_preplanned_target_{object_id}"):
+                    self.get_logger().error(f"Could not move home before executing preplanned {object_id}.")
+                    execution_results.append((entry, False))
+                    if not continue_on_failure:
+                        break
+                    continue
+
+            self.get_logger().info(
+                f"Executing preplanned target {execution_rank}/{len(planned_records)} "
+                f"object_id={object_id} side={entry['side']} index={entry['index']}"
+            )
+            self._prepare_tomato_for_grasp(object_id)
+            success = self._execute_selected_grasp_record(record)
+            reached_grasp = success
+            if success:
+                if bool(self.get_parameter("stop_after_grasp_pose").value):
+                    self.get_logger().info(
+                        f"Stopped at grasp pose for preplanned {object_id}; remaining preplanned targets are skipped."
+                    )
+                    execution_results.append((entry, success))
+                    break
+                if self._cartesian_stop_at_c_pre_enabled():
+                    self.get_logger().info(
+                        f"Stopped at Cartesian C_pre for preplanned {object_id}; remaining preplanned targets are skipped."
+                    )
+                    execution_results.append((entry, success))
+                    break
+                success = self._complete_grasp_by_returning_home_then_harvest(object_id)
+
+            execution_results.append((entry, success))
+            if success:
+                self.get_logger().info(f"Completed preplanned grasp -> home -> harvest for {object_id}.")
+            else:
+                self._sync_scene_tomato_lists(self.harvested_tomato_ids)
+                self.get_logger().error(f"Preplanned harvest failed for {object_id}.")
+                if reached_grasp:
+                    self.get_logger().error(
+                        "Stopping remaining preplanned targets because the robot reached a grasp pose "
+                        "but could not return home cleanly."
+                    )
+                    break
+                if not continue_on_failure:
+                    break
+
+        success_count = sum(1 for _, success in execution_results if success)
+        plan_summary = ", ".join(
+            f"{entry['side']}#idx{entry['index']}={'PLAN_OK' if success else 'PLAN_FAIL'}"
+            for entry, success in plan_results
+        )
+        execution_summary = ", ".join(
+            f"{entry['side']}#idx{entry['index']}={'OK' if success else 'FAIL'}"
+            for entry, success in execution_results
+        )
+        self.get_logger().info(f"Preplan-visible planning summary: {plan_summary}")
+        self.get_logger().info(f"Preplan-visible execution summary: {execution_summary}")
+        self.get_logger().info(f"Preplanned harvested count: {success_count}/{len(entries)}")
+        if (
+            bool(self.get_parameter("stop_after_grasp_pose").value)
+            or self._cartesian_stop_at_c_pre_enabled()
+        ):
+            return bool(execution_results) and success_count > 0
+
+        if bool(self.get_parameter("preplan_execute_partial_success").value):
+            return bool(execution_results) and success_count == len(planned_records)
+        return bool(execution_results) and success_count == len(entries)
+
+    def _preplan_grasp_record_for_entry(
+        self,
+        entry: dict[str, object],
+        object_id: str,
+        use_rule_grasp: bool,
+        relative_transform: np.ndarray | None,
+    ) -> dict[str, object] | None:
+        self._prepare_tomato_for_grasp(object_id)
+        if use_rule_grasp:
+            previous_collect = self._preplan_collect_selected_record
+            previous_record = self._preplan_last_selected_record
+            self._preplan_collect_selected_record = True
+            self._preplan_last_selected_record = None
+            try:
+                if not self._try_side_spin_rule_grasp(entry):
+                    return None
+                record = self._preplan_last_selected_record
+            finally:
+                self._preplan_collect_selected_record = previous_collect
+                self._preplan_last_selected_record = previous_record
+            return record
+
+        if relative_transform is None:
+            relative_transform = self._relative_grasp_transform()
+        base_to_grasp = self._base_to_tomato_transform(entry) @ relative_transform
+        target_pose = self._plan_pose_from_grasp(base_to_grasp[:3, 3], base_to_grasp[:3, :3])
+        plan_result = self._move_group_to_pose(target_pose, plan_only=True)
+        if not bool(plan_result["success"]):
+            return None
+        trajectory_metrics = self._trajectory_naturalness_metrics(
+            plan_result["trajectory"],
+            float(plan_result["planning_time"]),
+        )
+        rejection_reasons = self._trajectory_naturalness_rejection_reasons(trajectory_metrics)
+        if rejection_reasons:
+            self.get_logger().warn(
+                "Skipping preplanned taught trajectory because " + "; ".join(rejection_reasons)
+            )
+            return None
+        return {
+            "entry": entry,
+            "candidate": {},
+            "target_pose": target_pose,
+            "planning_pose": target_pose,
+            "gripper_spin_deg": self.current_gripper_spin_deg,
+            "requested_gripper_spin_deg": self.current_gripper_spin_deg,
+            "planner_selects_gripper_spin": False,
+            "cartesian_pregrasp_planned": False,
+            "cartesian_full_path_planned": False,
+            "gripper_x_sign": 0.0,
+            "plan_retry": 1,
+            "plan_retry_count": 1,
+            "plan_result": plan_result,
+            "trajectory_metrics": trajectory_metrics,
+            "grasp_precision_score": 0.0,
+        }
 
     def _complete_grasp_by_returning_home_then_harvest(self, object_id: str) -> bool:
         self.get_logger().info(
@@ -1021,6 +1260,13 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         return (precision_score, score, duration)
 
     def _finish_selected_grasp_record(self, record: dict[str, object]) -> bool:
+        if bool(getattr(self, "_preplan_collect_selected_record", False)):
+            self._preplan_last_selected_record = record
+            self.last_grasp_record = record
+            self.get_logger().info(
+                "Preplan collection mode is enabled; selected trajectory was recorded but not executed."
+            )
+            return True
         if bool(self.get_parameter("plan_candidates_only").value):
             self.last_grasp_record = record
             self.get_logger().info(
