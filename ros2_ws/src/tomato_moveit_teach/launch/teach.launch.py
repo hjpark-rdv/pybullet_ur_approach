@@ -1,6 +1,8 @@
 import math
+import io
 from pathlib import Path
 
+import xacro
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -16,6 +18,7 @@ def load_yaml(path: Path) -> dict:
 
 
 def load_robot_description(
+    package_share: Path,
     repo_root: Path,
     mobile_base_size_x: float,
     mobile_base_size_y: float,
@@ -48,26 +51,22 @@ def load_robot_description(
         mobile_base_size_z,
         mobile_base_center_z,
     )
-    if camera_enabled:
-        urdf = append_tool_camera(
-            urdf,
-            camera_offset_z,
-            camera_size_x,
-            camera_size_y,
-            camera_size_z,
-        )
-    return append_tool_gripper(
+    return append_tool_with_camera_xacro(
         urdf,
+        package_share,
+        camera_enabled,
+        camera_offset_z,
+        camera_size_x,
+        camera_size_y,
+        camera_size_z,
         tool_length,
         tool_radius,
         tool_tilt_x_deg,
-        tool_tilt_y_deg,
         tool_bend_straight_ratio,
         tool_gripper_under_offset_ratio,
         gripper_opening,
         gripper_x_roll_deg,
         gripper_spin_zero_offset_rad,
-        gripper_z_rot_rad,
     )
 
 
@@ -106,306 +105,51 @@ def append_mobile_base(
     return urdf.replace("</robot>", f"{mobile_base_xml}\n</robot>")
 
 
-def append_tool_camera(
+def append_tool_with_camera_xacro(
     urdf: str,
-    offset_z: float,
-    size_x: float,
-    size_y: float,
-    size_z: float,
-) -> str:
-    lens_size_x = max(float(size_x) * 0.08, 0.003)
-    lens_size_y = max(float(size_y) * 0.50, 0.006)
-    lens_size_z = max(float(size_z) * 0.50, 0.006)
-    lens_origin_x = float(size_x) * 0.5 + lens_size_x * 0.5
-    camera_xml = f"""
-  <material name="tool_camera_body">
-    <color rgba="0.08 0.10 0.12 1.0"/>
-  </material>
-  <material name="tool_camera_lens">
-    <color rgba="0.02 0.02 0.025 1.0"/>
-  </material>
-  <link name="tool_camera_link">
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
-      </geometry>
-      <material name="tool_camera_body"/>
-    </visual>
-    <visual>
-      <origin xyz="{lens_origin_x:.6f} 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{lens_size_x:.6f} {lens_size_y:.6f} {lens_size_z:.6f}"/>
-      </geometry>
-      <material name="tool_camera_lens"/>
-    </visual>
-    <collision>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{float(size_x):.6f} {float(size_y):.6f} {float(size_z):.6f}"/>
-      </geometry>
-    </collision>
-  </link>
-  <joint name="tool0_to_tool_camera" type="fixed">
-    <parent link="tool0"/>
-    <child link="tool_camera_link"/>
-    <origin xyz="0 0 {float(offset_z):.6f}" rpy="0 0 0"/>
-  </joint>
-  <link name="tool_camera_depth_optical_frame"/>
-  <joint name="tool_camera_to_depth_optical_frame" type="fixed">
-    <parent link="tool_camera_link"/>
-    <child link="tool_camera_depth_optical_frame"/>
-    <origin xyz="{float(size_x) * 0.5:.6f} 0 0" rpy="-1.570796326795 0 -1.570796326795"/>
-  </joint>
-  <link name="tool_camera_color_optical_frame"/>
-  <joint name="tool_camera_to_color_optical_frame" type="fixed">
-    <parent link="tool_camera_link"/>
-    <child link="tool_camera_color_optical_frame"/>
-    <origin xyz="{float(size_x) * 0.5:.6f} 0 0" rpy="-1.570796326795 0 -1.570796326795"/>
-  </joint>
-"""
-    return urdf.replace("</robot>", f"{camera_xml}\n</robot>")
-
-
-def append_tool_gripper(
-    urdf: str,
+    package_share: Path,
+    camera_enabled: bool,
+    camera_offset_z: float,
+    camera_size_x: float,
+    camera_size_y: float,
+    camera_size_z: float,
     tool_length: float,
     tool_radius: float,
     tool_tilt_x_deg: float,
-    tool_tilt_y_deg: float,
     tool_bend_straight_ratio: float,
     tool_gripper_under_offset_ratio: float,
     gripper_opening: float,
     gripper_x_roll_deg: float,
     gripper_spin_zero_offset_rad: float,
-    gripper_z_rot_rad: float,
 ) -> str:
-    finger_len = 0.075 * 0.70
-    opening = float(gripper_opening)
-    finger_thickness = 0.007
-    palm_depth = 0.012
-    grasp_z = palm_depth + finger_len * 0.62
-    tool_tilt_x_rad = float(tool_tilt_x_deg) * 3.141592653589793 / 180.0
-    tool_tilt_y_rad = float(tool_tilt_y_deg) * 3.141592653589793 / 180.0
-    gripper_x_roll_rad = float(gripper_x_roll_deg) * 3.141592653589793 / 180.0
-    motor_box_narrow = float(tool_radius) * 4.2
-    motor_box_long = float(tool_radius) * 11.7
-    motor_box_z = float(tool_radius) * 8.0
-    bend_motor_y = max(motor_box_long - 0.01, 0.001)
-    straight_ratio = min(max(float(tool_bend_straight_ratio), 0.0), 0.95)
-    straight_len = float(tool_length) * straight_ratio
-    slanted_len = max(float(tool_length) - straight_len, 0.0)
-    tool_box_thickness = float(tool_radius) * 5.0
-    straight_tool_box_thickness = tool_box_thickness * 1.5
-    under_offset = tool_box_thickness * float(tool_gripper_under_offset_ratio)
-    slanted_center_x = slanted_len * 0.5
-    bend_motor_z = -tool_box_thickness * 0.5
+    xacro_path = package_share / "urdf" / "tomato_tool_with_camera.urdf.xacro"
+    if not xacro_path.exists():
+        raise FileNotFoundError(f"Tool/camera xacro file does not exist: {xacro_path}")
 
-    straight_rod_shapes = ""
-    if straight_len > 1e-6:
-        straight_rod_shapes += f"""
-    <visual>
-      <origin xyz="{straight_len * 0.5:.6f} 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{straight_len:.6f} {straight_tool_box_thickness:.6f} {straight_tool_box_thickness:.6f}"/>
-      </geometry>
-      <material name="tool_yellow"/>
-    </visual>
-    <collision>
-      <origin xyz="{straight_len * 0.5:.6f} 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{straight_len:.6f} {straight_tool_box_thickness:.6f} {straight_tool_box_thickness:.6f}"/>
-      </geometry>
-    </collision>"""
-    slanted_rod_shapes = ""
-    if slanted_len > 1e-6:
-        slanted_rod_shapes += f"""
-    <visual>
-      <origin xyz="{slanted_center_x:.6f} 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
-      </geometry>
-      <material name="tool_yellow"/>
-    </visual>
-    <collision>
-      <origin xyz="{slanted_center_x:.6f} 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{slanted_len:.6f} {tool_box_thickness:.6f} {tool_box_thickness:.6f}"/>
-      </geometry>
-    </collision>"""
-    bend_motor_xml = ""
-    if straight_len > 1e-6 and slanted_len > 1e-6:
-        bend_motor_xml = f"""
-  <link name="tool_bend_motor_link">
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="{motor_box_narrow:.6f} {bend_motor_y:.6f} {motor_box_z:.6f}"/>
-      </geometry>
-      <material name="bend_motor_gray">
-        <color rgba="0.45 0.45 0.45 1.0"/>
-      </material>
-    </visual>
-  </link>
-  <joint name="tool0_to_tool_bend_motor" type="fixed">
-    <parent link="tool0"/>
-    <child link="tool_bend_motor_link"/>
-    <origin xyz="{straight_len:.6f} 0 {bend_motor_z:.6f}" rpy="0 0 0"/>
-  </joint>
+    if "xmlns:xacro" not in urdf:
+        urdf = urdf.replace("<robot ", '<robot xmlns:xacro="http://www.ros.org/wiki/xacro" ', 1)
+
+    tool_xacro_xml = f"""
+  <xacro:include filename="{xacro_path}"/>
+  <xacro:tomato_tool_with_camera
+    enable_tool_camera="{str(bool(camera_enabled)).lower()}"
+    tool_camera_offset_z="{float(camera_offset_z):.12f}"
+    tool_camera_size_x="{float(camera_size_x):.12f}"
+    tool_camera_size_y="{float(camera_size_y):.12f}"
+    tool_camera_size_z="{float(camera_size_z):.12f}"
+    tool_length="{float(tool_length):.12f}"
+    tool_radius="{float(tool_radius):.12f}"
+    tool_tilt_x_deg="{float(tool_tilt_x_deg):.12f}"
+    tool_bend_straight_ratio="{float(tool_bend_straight_ratio):.12f}"
+    tool_gripper_under_offset_ratio="{float(tool_gripper_under_offset_ratio):.12f}"
+    gripper_opening="{float(gripper_opening):.12f}"
+    gripper_x_roll_deg="{float(gripper_x_roll_deg):.12f}"
+    gripper_spin_zero_offset_rad="{float(gripper_spin_zero_offset_rad):.12f}"/>
 """
-
-    tool_xml = f"""
-  <material name="tool_yellow">
-    <color rgba="0.95 0.86 0.18 1.0"/>
-  </material>
-  <material name="gripper_dark">
-    <color rgba="0.24 0.26 0.28 1.0"/>
-  </material>
-  <material name="gripper_blue">
-    <color rgba="0.0 0.35 1.0 1.0"/>
-  </material>
-  <material name="gripper_orange">
-    <color rgba="1.0 0.45 0.0 1.0"/>
-  </material>
-  <material name="gripper_blue_tip">
-    <color rgba="0.0 0.75 1.0 1.0"/>
-  </material>
-  <material name="gripper_orange_tip">
-    <color rgba="1.0 0.80 0.0 1.0"/>
-  </material>
-  <material name="gripper_motor">
-    <color rgba="0.12 0.16 0.20 1.0"/>
-  </material>
-  <material name="bend_motor_gray">
-    <color rgba="0.45 0.45 0.45 1.0"/>
-  </material>
-
-  <link name="tool_rod_link">
-{straight_rod_shapes}
-  </link>
-  <joint name="tool0_to_tool_rod" type="fixed">
-    <parent link="tool0"/>
-    <child link="tool_rod_link"/>
-    <origin xyz="0 0 0" rpy="0 0 0"/>
-  </joint>
-{bend_motor_xml}
-
-  <link name="tool_bent_rod_link">
-{slanted_rod_shapes}
-  </link>
-  <joint name="tool_bend_joint" type="revolute">
-    <parent link="tool_rod_link"/>
-    <child link="tool_bent_rod_link"/>
-    <origin xyz="{straight_len:.6f} 0 0" rpy="{tool_tilt_x_rad:.12f} 0 0"/>
-    <axis xyz="0 1 0"/>
-    <limit lower="-0.78539816339" upper="0.78539816339" effort="4.0" velocity="1.57079632679"/>
-  </joint>
-
-  <link name="tool_tip_link"/>
-  <joint name="tool_bent_rod_to_tool_tip" type="fixed">
-    <parent link="tool_bent_rod_link"/>
-    <child link="tool_tip_link"/>
-    <origin xyz="{slanted_len:.6f} 0 {under_offset:.6f}" rpy="0 0 0"/>
-  </joint>
-
-  <link name="tool_gripper_spin_link">
-    <visual>
-      <origin xyz="0 0 {-motor_box_z * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{motor_box_long:.6f} {motor_box_narrow:.6f} {motor_box_z:.6f}"/>
-      </geometry>
-      <material name="gripper_motor"/>
-    </visual>
-  </link>
-  <joint name="tool_gripper_z_joint" type="revolute">
-    <parent link="tool_tip_link"/>
-    <child link="tool_gripper_spin_link"/>
-    <origin xyz="0 0 0" rpy="0 0 {gripper_spin_zero_offset_rad:.12f}"/>
-    <axis xyz="0 0 1"/>
-    <limit lower="-3.14159265359" upper="3.14159265359" effort="1.0" velocity="3.14159265359"/>
-  </joint>
-
-  <link name="tool_gripper_link">
-    <visual>
-      <origin xyz="0 0 {palm_depth * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{opening * 1.24:.6f} 0.028000 {palm_depth:.6f}"/>
-      </geometry>
-      <material name="gripper_dark"/>
-    </visual>
-    <collision>
-      <origin xyz="0 0 {palm_depth * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{opening * 1.24:.6f} 0.028000 {palm_depth:.6f}"/>
-      </geometry>
-    </collision>
-    <visual>
-      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
-      </geometry>
-      <material name="gripper_blue"/>
-    </visual>
-    <collision>
-      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
-      </geometry>
-    </collision>
-    <visual>
-      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
-      </geometry>
-      <material name="gripper_orange"/>
-    </visual>
-    <collision>
-      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len * 0.5:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness:.6f} 0.012000 {finger_len:.6f}"/>
-      </geometry>
-    </collision>
-    <visual>
-      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
-      </geometry>
-      <material name="gripper_blue_tip"/>
-    </visual>
-    <collision>
-      <origin xyz="{-opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
-      </geometry>
-    </collision>
-    <visual>
-      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
-      </geometry>
-      <material name="gripper_orange_tip"/>
-    </visual>
-    <collision>
-      <origin xyz="{opening * 0.5:.6f} 0 {palm_depth + finger_len:.6f}" rpy="0 0 0"/>
-      <geometry>
-        <box size="{finger_thickness * 1.6:.6f} 0.014000 0.010000"/>
-      </geometry>
-    </collision>
-  </link>
-  <joint name="tool_gripper_spin_to_tool_gripper" type="fixed">
-    <parent link="tool_gripper_spin_link"/>
-    <child link="tool_gripper_link"/>
-    <origin xyz="0 0 0" rpy="{gripper_x_roll_rad:.12f} 0 0"/>
-  </joint>
-
-  <link name="grasp_tf"/>
-  <joint name="tool_gripper_to_grasp_tf" type="fixed">
-    <parent link="tool_gripper_link"/>
-    <child link="grasp_tf"/>
-    <origin xyz="0 0 {grasp_z:.6f}" rpy="0 0 0"/>
-  </joint>
-"""
-    return urdf.replace("</robot>", f"{tool_xml}\n</robot>")
+    xacro_urdf = urdf.replace("</robot>", f"{tool_xacro_xml}\n</robot>")
+    doc = xacro.parse(io.StringIO(xacro_urdf))
+    xacro.process_doc(doc)
+    return doc.toxml()
 
 
 def launch_setup(context, *args, **kwargs):
@@ -572,6 +316,7 @@ def launch_setup(context, *args, **kwargs):
 
     robot_description = {
         "robot_description": load_robot_description(
+            package_share,
             repo_root,
             mobile_base_size_x,
             mobile_base_size_y,

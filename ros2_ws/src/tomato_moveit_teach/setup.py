@@ -13,6 +13,7 @@ setup(
         (f"share/{package_name}/config", glob("config/*.srdf") + glob("config/*.yaml")),
         (f"share/{package_name}/launch", glob("launch/*.py")),
         (f"share/{package_name}/rviz", glob("rviz/*.rviz")),
+        (f"share/{package_name}/urdf", glob("urdf/*.xacro")),
     ],
     install_requires=["setuptools"],
     scripts=[
