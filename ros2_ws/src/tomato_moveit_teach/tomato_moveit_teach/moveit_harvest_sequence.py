@@ -134,6 +134,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("cartesian_top_view_diagonal_lane_extra", 0.05)
         self.declare_parameter("cartesian_top_view_lane_sign", 1.0)
         self.declare_parameter("cartesian_top_view_a_fraction", 0.5)
+        self.declare_parameter("cartesian_top_view_a_z_fraction", 0.8)
         self.declare_parameter("cartesian_top_view_c_pre_distance", 0.02)
         self.declare_parameter("cartesian_top_view_reference_point", "tool_tip_link")
         self.declare_parameter("cartesian_stop_at_c_pre", False)
@@ -2389,6 +2390,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
         fraction = float(self.get_parameter("cartesian_top_view_a_fraction").value)
         fraction = float(np.clip(fraction, 0.0, 1.0))
+        z_fraction = float(self.get_parameter("cartesian_top_view_a_z_fraction").value)
+        z_fraction = float(np.clip(z_fraction, 0.0, 1.0))
         axis_xy = np.array([float(approach_axis[0]), float(approach_axis[1])], dtype=float)
         axis_xy_norm = float(np.linalg.norm(axis_xy))
         if axis_xy_norm < 1e-9:
@@ -2399,7 +2402,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             a_pose = Pose()
             a_pose.position.x = float(current_pose.position.x + (b_pose.position.x - current_pose.position.x) * fraction)
             a_pose.position.y = float(current_pose.position.y + (b_pose.position.y - current_pose.position.y) * fraction)
-            a_pose.position.z = float(b_pose.position.z)
+            a_pose.position.z = float(current_pose.position.z + (b_pose.position.z - current_pose.position.z) * z_fraction)
             a_pose.orientation = copy.deepcopy(target_pose.orientation)
             return a_pose
 
@@ -2426,11 +2429,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         a_pose = Pose()
         a_pose.position.x = float(a_xy[0])
         a_pose.position.y = float(a_xy[1])
-        a_pose.position.z = float(b_pose.position.z)
+        a_pose.position.z = float(current_pose.position.z + (b_pose.position.z - current_pose.position.z) * z_fraction)
         a_pose.orientation = copy.deepcopy(target_pose.orientation)
         self.get_logger().info(
             "Top-view Cartesian A point doglegs into B instead of cutting diagonally "
             f"fraction={fraction:.2f} "
+            f"z_fraction={z_fraction:.2f} "
             f"tomato_y_axis_xy=({axis_xy[0]:+.4f},{axis_xy[1]:+.4f}) "
             f"A_to_B_perpendicular_axis=({perpendicular_xy[0]:+.4f},{perpendicular_xy[1]:+.4f}) "
             f"current_along_BC_axis_offset={current_along_axis_offset:.4f}m "

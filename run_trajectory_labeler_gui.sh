@@ -29,6 +29,7 @@ exec "${workspace}/ros2_humble_py310.sh" run tomato_moveit_teach trajectory_labe
   -p cartesian_full_path_from_current:=false \
   -p joint_plan_goal_pose:=b \
   -p cartesian_pregrasp_distance:=0.05 \
+  -p cartesian_top_view_a_z_fraction:=0.80 \
   -p cartesian_top_view_reference_point:=tool_tip_link \
   -p plan_candidates_only:=true \
   -p use_excellent_trajectory_early_exit:=false \
