@@ -28,6 +28,7 @@ from tf2_ros import Buffer, TransformException, TransformListener
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
 from tomato_moveit_teach.moveit_grasp_planner import MoveItGraspPlanner
+from tomato_moveit_teach.trajectory_dataset import predict_good_probability, read_json
 
 
 def matrix_from_quaternion(quaternion) -> np.ndarray:
@@ -113,6 +114,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("select_best_trajectory_candidate", True)
         self.declare_parameter("force_valid_candidate_rank", 0)
         self.declare_parameter("best_trajectory_selection_metric", "score")
+        self.declare_parameter("trajectory_selector_model_path", "")
         self.declare_parameter("plan_retries_per_grasp_candidate", 8)
         self.declare_parameter("use_excellent_trajectory_early_exit", False)
         self.declare_parameter("excellent_trajectory_score_threshold", 15.0)
@@ -144,6 +146,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("cartesian_b_to_c_step_duration_sec", 0.12)
         self.declare_parameter("cartesian_current_pose_timeout_sec", 0.6)
         self.declare_parameter("cartesian_fallback_to_joint_grasp", False)
+        self.declare_parameter("joint_plan_goal_pose", "cartesian_start")
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
         self.declare_parameter("return_home_via_reverse_grasp_path", True)
@@ -238,8 +241,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(self.get_parameter("home_gripper_spin_deg").value)
         )
         self.last_grasp_record: dict[str, object] | None = None
+        self._trajectory_selector_model: dict[str, object] | None = None
         self._preplan_collect_selected_record = False
         self._preplan_last_selected_record: dict[str, object] | None = None
+        self._preplan_last_valid_records: list[dict[str, object]] = []
+        self._preplan_last_selection_reason = ""
         self.apply_scene_client = self.create_client(ApplyPlanningScene, "apply_planning_scene")
         self.get_scene_client = self.create_client(GetPlanningScene, "get_planning_scene")
         self.cartesian_path_client = self.create_client(GetCartesianPath, "compute_cartesian_path")
@@ -835,6 +841,26 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return bool(execution_results) and success_count == len(planned_records)
         return bool(execution_results) and success_count == len(entries)
 
+    def _set_preplan_valid_records(
+        self,
+        valid_records: list[dict[str, object]],
+        latest_record: dict[str, object] | None = None,
+    ) -> None:
+        self._preplan_last_valid_records = list(valid_records)
+        if latest_record is None:
+            return
+        try:
+            self._on_preplan_valid_candidate_record(latest_record, self._preplan_last_valid_records)
+        except Exception as exc:
+            self.get_logger().warn(f"Preplan valid-candidate callback failed: {exc}")
+
+    def _on_preplan_valid_candidate_record(
+        self,
+        _record: dict[str, object],
+        _valid_records: list[dict[str, object]],
+    ) -> None:
+        pass
+
     def _preplan_grasp_record_for_entry(
         self,
         entry: dict[str, object],
@@ -846,15 +872,25 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if use_rule_grasp:
             previous_collect = self._preplan_collect_selected_record
             previous_record = self._preplan_last_selected_record
+            planned_valid_records: list[dict[str, object]] = []
+            planned_selection_reason = ""
             self._preplan_collect_selected_record = True
             self._preplan_last_selected_record = None
+            self._preplan_last_valid_records = []
+            self._preplan_last_selection_reason = ""
             try:
                 if not self._try_side_spin_rule_grasp(entry):
+                    planned_valid_records = list(self._preplan_last_valid_records)
+                    planned_selection_reason = str(self._preplan_last_selection_reason)
                     return None
                 record = self._preplan_last_selected_record
+                planned_valid_records = list(self._preplan_last_valid_records)
+                planned_selection_reason = str(self._preplan_last_selection_reason)
             finally:
                 self._preplan_collect_selected_record = previous_collect
                 self._preplan_last_selected_record = previous_record
+                self._preplan_last_valid_records = planned_valid_records
+                self._preplan_last_selection_reason = planned_selection_reason
             return record
 
         if relative_transform is None:
@@ -882,6 +918,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "gripper_spin_deg": self.current_gripper_spin_deg,
             "requested_gripper_spin_deg": self.current_gripper_spin_deg,
             "planner_selects_gripper_spin": False,
+            "joint_plan_goal_pose": "grasp",
             "cartesian_pregrasp_planned": False,
             "cartesian_full_path_planned": False,
             "gripper_x_sign": 0.0,
@@ -1042,10 +1079,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                     candidate["entry_vine_row_index"] = int(entry.get("vine_row_index", 0))
                     candidate["entry_vine_row_y_offset"] = float(entry.get("vine_row_y_offset", 0.0))
                     target_pose = candidate["pose"]
-                    planning_pose = (
-                        self._cartesian_start_pose_for_target(target_pose, candidate=candidate)
-                        if use_cartesian_grasp_approach
-                        else target_pose
+                    planning_pose, planning_pose_label = self._joint_plan_pose_for_candidate(
+                        target_pose,
+                        candidate,
+                        use_cartesian_grasp_approach,
                     )
                     self.get_logger().info(
                         "Side-spin rule grasp candidate "
@@ -1160,6 +1197,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                             if planner_selects_gripper_spin
                             else candidate_spin_deg,
                             "planner_selects_gripper_spin": planner_selects_gripper_spin,
+                            "joint_plan_goal_pose": planning_pose_label,
                             "cartesian_pregrasp_planned": use_cartesian_grasp_approach and not use_full_cartesian_path,
                             "cartesian_full_path_planned": use_full_cartesian_path,
                             "gripper_x_sign": gripper_x_sign,
@@ -1170,6 +1208,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                             "grasp_precision_score": self._grasp_precision_score(candidate),
                         }
                         if not select_best:
+                            self._set_preplan_valid_records([record], record)
+                            self._preplan_last_selection_reason = "first_valid_candidate"
                             self._write_grasp_diagnostics(
                                 record,
                                 [record],
@@ -1185,26 +1225,34 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                 "Using side-spin trajectory early because it is already excellent "
                                 f"(score={float(trajectory_metrics['score']):.3f} <= {excellent_score_threshold:.3f})."
                             )
+                            early_records = valid_records + [record]
+                            self._set_preplan_valid_records(early_records, record)
+                            self._preplan_last_selection_reason = "excellent_early_exit"
                             self._write_grasp_diagnostics(
                                 record,
-                                valid_records + [record],
+                                early_records,
                                 selection_reason="excellent_early_exit",
                             )
                             return self._finish_selected_grasp_record(record)
                         valid_records.append(record)
+                        self._set_preplan_valid_records(valid_records, record)
 
         if not valid_records:
+            self._set_preplan_valid_records([])
+            self._preplan_last_selection_reason = "no_valid_candidates"
             return False
 
         forced_rank = int(self.get_parameter("force_valid_candidate_rank").value)
         if forced_rank > 0:
             selection_metric = str(self.get_parameter("best_trajectory_selection_metric").value).strip().lower()
             ranked_records = sorted(valid_records, key=self._best_grasp_record_sort_key)
+            self._set_preplan_valid_records(ranked_records)
             if forced_rank > len(ranked_records):
                 self.get_logger().error(
                     f"force_valid_candidate_rank={forced_rank} was requested, "
                     f"but only {len(ranked_records)} valid candidate(s) were found."
                 )
+                self._preplan_last_selection_reason = f"forced_valid_candidate_rank_{forced_rank}_out_of_range"
                 return False
             forced_record = ranked_records[forced_rank - 1]
             forced_metrics = forced_record["trajectory_metrics"]
@@ -1221,13 +1269,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             )
             self._write_grasp_diagnostics(
                 forced_record,
-                valid_records,
+                ranked_records,
                 selection_reason=f"forced_valid_candidate_rank_{forced_rank}",
             )
+            self._preplan_last_selection_reason = f"forced_valid_candidate_rank_{forced_rank}"
             return self._finish_selected_grasp_record(forced_record)
 
         selection_metric = str(self.get_parameter("best_trajectory_selection_metric").value).strip().lower()
-        best_record = min(valid_records, key=self._best_grasp_record_sort_key)
+        ranked_records = sorted(valid_records, key=self._best_grasp_record_sort_key)
+        best_record = ranked_records[0]
         best_metrics = best_record["trajectory_metrics"]
         self.get_logger().info(
             "Selected best side-spin trajectory "
@@ -1238,9 +1288,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             f"retry={int(best_record.get('plan_retry', 1))}/{int(best_record.get('plan_retry_count', 1))} "
             f"grasp_precision_score={float(best_record['grasp_precision_score']):.3f} "
             f"{self._trajectory_naturalness_summary(best_metrics)} "
-            f"from {len(valid_records)} valid candidate(s)"
+            f"from {len(ranked_records)} valid candidate(s)"
         )
-        self._write_grasp_diagnostics(best_record, valid_records, selection_reason="selected_best")
+        self._set_preplan_valid_records(ranked_records)
+        self._preplan_last_selection_reason = "selected_best"
+        self._write_grasp_diagnostics(best_record, ranked_records, selection_reason="selected_best")
         return self._finish_selected_grasp_record(best_record)
 
     def _best_grasp_record_sort_key(self, record: dict[str, object]) -> tuple[float, ...]:
@@ -1253,22 +1305,52 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if isinstance(trajectory_metrics, dict)
             else float("inf")
         )
+        if metric in {"learned", "ai", "model", "trajectory_selector"}:
+            probability = self._trajectory_selector_good_probability(record)
+            return (1.0 - probability, duration, precision_score, score)
         if metric in {"duration", "trajectory_duration", "trajectory_duration_sec", "time"}:
             return (duration, precision_score, score)
         if metric in {"precision", "grasp_precision"}:
             return (precision_score, score, duration)
         return (precision_score, score, duration)
 
+    def _trajectory_selector_good_probability(self, record: dict[str, object]) -> float:
+        model_path = str(self.get_parameter("trajectory_selector_model_path").value).strip()
+        if not model_path:
+            self.get_logger().warn(
+                "best_trajectory_selection_metric=learned was requested, but trajectory_selector_model_path is empty."
+            )
+            return 0.0
+        if self._trajectory_selector_model is None:
+            try:
+                self._trajectory_selector_model = read_json(model_path)
+                self.get_logger().info(f"Loaded trajectory selector model: {model_path}")
+            except Exception as exc:
+                self.get_logger().error(f"Could not load trajectory selector model {model_path}: {exc}")
+                self._trajectory_selector_model = {}
+        if not self._trajectory_selector_model:
+            return 0.0
+        try:
+            return predict_good_probability(self._record_diagnostics(record), self._trajectory_selector_model)
+        except Exception as exc:
+            self.get_logger().error(f"Could not score trajectory with learned selector: {exc}")
+            return 0.0
+
     def _finish_selected_grasp_record(self, record: dict[str, object]) -> bool:
+        plan_result = record.get("plan_result", {})
+        trajectory = plan_result.get("trajectory") if isinstance(plan_result, dict) else None
+        trajectory_start = plan_result.get("trajectory_start") if isinstance(plan_result, dict) else None
         if bool(getattr(self, "_preplan_collect_selected_record", False)):
             self._preplan_last_selected_record = record
             self.last_grasp_record = record
+            self._publish_display_trajectory(trajectory, trajectory_start)
             self.get_logger().info(
                 "Preplan collection mode is enabled; selected trajectory was recorded but not executed."
             )
             return True
         if bool(self.get_parameter("plan_candidates_only").value):
             self.last_grasp_record = record
+            self._publish_display_trajectory(trajectory, trajectory_start)
             self.get_logger().info(
                 "Plan-candidates-only mode is enabled; selected trajectory was recorded but not executed."
             )
@@ -1335,6 +1417,26 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             },
         }
 
+    def _trajectory_full_diagnostics(self, trajectory) -> dict[str, object]:
+        if trajectory is None:
+            return {}
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        points = []
+        for index, point in enumerate(trajectory.joint_trajectory.points):
+            points.append(
+                {
+                    "index": int(index),
+                    "time_from_start_sec": self._duration_msg_seconds(point.time_from_start),
+                    "positions": [float(value) for value in point.positions],
+                    "velocities": [float(value) for value in point.velocities],
+                    "accelerations": [float(value) for value in point.accelerations],
+                }
+            )
+        return {
+            "joint_names": joint_names,
+            "points": points,
+        }
+
     def _record_diagnostics(self, record: dict[str, object]) -> dict[str, object]:
         plan_result = record.get("plan_result", {})
         trajectory = plan_result.get("trajectory") if isinstance(plan_result, dict) else None
@@ -1349,6 +1451,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "gripper_spin_deg": record.get("gripper_spin_deg"),
                 "requested_gripper_spin_deg": record.get("requested_gripper_spin_deg"),
                 "planner_selects_gripper_spin": record.get("planner_selects_gripper_spin"),
+                "joint_plan_goal_pose": record.get("joint_plan_goal_pose"),
                 "cartesian_pregrasp_planned": record.get("cartesian_pregrasp_planned"),
                 "cartesian_full_path_planned": record.get("cartesian_full_path_planned"),
                 "cartesian_fraction": plan_result.get("fraction") if isinstance(plan_result, dict) else None,
@@ -1357,11 +1460,102 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "plan_retry_count": record.get("plan_retry_count"),
                 "planning_time": plan_result.get("planning_time") if isinstance(plan_result, dict) else None,
                 "trajectory_endpoints": self._trajectory_endpoint_diagnostics(trajectory),
+                "trajectory": self._trajectory_full_diagnostics(trajectory),
                 "grasp_precision_score": record.get("grasp_precision_score"),
                 "trajectory_metrics": record.get("trajectory_metrics"),
                 "candidate_metrics": candidate,
             }
         )
+
+    def _pose_diagnostics_from_msg(self, pose) -> dict[str, object]:
+        return {
+            "position": {
+                "x": float(pose.position.x),
+                "y": float(pose.position.y),
+                "z": float(pose.position.z),
+            },
+            "orientation_xyzw": {
+                "x": float(pose.orientation.x),
+                "y": float(pose.orientation.y),
+                "z": float(pose.orientation.z),
+                "w": float(pose.orientation.w),
+            },
+        }
+
+    @staticmethod
+    def _numeric_msg_field(value, default: int = 0) -> int:
+        if isinstance(value, (bytes, bytearray)):
+            if not value:
+                return default
+            return int.from_bytes(value[:1], byteorder="little", signed=False)
+        return int(value)
+
+    def _collision_object_diagnostics(self, obj: CollisionObject) -> dict[str, object]:
+        primitives = []
+        for primitive, pose in zip(obj.primitives, obj.primitive_poses):
+            primitives.append(
+                {
+                    "type": self._numeric_msg_field(primitive.type),
+                    "dimensions": [float(value) for value in primitive.dimensions],
+                    "pose": self._pose_diagnostics_from_msg(pose),
+                }
+            )
+        return {
+            "id": str(obj.id),
+            "frame_id": str(obj.header.frame_id),
+            "operation": self._numeric_msg_field(obj.operation),
+            "primitives": primitives,
+        }
+
+    def _allowed_collision_matrix_diagnostics(self, matrix: AllowedCollisionMatrix) -> dict[str, object]:
+        return {
+            "entry_names": [str(name) for name in matrix.entry_names],
+            "entry_values": [
+                [bool(value) for value in row.enabled]
+                for row in matrix.entry_values
+            ],
+            "default_entry_names": [str(name) for name in matrix.default_entry_names],
+            "default_entry_values": [bool(value) for value in matrix.default_entry_values],
+        }
+
+    def _collision_scene_snapshot(self) -> dict[str, object]:
+        snapshot: dict[str, object] = {
+            "available": False,
+            "objects": [],
+            "allowed_collision_matrix": {},
+            "harvested_tomato_ids": sorted(self.harvested_tomato_ids),
+            "suppressed_collision_ids": sorted(self._base_suppressed_collision_ids() | set(self.harvested_tomato_ids)),
+            "params": {
+                "disable_tomato_collision_for_rule_test": bool(
+                    self.get_parameter("disable_tomato_collision_for_rule_test").value
+                ),
+                "clear_target_tomato_collision": bool(self.get_parameter("clear_target_tomato_collision").value),
+                "allow_target_tomato_touch": bool(self.get_parameter("allow_target_tomato_touch").value),
+            },
+        }
+        if not self.get_scene_client.wait_for_service(timeout_sec=0.5):
+            snapshot["reason"] = "get_planning_scene service unavailable"
+            return snapshot
+        request = GetPlanningScene.Request()
+        request.components.components = (
+            PlanningSceneComponents.WORLD_OBJECT_GEOMETRY
+            | PlanningSceneComponents.ALLOWED_COLLISION_MATRIX
+        )
+        future = self.get_scene_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
+        if not future.done() or future.result() is None:
+            snapshot["reason"] = "get_planning_scene did not return"
+            return snapshot
+        scene = future.result().scene
+        snapshot["available"] = True
+        snapshot["objects"] = [
+            self._collision_object_diagnostics(obj)
+            for obj in scene.world.collision_objects
+        ]
+        snapshot["allowed_collision_matrix"] = self._allowed_collision_matrix_diagnostics(
+            scene.allowed_collision_matrix
+        )
+        return snapshot
 
     def _write_grasp_diagnostics(
         self,
@@ -1397,6 +1591,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 self.get_parameter("excellent_trajectory_score_threshold").value
             ),
             "valid_candidate_count": len(valid_records),
+            "collision_scene": self._collision_scene_snapshot(),
             "selected": self._record_diagnostics(selected_record),
         }
         if include_all:
@@ -1644,6 +1839,45 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         }:
             return self._top_view_cartesian_poses(target_pose, candidate=candidate)["a"]
         return self._pregrasp_pose_for_cartesian_approach(target_pose, candidate=candidate)
+
+    def _joint_plan_pose_for_candidate(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None,
+        use_cartesian_grasp_approach: bool,
+    ) -> tuple[Pose, str]:
+        if not use_cartesian_grasp_approach:
+            return target_pose, "grasp"
+
+        requested = str(self.get_parameter("joint_plan_goal_pose").value).strip().lower()
+        if requested in {"", "cartesian_start", "start", "a"}:
+            return self._cartesian_start_pose_for_target(target_pose, candidate=candidate), "a"
+
+        if self._cartesian_approach_mode() in {
+            "top_view",
+            "top_view_dogleg",
+            "xy_dogleg",
+            "top_view_full",
+            "full_top_view",
+            "xy_dogleg_full",
+            "top_view_staged",
+            "xy_dogleg_staged",
+        }:
+            poses = self._top_view_cartesian_poses(target_pose, candidate=candidate)
+            if requested in {"b", "pregrasp"}:
+                return poses["b"], "b"
+            if requested in {"c_pre", "c-pre", "pre_c", "pre-grasp-c", "cartesian_c_pre"}:
+                return poses["c_pre"], "c_pre"
+            if requested in {"c", "grasp", "target"}:
+                return poses["c"], "grasp"
+            self.get_logger().warn(
+                f"Unknown joint_plan_goal_pose={requested!r}; falling back to Cartesian A/start pose."
+            )
+            return poses["a"], "a"
+
+        if requested in {"b", "pregrasp", "c_pre", "c-pre", "pre_c"}:
+            return self._pregrasp_pose_for_cartesian_approach(target_pose, candidate=candidate), "pregrasp"
+        return target_pose, "grasp"
 
     def _cartesian_grasp_waypoints(
         self,
@@ -3408,7 +3642,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             visible, camera_xyz, horizontal_deg, vertical_deg = self._camera_visibility_for_entry(entry, camera_from_base)
             object_id = self._entry_collision_id(entry)
             if visible:
-                visible_entries.append(entry)
+                visible_entry = dict(entry)
+                visible_entry["camera_xyz"] = [
+                    float(camera_xyz[0]),
+                    float(camera_xyz[1]),
+                    float(camera_xyz[2]),
+                ]
+                visible_entry["camera_horizontal_deg"] = float(horizontal_deg)
+                visible_entry["camera_vertical_deg"] = float(vertical_deg)
+                visible_entries.append(visible_entry)
                 self.get_logger().info(
                     "Camera-visible harvest target accepted: "
                     f"{object_id} idx={entry['index']} side={entry['side']} "

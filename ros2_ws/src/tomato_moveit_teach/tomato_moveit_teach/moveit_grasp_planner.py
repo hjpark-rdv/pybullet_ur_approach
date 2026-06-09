@@ -11,6 +11,7 @@ from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
     BoundingVolume,
     Constraints,
+    DisplayTrajectory,
     JointConstraint,
     MoveItErrorCodes,
     OrientationConstraint,
@@ -20,6 +21,7 @@ from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy._rclpy_pybind11 import RCLError
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
@@ -198,6 +200,7 @@ class MoveItGraspPlanner(Node):
             FollowJointTrajectory,
             str(self.get_parameter("trajectory_controller_action").value),
         )
+        self.display_trajectory_pub = self.create_publisher(DisplayTrajectory, "/display_planned_path", 10)
         self.latest_joint_positions: dict[str, float] = {}
         self._fk_chain_cache: dict[str, list[dict[str, object]]] = {}
         self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
@@ -386,10 +389,38 @@ class MoveItGraspPlanner(Node):
             "success": success,
             "error_code": result.error_code.val,
             "trajectory": trajectory,
+            "trajectory_start": result.trajectory_start,
             "planning_time": float(result.planning_time),
             "point_count": point_count,
             "joint_names": list(trajectory.joint_trajectory.joint_names),
         }
+
+    def _publish_display_trajectory(self, trajectory, trajectory_start=None) -> bool:
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            self.get_logger().warn("Cannot publish an empty display trajectory.")
+            return False
+        try:
+            if not self.context.ok():
+                self.get_logger().warn("Cannot publish display trajectory because ROS context is already closed.")
+                return False
+        except RCLError as exc:
+            self.get_logger().warn(f"Cannot publish display trajectory because ROS context is invalid: {exc}")
+            return False
+        msg = DisplayTrajectory()
+        msg.model_id = self.group_name
+        if trajectory_start is not None:
+            msg.trajectory_start = trajectory_start
+        msg.trajectory.append(trajectory)
+        try:
+            self.display_trajectory_pub.publish(msg)
+        except RCLError as exc:
+            self.get_logger().warn(f"Could not publish display trajectory: {exc}")
+            return False
+        self.get_logger().info(
+            f"Published display trajectory points={len(trajectory.joint_trajectory.points)} "
+            f"joints={list(trajectory.joint_trajectory.joint_names)}"
+        )
+        return True
 
     def _execute_joint_trajectory(self, trajectory) -> bool:
         if trajectory is None or not trajectory.joint_trajectory.points:
