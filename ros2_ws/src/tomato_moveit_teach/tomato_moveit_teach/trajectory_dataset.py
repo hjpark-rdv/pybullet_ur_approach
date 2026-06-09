@@ -47,6 +47,52 @@ FEATURE_NAMES = [
     "start_goal_wrist_3",
     "start_goal_tool_bend",
     "start_goal_tool_gripper_spin",
+    "has_perception_context",
+    "tomato_base_x",
+    "tomato_base_y",
+    "tomato_base_z",
+    "stem_base_x",
+    "stem_base_y",
+    "stem_base_z",
+    "calyx_base_x",
+    "calyx_base_y",
+    "calyx_base_z",
+    "grasp_base_x",
+    "grasp_base_y",
+    "grasp_base_z",
+    "grasp_minus_tomato_base_x",
+    "grasp_minus_tomato_base_y",
+    "grasp_minus_tomato_base_z",
+    "grasp_minus_tomato_local_x",
+    "grasp_minus_tomato_local_y",
+    "grasp_minus_tomato_local_z",
+    "planning_minus_grasp_base_x",
+    "planning_minus_grasp_base_y",
+    "planning_minus_grasp_base_z",
+    "planning_minus_grasp_local_x",
+    "planning_minus_grasp_local_y",
+    "planning_minus_grasp_local_z",
+    "stem_minus_tomato_local_x",
+    "stem_minus_tomato_local_y",
+    "stem_minus_tomato_local_z",
+    "calyx_minus_tomato_local_x",
+    "calyx_minus_tomato_local_y",
+    "calyx_minus_tomato_local_z",
+    "grasp_tomato_distance",
+    "planning_grasp_distance",
+    "stem_tomato_distance",
+    "calyx_tomato_distance",
+    "grasp_x_dot_tomato_x",
+    "grasp_x_dot_tomato_y",
+    "grasp_x_dot_tomato_z",
+    "grasp_y_dot_tomato_x",
+    "grasp_y_dot_tomato_y",
+    "grasp_y_dot_tomato_z",
+    "grasp_z_dot_tomato_x",
+    "grasp_z_dot_tomato_y",
+    "grasp_z_dot_tomato_z",
+    "stem_z_dot_tomato_z",
+    "stem_z_dot_tomato_y",
 ]
 
 
@@ -142,6 +188,169 @@ def _joint_metric(metrics: dict[str, Any], name: str, joint_name: str) -> float:
     return _safe_float(value)
 
 
+def _payload_candidate_and_context(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    if isinstance(payload.get("candidate"), dict):
+        candidate = payload["candidate"]
+        context = payload.get("context", {})
+        if not isinstance(context, dict):
+            context = {}
+        return candidate, context
+
+    candidate = payload
+    context = payload.get("context", {})
+    if not isinstance(context, dict):
+        context = {}
+    perception = payload.get("perception_observation")
+    if isinstance(perception, dict):
+        context = dict(context)
+        context.setdefault("perception_observation", perception)
+        if "side" in payload:
+            context.setdefault("side", payload.get("side"))
+    return candidate, context
+
+
+def _rotation_from_rpy_rad(rpy_rad: list[float]) -> np.ndarray:
+    roll, pitch, yaw = [_safe_float(value) for value in rpy_rad]
+    cr = math.cos(roll)
+    sr = math.sin(roll)
+    cp = math.cos(pitch)
+    sp = math.sin(pitch)
+    cy = math.cos(yaw)
+    sy = math.sin(yaw)
+    rx = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, cr, -sr],
+            [0.0, sr, cr],
+        ],
+        dtype=float,
+    )
+    ry = np.array(
+        [
+            [cp, 0.0, sp],
+            [0.0, 1.0, 0.0],
+            [-sp, 0.0, cp],
+        ],
+        dtype=float,
+    )
+    rz = np.array(
+        [
+            [cy, -sy, 0.0],
+            [sy, cy, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=float,
+    )
+    return rz @ ry @ rx
+
+
+def _pose_xyz_rotation(value: Any) -> tuple[np.ndarray, np.ndarray, bool]:
+    if not isinstance(value, dict):
+        return np.zeros(3, dtype=float), np.eye(3, dtype=float), False
+    try:
+        xyz = np.array(_xyz_from_payload(value, "pose.xyz"), dtype=float)
+    except ValueError:
+        return np.zeros(3, dtype=float), np.eye(3, dtype=float), False
+
+    try:
+        if "rpy_rad" in value:
+            rpy_rad = _finite_sequence(value["rpy_rad"], length=3, field_name="pose.rpy_rad")
+        elif "orientation_xyzw" in value:
+            orientation = value["orientation_xyzw"]
+            if isinstance(orientation, dict):
+                quaternion = [
+                    orientation.get("x"),
+                    orientation.get("y"),
+                    orientation.get("z"),
+                    orientation.get("w"),
+                ]
+            else:
+                quaternion = orientation
+            rpy_rad = _rpy_from_quaternion_xyzw(
+                _finite_sequence(quaternion, length=4, field_name="pose.orientation_xyzw")
+            )
+        else:
+            return xyz, np.eye(3, dtype=float), False
+    except ValueError:
+        return xyz, np.eye(3, dtype=float), False
+    return xyz, _rotation_from_rpy_rad(rpy_rad), True
+
+
+def _perception_context_features(candidate_record: dict[str, Any], context: dict[str, Any]) -> list[float]:
+    perception = context.get("perception_observation", {})
+    if not isinstance(perception, dict):
+        perception = {}
+    tomato = perception.get("selected_tomato", {})
+    if not isinstance(tomato, dict):
+        tomato = {}
+
+    tomato_xyz, tomato_rot, tomato_ok = _pose_xyz_rotation(tomato.get("tomato_pose_base"))
+    stem_xyz, stem_rot, stem_ok = _pose_xyz_rotation(tomato.get("stem_pose_base"))
+    grasp_xyz, grasp_rot, grasp_ok = _pose_xyz_rotation(perception.get("selected_grasp_pose_base"))
+    planning_xyz, _planning_rot, planning_ok = _pose_xyz_rotation(candidate_record.get("planning_pose"))
+
+    try:
+        calyx_xyz = np.array(
+            _xyz_from_payload(tomato.get("calyx_position_base"), "selected_tomato.calyx_position_base"),
+            dtype=float,
+        )
+        calyx_ok = True
+    except ValueError:
+        calyx_xyz = np.zeros(3, dtype=float)
+        calyx_ok = False
+
+    has_context = float(tomato_ok and stem_ok and grasp_ok and calyx_ok)
+    grasp_minus_tomato = grasp_xyz - tomato_xyz
+    planning_minus_grasp = planning_xyz - grasp_xyz
+    stem_minus_tomato = stem_xyz - tomato_xyz
+    calyx_minus_tomato = calyx_xyz - tomato_xyz
+    if tomato_ok:
+        grasp_minus_tomato_local = tomato_rot.T @ grasp_minus_tomato
+        planning_minus_grasp_local = tomato_rot.T @ planning_minus_grasp
+        stem_minus_tomato_local = tomato_rot.T @ stem_minus_tomato
+        calyx_minus_tomato_local = tomato_rot.T @ calyx_minus_tomato
+    else:
+        grasp_minus_tomato_local = np.zeros(3, dtype=float)
+        planning_minus_grasp_local = np.zeros(3, dtype=float)
+        stem_minus_tomato_local = np.zeros(3, dtype=float)
+        calyx_minus_tomato_local = np.zeros(3, dtype=float)
+
+    axis_dots: list[float] = []
+    for grasp_axis in range(3):
+        for tomato_axis in range(3):
+            axis_dots.append(
+                float(np.dot(grasp_rot[:, grasp_axis], tomato_rot[:, tomato_axis]))
+                if grasp_ok and tomato_ok
+                else 0.0
+            )
+    stem_z_dot_tomato_z = float(np.dot(stem_rot[:, 2], tomato_rot[:, 2])) if stem_ok and tomato_ok else 0.0
+    stem_z_dot_tomato_y = float(np.dot(stem_rot[:, 2], tomato_rot[:, 1])) if stem_ok and tomato_ok else 0.0
+
+    def vector_values(vector: np.ndarray) -> list[float]:
+        return [float(vector[0]), float(vector[1]), float(vector[2])]
+
+    return [
+        has_context,
+        *vector_values(tomato_xyz),
+        *vector_values(stem_xyz),
+        *vector_values(calyx_xyz),
+        *vector_values(grasp_xyz),
+        *vector_values(grasp_minus_tomato),
+        *vector_values(grasp_minus_tomato_local),
+        *vector_values(planning_minus_grasp if planning_ok else np.zeros(3, dtype=float)),
+        *vector_values(planning_minus_grasp_local if planning_ok else np.zeros(3, dtype=float)),
+        *vector_values(stem_minus_tomato_local),
+        *vector_values(calyx_minus_tomato_local),
+        float(np.linalg.norm(grasp_minus_tomato)) if grasp_ok and tomato_ok else 0.0,
+        float(np.linalg.norm(planning_minus_grasp)) if planning_ok and grasp_ok else 0.0,
+        float(np.linalg.norm(stem_minus_tomato)) if stem_ok and tomato_ok else 0.0,
+        float(np.linalg.norm(calyx_minus_tomato)) if calyx_ok and tomato_ok else 0.0,
+        *axis_dots,
+        stem_z_dot_tomato_z,
+        stem_z_dot_tomato_y,
+    ]
+
+
 def _finite_float_or_none(value: Any) -> float | None:
     try:
         result = float(value)
@@ -173,6 +382,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def extract_features(candidate_record: dict[str, Any]) -> list[float]:
+    candidate_record, context = _payload_candidate_and_context(candidate_record)
     metrics = candidate_record.get("trajectory_metrics", {})
     if not isinstance(metrics, dict):
         metrics = {}
@@ -224,6 +434,7 @@ def extract_features(candidate_record: dict[str, Any]) -> list[float]:
         _joint_metric(metrics, "start_goal_by_joint", "wrist_3_joint"),
         _joint_metric(metrics, "start_goal_by_joint", "tool_bend_joint"),
         _joint_metric(metrics, "start_goal_by_joint", "tool_gripper_z_joint"),
+        *_perception_context_features(candidate_record, context),
     ]
     return values
 
@@ -675,7 +886,7 @@ def train_logistic_ranker(
     for sample in samples:
         features = sample.get("features")
         if not isinstance(features, list) or len(features) != len(FEATURE_NAMES):
-            features = extract_features(sample.get("candidate", {}))
+            features = extract_features(sample)
         rows.append([_safe_float(value) for value in features])
         labels.append(1.0 if _safe_float(sample.get("human_score")) >= 0.5 else 0.0)
     if not rows:
@@ -742,7 +953,11 @@ def predict_good_probability(candidate_record: dict[str, Any], model: dict[str, 
 def rank_candidates(payload: dict[str, Any], model: dict[str, Any]) -> list[dict[str, Any]]:
     ranked = []
     for rank, candidate in enumerate(iter_diagnostic_candidates(payload), start=1):
-        probability = predict_good_probability(candidate, model)
+        candidate_for_scoring = candidate
+        if isinstance(payload.get("perception_observation"), dict):
+            candidate_for_scoring = dict(candidate)
+            candidate_for_scoring.setdefault("perception_observation", payload["perception_observation"])
+        probability = predict_good_probability(candidate_for_scoring, model)
         ranked.append(
             {
                 "source_rank": rank,

@@ -1614,8 +1614,94 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "grasp_precision_score": record.get("grasp_precision_score"),
                 "trajectory_metrics": record.get("trajectory_metrics"),
                 "candidate_metrics": candidate,
+                "perception_observation": self._perception_observation_from_record(record),
             }
         )
+
+    def _pose_diagnostics_from_matrix(self, matrix: np.ndarray) -> dict[str, object]:
+        qx, qy, qz, qw = quaternion_from_matrix(matrix[:3, :3])
+        return {
+            "position": {
+                "x": float(matrix[0, 3]),
+                "y": float(matrix[1, 3]),
+                "z": float(matrix[2, 3]),
+            },
+            "orientation_xyzw": {
+                "x": float(qx),
+                "y": float(qy),
+                "z": float(qz),
+                "w": float(qw),
+            },
+        }
+
+    @staticmethod
+    def _rotation_from_z_axis(z_axis: np.ndarray) -> np.ndarray:
+        z = np.array(z_axis, dtype=float)
+        norm = float(np.linalg.norm(z))
+        if norm < 1e-9:
+            z = np.array([0.0, 0.0, 1.0], dtype=float)
+        else:
+            z /= norm
+        x_hint = np.array([1.0, 0.0, 0.0], dtype=float)
+        if abs(float(np.dot(z, x_hint))) > 0.95:
+            x_hint = np.array([0.0, 1.0, 0.0], dtype=float)
+        y = np.cross(z, x_hint)
+        y_norm = float(np.linalg.norm(y))
+        if y_norm < 1e-9:
+            y = np.array([0.0, 1.0, 0.0], dtype=float)
+        else:
+            y /= y_norm
+        x = np.cross(y, z)
+        x_norm = float(np.linalg.norm(x))
+        if x_norm < 1e-9:
+            x = np.array([1.0, 0.0, 0.0], dtype=float)
+        else:
+            x /= x_norm
+        return np.column_stack((x, y, z))
+
+    def _stem_pose_matrix_for_entry(self, entry: dict[str, object], calyx_position: np.ndarray) -> np.ndarray:
+        branch_start = np.array(entry.get("branch_start", calyx_position), dtype=float)
+        stem_axis = calyx_position - branch_start
+        if float(np.linalg.norm(stem_axis)) < 1e-9:
+            stem_axis = np.array(entry.get("stem_axis", [0.0, 0.0, 1.0]), dtype=float)
+        matrix = np.eye(4)
+        matrix[:3, :3] = self._rotation_from_z_axis(stem_axis)
+        matrix[:3, 3] = branch_start
+        return matrix
+
+    def _perception_observation_from_record(self, record: dict[str, object]) -> dict[str, object]:
+        entry = record.get("entry", {})
+        target_pose = record.get("target_pose")
+        if not isinstance(entry, dict) or not entry:
+            return {}
+
+        tomato_matrix = self._base_to_tomato_transform(entry)
+        tomato_position = tomato_matrix[:3, 3]
+        tomato_z = tomato_matrix[:3, 2]
+        calyx_position = tomato_position + tomato_z * self._tomato_contact_half_span()
+        selected_grasp_pose = (
+            self._pose_diagnostics_from_msg(target_pose)
+            if isinstance(target_pose, Pose)
+            else {}
+        )
+        return {
+            "frame": self.base_frame,
+            "selected_object_id": self._entry_collision_id(entry),
+            "selected_grasp_pose_base": selected_grasp_pose,
+            "selected_tomato": {
+                "object_id": self._entry_collision_id(entry),
+                "index": int(entry["index"]),
+                "tomato_pose_base": self._pose_diagnostics_from_matrix(tomato_matrix),
+                "calyx_position_base": [
+                    float(calyx_position[0]),
+                    float(calyx_position[1]),
+                    float(calyx_position[2]),
+                ],
+                "stem_pose_base": self._pose_diagnostics_from_matrix(
+                    self._stem_pose_matrix_for_entry(entry, calyx_position)
+                ),
+            },
+        }
 
     def _pose_diagnostics_from_msg(self, pose) -> dict[str, object]:
         return {
