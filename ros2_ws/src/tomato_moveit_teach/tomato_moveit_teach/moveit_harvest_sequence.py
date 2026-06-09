@@ -19,6 +19,7 @@ from moveit_msgs.msg import (
     JointConstraint,
     PlanningScene,
     PlanningSceneComponents,
+    RobotState,
 )
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from moveit_msgs.srv import GetCartesianPath
@@ -87,8 +88,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("post_grasp_position_tolerance", 0.004)
         self.declare_parameter("post_grasp_orientation_tolerance_deg", 2.0)
         self.declare_parameter("post_grasp_tf_timeout", 2.0)
-        self.declare_parameter("clear_target_tomato_collision", True)
-        self.declare_parameter("allow_target_tomato_touch", True)
+        self.declare_parameter("include_target_tomato_collision", True)
+        self.declare_parameter("clear_target_tomato_collision", False)
+        self.declare_parameter("allow_target_tomato_touch", False)
+        self.declare_parameter("tomato_collision_radius_scale", 1.25)
+        self.declare_parameter("relax_tomato_collision_margin_for_final_grasp", True)
+        self.declare_parameter("final_grasp_tomato_collision_radius_scale", 1.0)
         self.declare_parameter("attach_tomato_visual_after_grasp", True)
         self.declare_parameter("target_collision_id", "target_tomato")
         self.declare_parameter("use_right_rule_grasp_pose", True)
@@ -102,8 +107,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("max_gripper_spin_deg", 180.0)
         self.declare_parameter("min_grasp_gripper_spin_deg", -90.0)
         self.declare_parameter("max_grasp_gripper_spin_deg", 90.0)
-        self.declare_parameter("grasp_gripper_spin_limit_tolerance_deg", 10.0)
-        self.declare_parameter("grasp_gripper_spin_final_tolerance_deg", 0.5)
+        self.declare_parameter("grasp_gripper_spin_limit_tolerance_deg", 0.0)
+        self.declare_parameter("grasp_gripper_spin_final_tolerance_deg", 0.0)
         self.declare_parameter("max_gripper_spin_candidates", 0)
         self.declare_parameter("force_gripper_x_sign", 0.0)
         self.declare_parameter("twist_gripper_after_grasp", True)
@@ -147,6 +152,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("cartesian_current_pose_timeout_sec", 0.6)
         self.declare_parameter("cartesian_fallback_to_joint_grasp", False)
         self.declare_parameter("joint_plan_goal_pose", "cartesian_start")
+        self.declare_parameter("use_joint_waypoint_plan", False)
+        self.declare_parameter("joint_waypoint_pose", "a")
         self.declare_parameter("return_home_on_start", True)
         self.declare_parameter("return_home_on_finish", True)
         self.declare_parameter("return_home_via_reverse_grasp_path", True)
@@ -183,7 +190,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("home_gripper_spin_deg", 0.007918917841914078)
         self.declare_parameter("use_direct_home_trajectory", True)
         self.declare_parameter("direct_home_duration_sec", 2.0)
-        self.declare_parameter("disable_tomato_collision_for_rule_test", True)
+        self.declare_parameter("disable_tomato_collision_for_rule_test", False)
         self.declare_parameter("sync_scene_on_start", True)
         self.declare_parameter("reset_harvested_tomatoes_on_start", True)
         self.declare_parameter("scene_update_wait_sec", 1.2)
@@ -407,6 +414,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self._scene_double_parameter("robot_y_offset", self.robot_y_offset),
             self._scene_double_parameter("tomato_radius_scale", self.tomato_radius_scale),
             self._scene_bool_parameter("show_vine_row", self.show_vine_row),
+            self._scene_bool_parameter(
+                "include_target_tomato_collision",
+                bool(self.get_parameter("include_target_tomato_collision").value),
+            ),
+            self._scene_double_parameter(
+                "tomato_collision_radius_scale",
+                self._approach_tomato_collision_radius_scale(),
+            ),
+            self._scene_double_parameter(
+                "target_tomato_collision_radius_scale",
+                self._approach_tomato_collision_radius_scale(),
+            ),
             self._scene_double_parameter("vine_row_start_y", self.vine_row_start_y),
             self._scene_double_parameter("vine_row_end_y", self.vine_row_end_y),
             self._scene_double_parameter("vine_row_spacing_y", self.vine_row_spacing_y),
@@ -1014,6 +1033,55 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
     def _duration_msg_seconds(duration_msg) -> float:
         return float(duration_msg.sec) + float(duration_msg.nanosec) * 1e-9
 
+    def _robot_state_from_trajectory_end(self, trajectory) -> RobotState | None:
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            return None
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        final_point = trajectory.joint_trajectory.points[-1]
+        if len(final_point.positions) != len(joint_names):
+            return None
+        state = RobotState()
+        state.is_diff = False
+        state.joint_state.name = joint_names
+        state.joint_state.position = [float(value) for value in final_point.positions]
+        return state
+
+    def _combine_cartesian_trajectories(self, first_trajectory, second_trajectory):
+        if first_trajectory is None or second_trajectory is None:
+            return None
+        first_points = list(first_trajectory.joint_trajectory.points)
+        second_points = list(second_trajectory.joint_trajectory.points)
+        if not first_points or not second_points:
+            return None
+        first_names = list(first_trajectory.joint_trajectory.joint_names)
+        second_names = list(second_trajectory.joint_trajectory.joint_names)
+        if first_names != second_names:
+            self.get_logger().error(
+                "Cannot combine Cartesian trajectories with different joints: "
+                f"first={first_names} second={second_names}"
+            )
+            return None
+
+        combined = copy.deepcopy(first_trajectory)
+        combined_points = list(combined.joint_trajectory.points)
+        time_offset = self._duration_msg_seconds(combined_points[-1].time_from_start)
+        last_positions = list(combined_points[-1].positions)
+        for point_index, source_point in enumerate(second_points):
+            if (
+                point_index == 0
+                and len(source_point.positions) == len(last_positions)
+                and np.allclose(source_point.positions, last_positions, atol=1e-6)
+            ):
+                continue
+            point = copy.deepcopy(source_point)
+            point_time = time_offset + self._duration_msg_seconds(source_point.time_from_start)
+            if point_time <= time_offset and combined_points:
+                point_time = time_offset + 0.01
+            point.time_from_start = Duration(seconds=point_time).to_msg()
+            combined_points.append(point)
+        combined.joint_trajectory.points = combined_points
+        return combined
+
     def _try_side_spin_rule_grasp(self, entry: dict[str, object]) -> bool:
         tomato_transform = self._base_to_tomato_transform(entry)
         object_position = tomato_transform[:3, 3]
@@ -1045,6 +1113,11 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             use_cartesian_grasp_approach
             and self._cartesian_full_path_from_current_enabled()
         )
+        use_joint_waypoint_plan = (
+            bool(self.get_parameter("use_joint_waypoint_plan").value)
+            and not use_full_cartesian_path
+        )
+        grasp_spin_path_constraints = self._grasp_gripper_spin_range_constraints()
         valid_records: list[dict[str, object]] = []
 
         if planner_selects_gripper_spin:
@@ -1084,6 +1157,24 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         candidate,
                         use_cartesian_grasp_approach,
                     )
+                    waypoint_pose = None
+                    waypoint_pose_label = ""
+                    candidate_use_joint_waypoint_plan = False
+                    if use_joint_waypoint_plan:
+                        waypoint_pose, waypoint_pose_label = self._joint_waypoint_pose_for_candidate(
+                            target_pose,
+                            candidate,
+                            use_cartesian_grasp_approach,
+                        )
+                        candidate_use_joint_waypoint_plan = (
+                            waypoint_pose is not None
+                            and waypoint_pose_label != planning_pose_label
+                        )
+                        if not candidate_use_joint_waypoint_plan:
+                            self.get_logger().info(
+                                "Skipping duplicate joint waypoint because "
+                                f"waypoint={waypoint_pose_label!r} target={planning_pose_label!r}."
+                            )
                     self.get_logger().info(
                         "Side-spin rule grasp candidate "
                         f"side={entry['side']} "
@@ -1113,7 +1204,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         if use_full_cartesian_path:
                             if not planner_selects_gripper_spin:
                                 self._set_runtime_gripper_spin_deg(candidate_spin_deg)
-                            plan_result = self._compute_cartesian_path_to_pose(
+                            plan_result = self._compute_full_cartesian_grasp_path_to_pose(
                                 target_pose,
                                 waypoints=self._cartesian_grasp_waypoints(
                                     target_pose,
@@ -1123,11 +1214,25 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                 fixed_gripper_spin_deg=None
                                 if planner_selects_gripper_spin
                                 else candidate_spin_deg,
+                                limit_grasp_gripper_spin=True,
+                            )
+                        elif candidate_use_joint_waypoint_plan and waypoint_pose is not None:
+                            plan_result = self._compute_joint_waypoint_plan_to_pose(
+                                waypoint_pose,
+                                planning_pose,
+                                planner_selects_gripper_spin=planner_selects_gripper_spin,
+                                fixed_gripper_spin_rad=None
+                                if planner_selects_gripper_spin
+                                else gripper_spin_rad,
+                                path_constraints=grasp_spin_path_constraints,
+                                waypoint_label=waypoint_pose_label,
+                                target_label=planning_pose_label,
                             )
                         elif planner_selects_gripper_spin:
                             plan_result = self._move_group_to_pose(
                                 planning_pose,
                                 plan_only=True,
+                                path_constraints=grasp_spin_path_constraints,
                             )
                         else:
                             plan_result = self._move_group_to_pose_with_joint_constraints(
@@ -1138,6 +1243,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                 goal_label="cartesian_start_pose_with_tool_spin"
                                 if use_cartesian_grasp_approach
                                 else "grasp_pose_with_tool_spin",
+                                path_constraints=grasp_spin_path_constraints,
                             )
                         if not bool(plan_result["success"]):
                             cartesian_fraction = plan_result.get("fraction") if isinstance(plan_result, dict) else None
@@ -1151,6 +1257,19 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                                 f"spin={spin_label} gripper_x_sign={gripper_x_sign:+.0f} "
                                 f"retry={plan_retry}/{plan_retries}"
                                 f"{cartesian_note}"
+                            )
+                            continue
+                        validation_pose = target_pose if use_full_cartesian_path else planning_pose
+                        validation_pose_label = "grasp" if use_full_cartesian_path else planning_pose_label
+                        planned_goal_rejection_reason = self._planned_goal_pose_rejection_reason(
+                            plan_result.get("trajectory"),
+                            plan_result.get("trajectory_start"),
+                            validation_pose,
+                            validation_pose_label,
+                        )
+                        if planned_goal_rejection_reason:
+                            self.get_logger().warn(
+                                "Skipping trajectory candidate because " + planned_goal_rejection_reason
                             )
                             continue
                         planned_final_spin_deg = self._trajectory_final_joint_deg(
@@ -1191,14 +1310,26 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                             "entry": entry,
                             "candidate": candidate,
                             "target_pose": target_pose,
-                            "planning_pose": planning_pose,
+                            "planning_pose": waypoint_pose if candidate_use_joint_waypoint_plan else planning_pose,
                             "gripper_spin_deg": planned_final_spin_deg,
                             "requested_gripper_spin_deg": None
                             if planner_selects_gripper_spin
                             else candidate_spin_deg,
                             "planner_selects_gripper_spin": planner_selects_gripper_spin,
-                            "joint_plan_goal_pose": planning_pose_label,
-                            "cartesian_pregrasp_planned": use_cartesian_grasp_approach and not use_full_cartesian_path,
+                            "joint_plan_goal_pose": "->".join(
+                                label for label in (waypoint_pose_label, planning_pose_label)
+                                if label
+                            )
+                            if candidate_use_joint_waypoint_plan
+                            else planning_pose_label,
+                            "joint_waypoint_planned": candidate_use_joint_waypoint_plan,
+                            "joint_waypoint_pose": waypoint_pose,
+                            "joint_waypoint_pose_label": waypoint_pose_label,
+                            "cartesian_pregrasp_planned": (
+                                use_cartesian_grasp_approach
+                                and not use_full_cartesian_path
+                                and not candidate_use_joint_waypoint_plan
+                            ),
                             "cartesian_full_path_planned": use_full_cartesian_path,
                             "gripper_x_sign": gripper_x_sign,
                             "plan_retry": plan_retry,
@@ -1305,11 +1436,23 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if isinstance(trajectory_metrics, dict)
             else float("inf")
         )
+        total_path = (
+            float(trajectory_metrics.get("total_path_motion", float("inf")))
+            if isinstance(trajectory_metrics, dict)
+            else float("inf")
+        )
+        max_joint_path = (
+            float(trajectory_metrics.get("max_joint_path_motion", float("inf")))
+            if isinstance(trajectory_metrics, dict)
+            else float("inf")
+        )
         if metric in {"learned", "ai", "model", "trajectory_selector"}:
             probability = self._trajectory_selector_good_probability(record)
             return (1.0 - probability, duration, precision_score, score)
         if metric in {"duration", "trajectory_duration", "trajectory_duration_sec", "time"}:
             return (duration, precision_score, score)
+        if metric in {"arm_path", "joint_path", "total_motion", "total_path", "min_joint_motion"}:
+            return (total_path, max_joint_path, duration, precision_score, score)
         if metric in {"precision", "grasp_precision"}:
             return (precision_score, score, duration)
         return (precision_score, score, duration)
@@ -1452,9 +1595,15 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "requested_gripper_spin_deg": record.get("requested_gripper_spin_deg"),
                 "planner_selects_gripper_spin": record.get("planner_selects_gripper_spin"),
                 "joint_plan_goal_pose": record.get("joint_plan_goal_pose"),
+                "joint_waypoint_planned": record.get("joint_waypoint_planned"),
+                "joint_waypoint_pose": record.get("joint_waypoint_pose"),
+                "joint_waypoint_pose_label": record.get("joint_waypoint_pose_label"),
                 "cartesian_pregrasp_planned": record.get("cartesian_pregrasp_planned"),
                 "cartesian_full_path_planned": record.get("cartesian_full_path_planned"),
                 "cartesian_fraction": plan_result.get("fraction") if isinstance(plan_result, dict) else None,
+                "split_joint_waypoint_plan": plan_result.get("split_joint_waypoint_plan")
+                if isinstance(plan_result, dict)
+                else None,
                 "gripper_x_sign": record.get("gripper_x_sign"),
                 "plan_retry": record.get("plan_retry"),
                 "plan_retry_count": record.get("plan_retry_count"),
@@ -1531,6 +1680,9 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 ),
                 "clear_target_tomato_collision": bool(self.get_parameter("clear_target_tomato_collision").value),
                 "allow_target_tomato_touch": bool(self.get_parameter("allow_target_tomato_touch").value),
+                "include_target_tomato_collision": bool(
+                    self.get_parameter("include_target_tomato_collision").value
+                ),
             },
         }
         if not self.get_scene_client.wait_for_service(timeout_sec=0.5):
@@ -1607,7 +1759,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.get_logger().info(f"Wrote grasp diagnostics: {path}")
 
     def _execute_selected_grasp_record(self, record: dict[str, object]) -> bool:
-        if bool(self.get_parameter("use_cartesian_grasp_approach").value):
+        if (
+            bool(self.get_parameter("use_cartesian_grasp_approach").value)
+            and not bool(record.get("joint_waypoint_planned", False))
+        ):
             return self._execute_selected_grasp_record_with_cartesian_approach(record)
 
         gripper_spin_deg = float(record["gripper_spin_deg"])
@@ -1626,9 +1781,27 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if not self.execute:
             self.last_grasp_record = record
             return True
-        if not self._execute_joint_trajectory(trajectory):
-            return False
-        record["executed_grasp_trajectories"] = [trajectory]
+        segment_results = plan_result.get("joint_waypoint_segment_results") if isinstance(plan_result, dict) else None
+        if (
+            bool(plan_result.get("split_joint_waypoint_plan", False))
+            and isinstance(segment_results, list)
+            and len(segment_results) == 2
+        ):
+            waypoint_trajectory = segment_results[0].get("trajectory") if isinstance(segment_results[0], dict) else None
+            final_trajectory = segment_results[1].get("trajectory") if isinstance(segment_results[1], dict) else None
+            if waypoint_trajectory is None or final_trajectory is None:
+                self.get_logger().error("Selected joint waypoint record is missing a segment trajectory.")
+                return False
+            if not self._execute_joint_trajectory(waypoint_trajectory):
+                return False
+            if not self._execute_joint_trajectory(final_trajectory):
+                return False
+            record["executed_grasp_trajectories"] = [waypoint_trajectory, final_trajectory]
+            trajectory = final_trajectory
+        else:
+            if not self._execute_joint_trajectory(trajectory):
+                return False
+            record["executed_grasp_trajectories"] = [trajectory]
         if spin_is_planned:
             self.current_gripper_spin_deg = self._trajectory_final_joint_deg(trajectory, "tool_gripper_z_joint", gripper_spin_deg)
         reached = self._verify_reached_pose(target_pose)
@@ -1670,6 +1843,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 tolerance=math.radians(0.5),
                 plan_only=True,
                 goal_label="cartesian_start_pose_with_tool_spin",
+                path_constraints=self._grasp_gripper_spin_range_constraints(),
             )
         if not bool(pregrasp_result["success"]):
             self.get_logger().error("Could not plan to Cartesian start pose.")
@@ -1707,6 +1881,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             target_pose,
             waypoints=waypoints,
             fixed_gripper_spin_deg=gripper_spin_deg,
+            limit_grasp_gripper_spin=True,
         )
         if not bool(cartesian_result["success"]):
             self.get_logger().error(
@@ -1779,11 +1954,29 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self.last_grasp_record = record
             return True
 
-        if not self._execute_joint_trajectory(trajectory):
-            return False
-        record["executed_grasp_trajectories"] = [trajectory]
+        segment_results = plan_result.get("cartesian_segment_results")
+        if (
+            bool(plan_result.get("split_final_grasp_collision_margin", False))
+            and isinstance(segment_results, list)
+            and len(segment_results) == 2
+        ):
+            pre_trajectory = segment_results[0].get("trajectory") if isinstance(segment_results[0], dict) else None
+            final_trajectory = segment_results[1].get("trajectory") if isinstance(segment_results[1], dict) else None
+            if pre_trajectory is None or final_trajectory is None:
+                self.get_logger().error("Selected split Cartesian record is missing a segment trajectory.")
+                return False
+            if not self._execute_joint_trajectory(pre_trajectory):
+                return False
+            self._set_tomato_collision_radius_scales(self._final_grasp_tomato_collision_radius_scale())
+            if not self._execute_joint_trajectory(final_trajectory):
+                return False
+            record["executed_grasp_trajectories"] = [pre_trajectory, final_trajectory]
+        else:
+            if not self._execute_joint_trajectory(trajectory):
+                return False
+            record["executed_grasp_trajectories"] = [trajectory]
         self.current_gripper_spin_deg = self._trajectory_final_joint_deg(
-            trajectory,
+            record["executed_grasp_trajectories"][-1],
             "tool_gripper_z_joint",
             gripper_spin_deg,
         )
@@ -1846,10 +2039,43 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         candidate: dict[str, object] | None,
         use_cartesian_grasp_approach: bool,
     ) -> tuple[Pose, str]:
-        if not use_cartesian_grasp_approach:
-            return target_pose, "grasp"
-
         requested = str(self.get_parameter("joint_plan_goal_pose").value).strip().lower()
+        return self._named_planning_pose_for_candidate(
+            target_pose,
+            candidate,
+            use_cartesian_grasp_approach,
+            requested,
+            fallback_to_start=True,
+        )
+
+    def _joint_waypoint_pose_for_candidate(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None,
+        use_cartesian_grasp_approach: bool,
+    ) -> tuple[Pose, str]:
+        requested = str(self.get_parameter("joint_waypoint_pose").value).strip().lower()
+        return self._named_planning_pose_for_candidate(
+            target_pose,
+            candidate,
+            use_cartesian_grasp_approach,
+            requested,
+            fallback_to_start=False,
+        )
+
+    def _named_planning_pose_for_candidate(
+        self,
+        target_pose: Pose,
+        candidate: dict[str, object] | None,
+        use_cartesian_grasp_approach: bool,
+        requested: str,
+        fallback_to_start: bool,
+    ) -> tuple[Pose, str]:
+        if not use_cartesian_grasp_approach:
+            if requested in {"", "grasp", "target", "c"}:
+                return target_pose, "grasp"
+            return self._pregrasp_pose_for_cartesian_approach(target_pose, candidate=candidate), "pregrasp"
+
         if requested in {"", "cartesian_start", "start", "a"}:
             return self._cartesian_start_pose_for_target(target_pose, candidate=candidate), "a"
 
@@ -1867,13 +2093,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             if requested in {"b", "pregrasp"}:
                 return poses["b"], "b"
             if requested in {"c_pre", "c-pre", "pre_c", "pre-grasp-c", "cartesian_c_pre"}:
-                return poses["c_pre"], "c_pre"
+                return poses["b"], "b"
             if requested in {"c", "grasp", "target"}:
                 return poses["c"], "grasp"
             self.get_logger().warn(
-                f"Unknown joint_plan_goal_pose={requested!r}; falling back to Cartesian A/start pose."
+                f"Unknown planning pose name={requested!r}; "
+                f"falling back to {'Cartesian A/start' if fallback_to_start else 'B/pregrasp'} pose."
             )
-            return poses["a"], "a"
+            if fallback_to_start:
+                return poses["a"], "a"
+            return poses["b"], "b"
 
         if requested in {"b", "pregrasp", "c_pre", "c-pre", "pre_c"}:
             return self._pregrasp_pose_for_cartesian_approach(target_pose, candidate=candidate), "pregrasp"
@@ -1896,7 +2125,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "xy_dogleg_staged",
         }:
             poses = self._top_view_cartesian_poses(target_pose, candidate=candidate)
-            waypoints = [poses["b"], poses["c_pre"]]
+            waypoints = [poses["b"]]
             if not self._cartesian_stop_at_c_pre_enabled():
                 waypoints.append(poses["c"])
             if include_start:
@@ -1912,25 +2141,14 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         approach_axis = self._cartesian_tomato_y_approach_axis(target_pose, candidate=candidate)
 
         pregrasp_distance = max(0.0, float(self.get_parameter("cartesian_pregrasp_distance").value))
-        c_pre_distance = max(0.0, float(self.get_parameter("cartesian_top_view_c_pre_distance").value))
-        if pregrasp_distance > 1e-9 and c_pre_distance >= pregrasp_distance:
-            requested_c_pre_distance = c_pre_distance
-            c_pre_distance = pregrasp_distance * 0.5
-            self.get_logger().warn(
-                "cartesian_top_view_c_pre_distance must be between C and B. "
-                f"requested={requested_c_pre_distance:.3f}m >= B distance={pregrasp_distance:.3f}m; "
-                f"using {c_pre_distance:.3f}m instead."
-            )
-
         b_pose = self._pose_on_tomato_y_axis_from_target(target_pose, approach_axis, pregrasp_distance, candidate)
-        c_pre_pose = self._pose_on_tomato_y_axis_from_target(target_pose, approach_axis, c_pre_distance, candidate)
         a_pose = self._top_view_a_pose_between_current_and_b(b_pose, target_pose, approach_axis)
         return {
             "entry": a_pose,
             "a": a_pose,
             "pregrasp": b_pose,
             "b": b_pose,
-            "c_pre": c_pre_pose,
+            "c_pre": b_pose,
             "grasp": target_pose,
             "c": target_pose,
         }
@@ -1970,7 +2188,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         pose.position.x = float(pose_xyz[0])
         pose.position.y = float(pose_xyz[1])
         pose.position.z = float(pose_xyz[2])
-        pose.orientation = target_pose.orientation
+        pose.orientation = copy.deepcopy(target_pose.orientation)
 
         axis_xy = np.array([axis_xyz[0], axis_xyz[1]], dtype=float)
         axis_xy_norm = float(np.linalg.norm(axis_xy))
@@ -2182,7 +2400,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             a_pose.position.x = float(current_pose.position.x + (b_pose.position.x - current_pose.position.x) * fraction)
             a_pose.position.y = float(current_pose.position.y + (b_pose.position.y - current_pose.position.y) * fraction)
             a_pose.position.z = float(b_pose.position.z)
-            a_pose.orientation = target_pose.orientation
+            a_pose.orientation = copy.deepcopy(target_pose.orientation)
             return a_pose
 
         axis_xy = axis_xy / axis_xy_norm
@@ -2209,7 +2427,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         a_pose.position.x = float(a_xy[0])
         a_pose.position.y = float(a_xy[1])
         a_pose.position.z = float(b_pose.position.z)
-        a_pose.orientation = target_pose.orientation
+        a_pose.orientation = copy.deepcopy(target_pose.orientation)
         self.get_logger().info(
             "Top-view Cartesian A point doglegs into B instead of cutting diagonally "
             f"fraction={fraction:.2f} "
@@ -2268,7 +2486,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         copied.position.x = float(pose.position.x)
         copied.position.y = float(pose.position.y)
         copied.position.z = float(pose.position.z)
-        copied.orientation = target_pose.orientation
+        copied.orientation = copy.deepcopy(target_pose.orientation)
         return copied
 
     def _cartesian_xy_approach_axis(
@@ -2438,14 +2656,232 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         shifted.position.x = float(pose.position.x + offset[0])
         shifted.position.y = float(pose.position.y + offset[1])
         shifted.position.z = float(pose.position.z)
-        shifted.orientation = pose.orientation
+        shifted.orientation = copy.deepcopy(pose.orientation)
         return shifted
+
+    def _compute_joint_waypoint_plan_to_pose(
+        self,
+        waypoint_pose: Pose,
+        target_pose: Pose,
+        planner_selects_gripper_spin: bool,
+        fixed_gripper_spin_rad: float | None,
+        path_constraints: Constraints | None,
+        waypoint_label: str = "waypoint",
+        target_label: str = "target",
+    ) -> dict[str, object]:
+        self.get_logger().info(
+            "Computing joint waypoint grasp plan: "
+            f"current -> {waypoint_label} -> {target_label} "
+            f"waypoint_{self.target_link}_xyz=({waypoint_pose.position.x:.4f}, "
+            f"{waypoint_pose.position.y:.4f}, {waypoint_pose.position.z:.4f}) "
+            f"{target_label}_{self.target_link}_xyz=({target_pose.position.x:.4f}, "
+            f"{target_pose.position.y:.4f}, {target_pose.position.z:.4f})"
+        )
+
+        if planner_selects_gripper_spin:
+            waypoint_result = self._move_group_to_pose(
+                waypoint_pose,
+                plan_only=True,
+                path_constraints=path_constraints,
+            )
+        else:
+            if fixed_gripper_spin_rad is None:
+                raise RuntimeError("fixed_gripper_spin_rad is required when planner_selects_gripper_spin=false")
+            waypoint_result = self._move_group_to_pose_with_joint_constraints(
+                waypoint_pose,
+                {"tool_gripper_z_joint": fixed_gripper_spin_rad},
+                tolerance=math.radians(0.25),
+                plan_only=True,
+                goal_label=f"joint_waypoint_{waypoint_label}_with_tool_spin",
+                path_constraints=path_constraints,
+            )
+        if not bool(waypoint_result.get("success", False)):
+            waypoint_result["joint_waypoint_segment_results"] = [waypoint_result]
+            waypoint_result["split_joint_waypoint_plan"] = True
+            return waypoint_result
+
+        final_start_state = self._robot_state_from_trajectory_end(waypoint_result.get("trajectory"))
+        if final_start_state is None:
+            self.get_logger().error("Could not build joint waypoint final start state from waypoint trajectory.")
+            return {
+                "success": False,
+                "error_code": waypoint_result.get("error_code"),
+                "trajectory": waypoint_result.get("trajectory"),
+                "trajectory_start": waypoint_result.get("trajectory_start"),
+                "planning_time": float(waypoint_result.get("planning_time", 0.0)),
+                "joint_waypoint_segment_results": [waypoint_result],
+                "split_joint_waypoint_plan": True,
+            }
+
+        if planner_selects_gripper_spin:
+            final_result = self._move_group_to_pose(
+                target_pose,
+                plan_only=True,
+                path_constraints=path_constraints,
+                start_state=final_start_state,
+            )
+        else:
+            final_result = self._move_group_to_pose_with_joint_constraints(
+                target_pose,
+                {"tool_gripper_z_joint": fixed_gripper_spin_rad},
+                tolerance=math.radians(0.25),
+                plan_only=True,
+                goal_label="joint_waypoint_grasp_with_tool_spin",
+                path_constraints=path_constraints,
+                start_state=final_start_state,
+            )
+
+        planning_time = float(waypoint_result.get("planning_time", 0.0)) + float(
+            final_result.get("planning_time", 0.0)
+        )
+        if not bool(final_result.get("success", False)):
+            return {
+                "success": False,
+                "error_code": final_result.get("error_code"),
+                "trajectory": waypoint_result.get("trajectory"),
+                "trajectory_start": waypoint_result.get("trajectory_start"),
+                "planning_time": planning_time,
+                "joint_waypoint_segment_results": [waypoint_result, final_result],
+                "split_joint_waypoint_plan": True,
+            }
+
+        combined_trajectory = self._combine_cartesian_trajectories(
+            waypoint_result.get("trajectory"),
+            final_result.get("trajectory"),
+        )
+        if combined_trajectory is None:
+            self.get_logger().error("Could not combine joint waypoint trajectories.")
+            return {
+                "success": False,
+                "error_code": final_result.get("error_code"),
+                "trajectory": waypoint_result.get("trajectory"),
+                "trajectory_start": waypoint_result.get("trajectory_start"),
+                "planning_time": planning_time,
+                "joint_waypoint_segment_results": [waypoint_result, final_result],
+                "split_joint_waypoint_plan": True,
+            }
+
+        return {
+            "success": True,
+            "error_code": final_result.get("error_code"),
+            "trajectory": combined_trajectory,
+            "trajectory_start": waypoint_result.get("trajectory_start"),
+            "planning_time": planning_time,
+            "point_count": len(combined_trajectory.joint_trajectory.points),
+            "joint_names": list(combined_trajectory.joint_trajectory.joint_names),
+            "joint_waypoint_segment_results": [waypoint_result, final_result],
+            "split_joint_waypoint_plan": True,
+        }
+
+    def _compute_full_cartesian_grasp_path_to_pose(
+        self,
+        target_pose: Pose,
+        waypoints: list[Pose],
+        fixed_gripper_spin_deg: float | None = None,
+        limit_grasp_gripper_spin: bool = True,
+    ) -> dict[str, object]:
+        if (
+            not bool(self.get_parameter("relax_tomato_collision_margin_for_final_grasp").value)
+            or self._cartesian_stop_at_c_pre_enabled()
+            or len(waypoints) < 2
+        ):
+            return self._compute_cartesian_path_to_pose(
+                target_pose,
+                waypoints=waypoints,
+                fixed_gripper_spin_deg=fixed_gripper_spin_deg,
+                limit_grasp_gripper_spin=limit_grasp_gripper_spin,
+            )
+
+        approach_scale = self._approach_tomato_collision_radius_scale()
+        final_scale = self._final_grasp_tomato_collision_radius_scale()
+        pre_waypoints = list(waypoints[:-1])
+        final_waypoints = [waypoints[-1]]
+        self._set_tomato_collision_radius_scales(approach_scale)
+        self.get_logger().info(
+            "Computing split Cartesian grasp path: "
+            f"pre_waypoints={len(pre_waypoints)} final_waypoints={len(final_waypoints)} "
+            f"pre_collision_scale={approach_scale:.2f} final_collision_scale={final_scale:.2f}"
+        )
+
+        pre_result = self._compute_cartesian_path_to_pose(
+            target_pose,
+            waypoints=pre_waypoints,
+            fixed_gripper_spin_deg=fixed_gripper_spin_deg,
+            limit_grasp_gripper_spin=limit_grasp_gripper_spin,
+        )
+        if not bool(pre_result.get("success", False)):
+            return pre_result
+
+        final_start_state = self._robot_state_from_trajectory_end(pre_result.get("trajectory"))
+        if final_start_state is None:
+            self.get_logger().error("Could not build final Cartesian start state from C_pre trajectory.")
+            return {
+                "success": False,
+                "error_code": pre_result.get("error_code"),
+                "trajectory": pre_result.get("trajectory"),
+                "planning_time": float(pre_result.get("planning_time", 0.0)),
+                "fraction": float(pre_result.get("fraction", 0.0)),
+            }
+
+        self._set_tomato_collision_radius_scales(final_scale)
+        try:
+            final_result = self._compute_cartesian_path_to_pose(
+                target_pose,
+                waypoints=final_waypoints,
+                fixed_gripper_spin_deg=fixed_gripper_spin_deg,
+                limit_grasp_gripper_spin=limit_grasp_gripper_spin,
+                start_state=final_start_state,
+            )
+        finally:
+            self._set_tomato_collision_radius_scales(approach_scale)
+
+        if not bool(final_result.get("success", False)):
+            return {
+                "success": False,
+                "error_code": final_result.get("error_code"),
+                "trajectory": pre_result.get("trajectory"),
+                "planning_time": float(pre_result.get("planning_time", 0.0))
+                + float(final_result.get("planning_time", 0.0)),
+                "fraction": min(float(pre_result.get("fraction", 0.0)), float(final_result.get("fraction", 0.0))),
+                "cartesian_segment_results": [pre_result, final_result],
+                "split_final_grasp_collision_margin": True,
+            }
+
+        combined_trajectory = self._combine_cartesian_trajectories(
+            pre_result.get("trajectory"),
+            final_result.get("trajectory"),
+        )
+        if combined_trajectory is None:
+            self.get_logger().error("Could not combine split Cartesian grasp trajectories.")
+            return {
+                "success": False,
+                "error_code": final_result.get("error_code"),
+                "trajectory": pre_result.get("trajectory"),
+                "planning_time": float(pre_result.get("planning_time", 0.0))
+                + float(final_result.get("planning_time", 0.0)),
+                "fraction": min(float(pre_result.get("fraction", 0.0)), float(final_result.get("fraction", 0.0))),
+                "cartesian_segment_results": [pre_result, final_result],
+                "split_final_grasp_collision_margin": True,
+            }
+
+        return {
+            "success": True,
+            "error_code": final_result.get("error_code"),
+            "trajectory": combined_trajectory,
+            "planning_time": float(pre_result.get("planning_time", 0.0))
+            + float(final_result.get("planning_time", 0.0)),
+            "fraction": min(float(pre_result.get("fraction", 0.0)), float(final_result.get("fraction", 0.0))),
+            "cartesian_segment_results": [pre_result, final_result],
+            "split_final_grasp_collision_margin": True,
+        }
 
     def _compute_cartesian_path_to_pose(
         self,
         target_pose: Pose,
         waypoints: list[Pose] | None = None,
         fixed_gripper_spin_deg: float | None = None,
+        limit_grasp_gripper_spin: bool = True,
+        start_state: RobotState | None = None,
     ) -> dict[str, object]:
         if waypoints is None:
             waypoints = [target_pose]
@@ -2462,16 +2898,16 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             "xy_dogleg_staged",
         }:
             stop_at_c_pre = self._cartesian_stop_at_c_pre_enabled()
-            if stop_at_c_pre and len(waypoints) == 3:
-                labels = ["A", "B", "C_pre"]
-            elif stop_at_c_pre and len(waypoints) == 2:
-                labels = ["B", "C_pre"]
-            elif len(waypoints) == 4:
-                labels = ["A", "B", "C_pre", "C"]
+            if stop_at_c_pre and len(waypoints) == 2:
+                labels = ["A", "B"]
+            elif stop_at_c_pre and len(waypoints) == 1:
+                labels = ["B"]
             elif len(waypoints) == 3:
-                labels = ["B", "C_pre", "C"]
-            else:
+                labels = ["A", "B", "C"]
+            elif len(waypoints) == 2:
                 labels = ["B", "C"]
+            else:
+                labels = []
         else:
             labels = []
         waypoint_summary_parts = []
@@ -2490,7 +2926,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
         request = GetCartesianPath.Request()
         request.header.frame_id = self.base_frame
-        request.start_state.is_diff = True
+        if start_state is None:
+            request.start_state.is_diff = True
+        else:
+            request.start_state = start_state
         request.group_name = self.group_name
         request.link_name = self.target_link
         request.waypoints = list(waypoints)
@@ -2505,6 +2944,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             float(self.get_parameter("cartesian_revolute_jump_threshold").value),
         )
         request.avoid_collisions = bool(self.get_parameter("cartesian_avoid_collisions").value)
+        path_constraints = None
         if (
             fixed_gripper_spin_deg is not None
             and bool(self.get_parameter("cartesian_lock_gripper_spin").value)
@@ -2521,12 +2961,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             constraints = Constraints()
             constraints.name = "fixed_tool_gripper_z_joint_for_cartesian_path"
             constraints.joint_constraints = [joint_constraint]
-            request.path_constraints = constraints
+            path_constraints = constraints
             self.get_logger().info(
                 "Cartesian path locks tool_gripper_z_joint "
                 f"to {float(fixed_gripper_spin_deg):.1f}deg "
                 f"+/-{math.degrees(tolerance_rad):.1f}deg"
             )
+        elif limit_grasp_gripper_spin:
+            path_constraints = self._grasp_gripper_spin_range_constraints(
+                name="grasp_tool_gripper_z_joint_range_for_cartesian_path"
+            )
+        if path_constraints is not None:
+            request.path_constraints = path_constraints
 
         future = self.cartesian_path_client.call_async(request)
         rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_sec)
@@ -2605,12 +3051,12 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         if total_length <= 1e-9:
             return
 
-        # Full path: current -> A -> B -> C_pre -> C, so B->C starts after two segments.
-        # Staged path: current(A) -> B -> C_pre -> C, so B->C starts after one segment.
-        # When stopping at C_pre, slow only the final B->C_pre segment.
+        # Full path: current -> A -> B -> C, so B->C starts after two segments.
+        # Staged path: current(A) -> B -> C, so B->C starts after one segment.
+        # When stopping before grasp, slow only the final segment into B.
         if self._cartesian_stop_at_c_pre_enabled():
             before_b_to_c_segments = max(0, len(segment_lengths) - 1)
-        elif len(waypoints) >= 4:
+        elif len(waypoints) >= 3:
             before_b_to_c_segments = 2 if current_pose is not None else 1
         else:
             before_b_to_c_segments = 1 if current_pose is not None else 0
@@ -2733,7 +3179,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         )
         return candidates
 
-    def _clamp_grasp_gripper_spin_deg(self, angle_deg: float) -> float:
+    def _grasp_gripper_spin_bounds_deg(self) -> tuple[float, float]:
         min_spin_deg = float(self.get_parameter("min_grasp_gripper_spin_deg").value)
         max_spin_deg = float(self.get_parameter("max_grasp_gripper_spin_deg").value)
         if min_spin_deg > max_spin_deg:
@@ -2744,13 +3190,35 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             min_joint_spin_deg, max_joint_spin_deg = max_joint_spin_deg, min_joint_spin_deg
         min_spin_deg = max(min_spin_deg, min_joint_spin_deg)
         max_spin_deg = min(max_spin_deg, max_joint_spin_deg)
+        if min_spin_deg > max_spin_deg:
+            midpoint = (min_spin_deg + max_spin_deg) * 0.5
+            min_spin_deg = midpoint
+            max_spin_deg = midpoint
+        return min_spin_deg, max_spin_deg
+
+    def _grasp_gripper_spin_range_constraints(
+        self,
+        name: str = "grasp_tool_gripper_z_joint_range",
+    ) -> Constraints:
+        min_spin_deg, max_spin_deg = self._grasp_gripper_spin_bounds_deg()
+        center_spin_deg = (min_spin_deg + max_spin_deg) * 0.5
+        joint_constraint = JointConstraint()
+        joint_constraint.joint_name = "tool_gripper_z_joint"
+        joint_constraint.position = math.radians(center_spin_deg)
+        joint_constraint.tolerance_below = math.radians(max(0.0, center_spin_deg - min_spin_deg))
+        joint_constraint.tolerance_above = math.radians(max(0.0, max_spin_deg - center_spin_deg))
+        joint_constraint.weight = 1.0
+        constraints = Constraints()
+        constraints.name = name
+        constraints.joint_constraints = [joint_constraint]
+        return constraints
+
+    def _clamp_grasp_gripper_spin_deg(self, angle_deg: float) -> float:
+        min_spin_deg, max_spin_deg = self._grasp_gripper_spin_bounds_deg()
         return float(np.clip(float(angle_deg), min_spin_deg, max_spin_deg))
 
     def _grasp_gripper_spin_rejection_reason(self, angle_deg: float) -> str:
-        min_spin_deg = float(self.get_parameter("min_grasp_gripper_spin_deg").value)
-        max_spin_deg = float(self.get_parameter("max_grasp_gripper_spin_deg").value)
-        if min_spin_deg > max_spin_deg:
-            min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
+        min_spin_deg, max_spin_deg = self._grasp_gripper_spin_bounds_deg()
         angle_deg = float(angle_deg)
         tolerance_deg = max(
             0.0,
@@ -2773,10 +3241,7 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             return self._grasp_gripper_spin_rejection_reason(fallback_angle_deg)
 
         joint_index = joint_names.index("tool_gripper_z_joint")
-        min_spin_deg = float(self.get_parameter("min_grasp_gripper_spin_deg").value)
-        max_spin_deg = float(self.get_parameter("max_grasp_gripper_spin_deg").value)
-        if min_spin_deg > max_spin_deg:
-            min_spin_deg, max_spin_deg = max_spin_deg, min_spin_deg
+        min_spin_deg, max_spin_deg = self._grasp_gripper_spin_bounds_deg()
         path_tolerance_deg = max(
             0.0,
             float(self.get_parameter("grasp_gripper_spin_limit_tolerance_deg").value),
@@ -3245,9 +3710,19 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
 
     def _prepare_tomato_for_grasp(self, object_id: str) -> None:
         suppressed = self._base_suppressed_collision_ids() | set(self.harvested_tomato_ids)
-        suppressed.add(object_id)
+        keep_target_collision = bool(self.get_parameter("include_target_tomato_collision").value)
+        self._set_tomato_collision_radius_scales(self._approach_tomato_collision_radius_scale())
+        if keep_target_collision:
+            suppressed.discard(object_id)
+        else:
+            suppressed.add(object_id)
         self._set_scene_string_array("suppressed_collision_ids", suppressed)
         self._publish_collision_removals(suppressed)
+        if keep_target_collision:
+            self.get_logger().info(
+                f"Keeping active target collision enabled for approach/grasp planning: {object_id}"
+            )
+            return
         if bool(self.get_parameter("clear_target_tomato_collision").value):
             self._remove_tomato_collision(object_id)
         if bool(self.get_parameter("allow_target_tomato_touch").value):
@@ -3340,6 +3815,22 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         parameter = self._scene_string_array_parameter(name, values)
         if not self._set_scene_parameters([parameter], timeout_sec=5.0):
             self.get_logger().warn(f"tomato_scene_node parameter service was not found; {name} was not updated.")
+
+    def _approach_tomato_collision_radius_scale(self) -> float:
+        return max(1.0, float(self.get_parameter("tomato_collision_radius_scale").value))
+
+    def _final_grasp_tomato_collision_radius_scale(self) -> float:
+        return max(1.0, float(self.get_parameter("final_grasp_tomato_collision_radius_scale").value))
+
+    def _set_tomato_collision_radius_scales(self, scale: float) -> bool:
+        scale = max(1.0, float(scale))
+        return self._set_scene_parameters(
+            [
+                self._scene_double_parameter("tomato_collision_radius_scale", scale),
+                self._scene_double_parameter("target_tomato_collision_radius_scale", scale),
+            ],
+            timeout_sec=2.0,
+        )
 
     def _load_scene_harvested_tomato_ids(self) -> set[str] | None:
         if not self.scene_get_param_client.wait_for_service(timeout_sec=10.0):

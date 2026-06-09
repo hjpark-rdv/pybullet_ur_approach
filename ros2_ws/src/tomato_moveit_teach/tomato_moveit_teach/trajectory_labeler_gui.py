@@ -1,6 +1,7 @@
 import math
 import time
 import sys
+from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 from tkinter import ttk
@@ -12,9 +13,14 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.parameter import Parameter
 from rclpy.time import Time
 from tf2_ros import TransformException
+from moveit_msgs.msg import RobotState
 
 from tomato_moveit_teach.moveit_harvest_sequence import MoveItHarvestSequence, matrix_from_quaternion
-from tomato_moveit_teach.trajectory_dataset import append_jsonl, make_label_sample
+from tomato_moveit_teach.trajectory_dataset import (
+    make_label_sample,
+    replace_jsonl_by_field_value,
+    upsert_jsonl_by_keys,
+)
 
 
 class TrajectoryLabelerGui(MoveItHarvestSequence):
@@ -26,17 +32,24 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         self.latest_payload: dict[str, object] | None = None
         self.latest_valid_records: list[dict[str, object]] = []
         self.liked_candidate_indices: set[int] = set()
+        self.bad_candidate_indices: set[int] = set()
         self._populating_candidate_tree = False
         self._gui_closed = False
         self.current_planning_request_id = ""
         self._candidate_id_counter = 0
         self.current_rank = 1
+        self.capture_dataset_path: str | None = None
+        self.rviz_goal_state_pub = self.create_publisher(
+            RobotState,
+            "/rviz/moveit/update_custom_goal_state",
+            10,
+        )
 
     def run_gui(self) -> None:
         root = tk.Tk()
         self.root = root
         root.title("Tomato Trajectory Labeler")
-        root.geometry("1120x720")
+        root.geometry("1520x820")
 
         top = ttk.Frame(root, padding=8)
         top.pack(fill=tk.BOTH, expand=True)
@@ -60,6 +73,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         self.plan_button = ttk.Button(controls, text="Plan Selected", command=self._ui_plan_selected)
         self.plan_button.pack(side=tk.LEFT, padx=4)
         self.action_buttons.append(self.plan_button)
+        self.rviz_goal_button = ttk.Button(
+            controls,
+            text="Set RViz Goal From Tomato",
+            command=self._ui_set_rviz_goal_from_selected_tomato,
+        )
+        self.rviz_goal_button.pack(side=tk.LEFT, padx=4)
+        self.action_buttons.append(self.rviz_goal_button)
         self.next_button = ttk.Button(controls, text="Next Candidate Rank", command=self._ui_next_candidate)
         self.next_button.pack(side=tk.LEFT, padx=4)
         self.action_buttons.append(self.next_button)
@@ -90,6 +110,19 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         self.spin_search_var = tk.BooleanVar(value=bool(self.get_parameter("use_gripper_spin_search").value))
         self.select_best_var = tk.BooleanVar(value=bool(self.get_parameter("select_best_trajectory_candidate").value))
         self.selection_metric_var = tk.StringVar(value=str(self.get_parameter("best_trajectory_selection_metric").value))
+        self.naturalness_filter_var = tk.BooleanVar(
+            value=bool(self.get_parameter("use_trajectory_naturalness_filter").value)
+        )
+        self.wrist2_vine_guard_var = tk.BooleanVar(value=bool(self.get_parameter("use_wrist2_vine_guard").value))
+        self.limit_wrist2_var = tk.BooleanVar(value=bool(self.get_parameter("limit_wrist_2_from_start").value))
+        self.max_joint_path_deg_var = tk.StringVar(
+            value=f"{float(self.get_parameter('max_trajectory_joint_path_deg').value):.1f}"
+        )
+        self.max_total_path_deg_var = tk.StringVar(
+            value=f"{float(self.get_parameter('max_trajectory_total_path_deg').value):.1f}"
+        )
+        self.use_joint_waypoint_var = tk.BooleanVar(value=bool(self.get_parameter("use_joint_waypoint_plan").value))
+        self.joint_waypoint_pose_var = tk.StringVar(value=str(self.get_parameter("joint_waypoint_pose").value))
 
         for label, variable, width in (
             ("retries", self.plan_retries_var, 4),
@@ -102,16 +135,19 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
 
         ttk.Checkbutton(planning, text="early exit", variable=self.early_exit_var).pack(side=tk.LEFT, padx=(10, 2))
         ttk.Checkbutton(planning, text="spin search", variable=self.spin_search_var).pack(side=tk.LEFT, padx=2)
+        ttk.Label(planning, text="off=free spin").pack(side=tk.LEFT, padx=(0, 2))
         ttk.Checkbutton(planning, text="best", variable=self.select_best_var).pack(side=tk.LEFT, padx=2)
         ttk.Label(planning, text="metric").pack(side=tk.LEFT, padx=(10, 2))
         ttk.Combobox(
             planning,
             width=9,
             textvariable=self.selection_metric_var,
-            values=("score", "duration", "precision", "learned"),
+            values=("score", "duration", "arm_path", "precision", "learned"),
             state="readonly",
         ).pack(side=tk.LEFT)
-        ttk.Button(planning, text="Apply", command=self._ui_apply_planning_options).pack(side=tk.LEFT, padx=(10, 2))
+        apply_options_button = ttk.Button(planning, text="Apply Planning/Filters", command=self._ui_apply_planning_options)
+        apply_options_button.pack(side=tk.LEFT, padx=(10, 2))
+        self.action_buttons.append(apply_options_button)
 
         rail = ttk.Frame(top)
         rail.pack(fill=tk.X, pady=(8, 0))
@@ -130,9 +166,11 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         middle.pack(fill=tk.BOTH, expand=True, pady=8)
 
         left = ttk.Frame(middle, padding=4)
-        right = ttk.Frame(middle, padding=4)
+        center = ttk.Frame(middle, padding=4)
+        filter_panel = ttk.Frame(middle, padding=4)
         middle.add(left, weight=1)
-        middle.add(right, weight=2)
+        middle.add(center, weight=3)
+        middle.add(filter_panel, weight=1)
 
         ttk.Label(left, text="Visible / selectable tomatoes").pack(anchor=tk.W)
         self.tomato_list = tk.Listbox(left, height=22)
@@ -140,22 +178,69 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
 
         label_frame = ttk.Frame(left)
         label_frame.pack(fill=tk.X, pady=8)
-        self.save_good_button = ttk.Button(label_frame, text="Save Good", command=lambda: self._ui_save_label("good", 1.0))
+        self.save_good_button = ttk.Button(
+            label_frame,
+            text="Save Selected as Good",
+            command=lambda: self._ui_save_label("good", 1.0),
+        )
         self.save_good_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(self.save_good_button)
-        self.save_bad_button = ttk.Button(label_frame, text="Save Bad", command=lambda: self._ui_save_label("bad", 0.0))
+        self.save_bad_button = ttk.Button(
+            label_frame,
+            text="Save Selected as Bad",
+            command=lambda: self._ui_save_label("bad", 0.0),
+        )
         self.save_bad_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(self.save_bad_button)
         ttk.Label(label_frame, text="Score").pack(side=tk.LEFT, padx=(12, 2))
         self.score_var = tk.StringVar(value="5")
         ttk.Entry(label_frame, width=4, textvariable=self.score_var).pack(side=tk.LEFT)
-        self.save_score_button = ttk.Button(label_frame, text="Save Score", command=self._ui_save_score)
+        self.save_score_button = ttk.Button(label_frame, text="Save Selected Score", command=self._ui_save_score)
         self.save_score_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(self.save_score_button)
 
-        candidate_frame = ttk.LabelFrame(right, text="Successful Plans", padding=4)
+        filters = ttk.LabelFrame(filter_panel, text="Trajectory Filter Options", padding=6)
+        filters.pack(fill=tk.X, pady=(0, 8))
+        filter_header = ttk.Frame(filters)
+        filter_header.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(filter_header, text="Edit values, then press apply.").pack(side=tk.LEFT)
+        apply_filters_button = ttk.Button(filter_header, text="Apply Filters", command=self._ui_apply_planning_options)
+        apply_filters_button.pack(side=tk.RIGHT)
+        self.action_buttons.append(apply_filters_button)
+        ttk.Checkbutton(filters, text="naturalness filter", variable=self.naturalness_filter_var).pack(anchor=tk.W)
+        ttk.Checkbutton(filters, text="wrist2 vine guard", variable=self.wrist2_vine_guard_var).pack(anchor=tk.W)
+        ttk.Checkbutton(filters, text="limit wrist2 from start", variable=self.limit_wrist2_var).pack(anchor=tk.W)
+        ttk.Checkbutton(filters, text="joint waypoint plan", variable=self.use_joint_waypoint_var).pack(
+            anchor=tk.W,
+            pady=(6, 0),
+        )
+
+        waypoint_row = ttk.Frame(filters)
+        waypoint_row.pack(fill=tk.X, pady=(2, 0))
+        ttk.Label(waypoint_row, text="waypoint").pack(side=tk.LEFT)
+        ttk.Combobox(
+            waypoint_row,
+            width=8,
+            textvariable=self.joint_waypoint_pose_var,
+            values=("a", "b", "pregrasp"),
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        joint_path_row = ttk.Frame(filters)
+        joint_path_row.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(joint_path_row, text="max joint path deg").pack(side=tk.LEFT)
+        ttk.Entry(joint_path_row, width=8, textvariable=self.max_joint_path_deg_var).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(filters, text="per joint, default 240, try 160-360").pack(anchor=tk.W, padx=(14, 0))
+
+        total_path_row = ttk.Frame(filters)
+        total_path_row.pack(fill=tk.X, pady=(6, 0))
+        ttk.Label(total_path_row, text="max total path deg").pack(side=tk.LEFT)
+        ttk.Entry(total_path_row, width=8, textvariable=self.max_total_path_deg_var).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(filters, text="all joints, default 620, try 350-900").pack(anchor=tk.W, padx=(14, 0))
+
+        candidate_frame = ttk.LabelFrame(center, text="Successful Plans - check Good/Bad candidates here", padding=4)
         candidate_frame.pack(fill=tk.BOTH, expand=True)
-        candidate_columns = ("liked", "rank", "score", "duration", "spin", "sign", "points", "retry")
+        candidate_columns = ("good", "bad", "rank", "score", "duration", "spin", "sign", "points", "retry")
         self.candidate_tree = ttk.Treeview(
             candidate_frame,
             columns=candidate_columns,
@@ -164,7 +249,8 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             selectmode="browse",
         )
         for column, label, width in (
-            ("liked", "Like", 48),
+            ("good", "Good?", 56),
+            ("bad", "Bad?", 56),
             ("rank", "Rank", 48),
             ("score", "Score", 70),
             ("duration", "Duration", 76),
@@ -182,21 +268,36 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         self.candidate_tree.bind("<<TreeviewSelect>>", self._ui_candidate_selected)
         self.candidate_tree.bind("<Button-1>", self._ui_candidate_tree_click)
 
-        candidate_buttons = ttk.Frame(right)
+        candidate_buttons = ttk.Frame(center)
         candidate_buttons.pack(fill=tk.X, pady=(6, 8))
         show_button = ttk.Button(candidate_buttons, text="Show Selected Plan", command=self._ui_show_selected_candidate)
         show_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(show_button)
-        toggle_button = ttk.Button(candidate_buttons, text="Toggle Like", command=self._ui_toggle_selected_candidate_like)
+        toggle_button = ttk.Button(
+            candidate_buttons,
+            text="Toggle Good Check",
+            command=self._ui_toggle_selected_candidate_good,
+        )
         toggle_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(toggle_button)
-        save_checked_button = ttk.Button(candidate_buttons, text="Save Checked Good", command=self._ui_save_checked_good)
+        bad_toggle_button = ttk.Button(
+            candidate_buttons,
+            text="Toggle Bad Check",
+            command=self._ui_toggle_selected_candidate_bad,
+        )
+        bad_toggle_button.pack(side=tk.LEFT, padx=2)
+        self.action_buttons.append(bad_toggle_button)
+        save_checked_button = ttk.Button(
+            candidate_buttons,
+            text="Save Checked Labels",
+            command=self._ui_save_checked_labels,
+        )
         save_checked_button.pack(side=tk.LEFT, padx=2)
         self.action_buttons.append(save_checked_button)
 
-        ttk.Label(right, text="Status / sample details").pack(anchor=tk.W)
-        self.status_text = tk.Text(right, height=12)
-        self.status_text.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(center, text="Status / sample details").pack(anchor=tk.W)
+        self.status_text = tk.Text(center, height=8)
+        self.status_text.pack(fill=tk.X, expand=False)
 
         root.protocol("WM_DELETE_WINDOW", self._ui_close)
         self._set_status("Ready. Start RViz/MoveIt first, then capture visible tomatoes.")
@@ -231,6 +332,22 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         if hasattr(self, "root"):
             self.root.update()
 
+    def _new_capture_dataset_path(self) -> str:
+        base_path = Path(str(self.get_parameter("trajectory_label_dataset_path").value)).expanduser()
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        millis = int((time.time() % 1.0) * 1000)
+        suffix = base_path.suffix or ".jsonl"
+        output_dir = base_path.parent / "capture_labels"
+        output_path = output_dir / f"{base_path.stem}_{stamp}_{millis:03d}{suffix}"
+        return str(output_path)
+
+    def _active_dataset_path(self) -> str:
+        if self.capture_dataset_path:
+            return self.capture_dataset_path
+        self.capture_dataset_path = self._new_capture_dataset_path()
+        self._set_status(f"No capture label file existed; reserved {self.capture_dataset_path}.", "LABEL FILE")
+        return self.capture_dataset_path
+
     def _ui_capture_visible(self) -> None:
         try:
             self._set_busy(True, "Capturing camera-visible tomatoes ...", "CAPTURING")
@@ -241,11 +358,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 self._sync_scene_for_current_run()
             entries = self._selected_tomato_entries()
             entries = self._filter_camera_visible_tomato_entries(entries)
+            self.capture_dataset_path = self._new_capture_dataset_path()
             self.visible_entries = entries
             self.latest_record = None
             self.latest_payload = None
             self.latest_valid_records = []
             self.liked_candidate_indices.clear()
+            self.bad_candidate_indices.clear()
             self._populate_candidate_tree()
             self.tomato_list.delete(0, tk.END)
             for entry in entries:
@@ -257,7 +376,11 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                     f"row={entry.get('vine_row_index', 0)} "
                     f"xyz=({pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f})",
                 )
-            self._set_status(f"Capture done: {len(entries)} camera-visible tomato(s).", "CAPTURE DONE")
+            self._set_status(
+                f"Capture done: {len(entries)} camera-visible tomato(s). "
+                f"Reserved label path={self.capture_dataset_path}",
+                "CAPTURE DONE",
+            )
         except Exception as exc:
             messagebox.showerror("Capture failed", str(exc))
             self._set_status(f"Capture failed: {exc}", "CAPTURE FAILED")
@@ -374,7 +497,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             return None
         return index
 
-    def _format_candidate_row(self, index: int, record: dict[str, object]) -> tuple[str, str, str, str, str, str, str, str]:
+    def _format_candidate_row(self, index: int, record: dict[str, object]) -> tuple[str, str, str, str, str, str, str, str, str]:
         metrics = record.get("trajectory_metrics", {})
         if not isinstance(metrics, dict):
             metrics = {}
@@ -386,6 +509,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         retry = f"{record.get('plan_retry', '?')}/{record.get('plan_retry_count', '?')}"
         return (
             "[x]" if index in self.liked_candidate_indices else "[ ]",
+            "[x]" if index in self.bad_candidate_indices else "[ ]",
             str(index + 1),
             f"{float(score):.3f}" if isinstance(score, (int, float)) else str(score),
             f"{float(duration):.3f}s" if isinstance(duration, (int, float)) else str(duration),
@@ -506,6 +630,141 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             "PLAN SHOWN",
         )
 
+    @staticmethod
+    def _record_plan_trajectory(record: dict[str, object]):
+        plan_result = record.get("plan_result", {})
+        if not isinstance(plan_result, dict):
+            return None, None
+        return plan_result.get("trajectory"), plan_result.get("trajectory_start")
+
+    def _robot_state_from_record_goal(self, record: dict[str, object]) -> RobotState:
+        trajectory, trajectory_start = self._record_plan_trajectory(record)
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            raise RuntimeError("Selected record does not contain a planned joint trajectory.")
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        final_point = trajectory.joint_trajectory.points[-1]
+        if len(joint_names) != len(final_point.positions):
+            raise RuntimeError(
+                "Planned trajectory final point does not match its joint name list "
+                f"({len(final_point.positions)} positions for {len(joint_names)} joints)."
+            )
+
+        ordered_names: list[str] = []
+        positions_by_name: dict[str, float] = {}
+
+        def set_joint(name: str, position: float) -> None:
+            name = str(name)
+            if name not in positions_by_name:
+                ordered_names.append(name)
+            positions_by_name[name] = float(position)
+
+        if trajectory_start is not None:
+            start_joint_state = getattr(trajectory_start, "joint_state", None)
+            if start_joint_state is not None:
+                for name, position in zip(start_joint_state.name, start_joint_state.position):
+                    set_joint(str(name), float(position))
+
+        for name, position in self.latest_joint_positions.items():
+            if name not in positions_by_name:
+                set_joint(name, position)
+
+        for name, position in zip(joint_names, final_point.positions):
+            set_joint(str(name), float(position))
+
+        if not ordered_names:
+            raise RuntimeError("Could not build a RobotState from the planned trajectory.")
+
+        robot_state = RobotState()
+        robot_state.is_diff = False
+        robot_state.joint_state.header.stamp = self.get_clock().now().to_msg()
+        robot_state.joint_state.header.frame_id = self.base_frame
+        robot_state.joint_state.name = ordered_names
+        robot_state.joint_state.position = [positions_by_name[name] for name in ordered_names]
+        if trajectory_start is not None and getattr(trajectory_start, "multi_dof_joint_state", None) is not None:
+            robot_state.multi_dof_joint_state = trajectory_start.multi_dof_joint_state
+        return robot_state
+
+    def _publish_rviz_goal_state_from_record(self, record: dict[str, object]) -> bool:
+        robot_state = self._robot_state_from_record_goal(record)
+        subscriber_count = self.rviz_goal_state_pub.get_subscription_count()
+        for _ in range(3):
+            self.rviz_goal_state_pub.publish(robot_state)
+            rclpy.spin_once(self, timeout_sec=0.03)
+        if subscriber_count <= 0:
+            self.get_logger().warn(
+                "Published RViz custom goal state, but no subscriber was detected on "
+                "/rviz/moveit/update_custom_goal_state. Start RViz with external program control enabled."
+            )
+            return False
+        return True
+
+    def _ui_set_rviz_goal_from_selected_tomato(self) -> None:
+        entry = self._selected_entry()
+        if entry is None:
+            messagebox.showwarning("No tomato selected", "Capture and select a tomato first.")
+            return
+        try:
+            self._set_force_rank(int(self.rank_var.get()))
+            if not self._ui_apply_planning_options():
+                return
+            object_id = self._entry_collision_id(entry)
+            request_id = self._new_planning_request_id()
+            self.latest_record = None
+            self.latest_payload = None
+            self.latest_valid_records = []
+            self.liked_candidate_indices.clear()
+            self.bad_candidate_indices.clear()
+            self._populate_candidate_tree()
+            self._set_busy(
+                True,
+                f"Planning target pose for {object_id} request={request_id}; RViz goal state will be updated on success.",
+                "GOAL PLANNING",
+            )
+            record = self._preplan_grasp_record_for_entry(
+                entry,
+                object_id,
+                use_rule_grasp=True,
+                relative_transform=None,
+            )
+            valid_records = list(getattr(self, "_preplan_last_valid_records", []))
+            self._assign_candidate_ids(valid_records)
+            if record is None:
+                self.latest_valid_records = valid_records
+                self._populate_candidate_tree()
+                self._set_status(
+                    f"Could not compute a valid target plan for {object_id}; RViz goal state was not changed.",
+                    "GOAL PLAN FAILED",
+                )
+                return
+            if record not in valid_records:
+                valid_records.append(record)
+                self._assign_candidate_ids(valid_records)
+            selected_index = next((index for index, candidate in enumerate(valid_records) if candidate is record), 0)
+            self.latest_record = record
+            self.latest_valid_records = valid_records
+            self.current_rank = selected_index + 1
+            self.rank_var.set(str(self.current_rank))
+            self.latest_payload = self._diagnostics_payload_for_labeler(record, valid_records, "gui_rviz_goal_state")
+            self._populate_candidate_tree(record)
+            published = self._publish_rviz_goal_state_from_record(record)
+            target_pose = record.get("target_pose")
+            pose_text = ""
+            if target_pose is not None:
+                pose_text = (
+                    f" target_xyz=({target_pose.position.x:.3f}, "
+                    f"{target_pose.position.y:.3f}, {target_pose.position.z:.3f})"
+                )
+            subscriber_note = "RViz query goal updated" if published else "published, but RViz subscriber was not detected"
+            self._set_status(
+                f"{subscriber_note}: {object_id} rank={self.current_rank}.{pose_text}",
+                "RVIZ GOAL SET" if published else "RVIZ GOAL WARN",
+            )
+        except Exception as exc:
+            messagebox.showerror("Set RViz goal failed", str(exc))
+            self._set_status(f"Set RViz goal failed: {exc}", "RVIZ GOAL FAILED")
+        finally:
+            self._set_busy(False)
+
     def _ui_candidate_selected(self, _event=None) -> None:
         if self._gui_closed or self._populating_candidate_tree:
             return
@@ -519,23 +778,41 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             return
         column = self.candidate_tree.identify_column(event.x)
         row = self.candidate_tree.identify_row(event.y)
-        if column != "#1" or not row:
+        if column not in ("#1", "#2") or not row:
             return
         index = self._candidate_index_from_iid(row)
         if index is None:
             return
-        self._toggle_candidate_like(index)
+        if column == "#1":
+            self._toggle_candidate_good(index)
+        else:
+            self._toggle_candidate_bad(index)
         return "break"
 
-    def _toggle_candidate_like(self, index: int) -> None:
+    def _toggle_candidate_good(self, index: int) -> None:
         if index in self.liked_candidate_indices:
             self.liked_candidate_indices.remove(index)
         else:
             self.liked_candidate_indices.add(index)
+            self.bad_candidate_indices.discard(index)
         self._refresh_candidate_row(index)
         self._set_status(
-            f"Candidate rank={index + 1} like={'on' if index in self.liked_candidate_indices else 'off'}.",
-            "LIKE UPDATED",
+            f"Candidate rank={index + 1} good-check="
+            f"{'on' if index in self.liked_candidate_indices else 'off'}.",
+            "GOOD CHECK UPDATED",
+        )
+
+    def _toggle_candidate_bad(self, index: int) -> None:
+        if index in self.bad_candidate_indices:
+            self.bad_candidate_indices.remove(index)
+        else:
+            self.bad_candidate_indices.add(index)
+            self.liked_candidate_indices.discard(index)
+        self._refresh_candidate_row(index)
+        self._set_status(
+            f"Candidate rank={index + 1} bad-check="
+            f"{'on' if index in self.bad_candidate_indices else 'off'}.",
+            "BAD CHECK UPDATED",
         )
 
     def _ui_show_selected_candidate(self) -> None:
@@ -547,23 +824,39 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             return
         self._show_candidate_record(index)
 
-    def _ui_toggle_selected_candidate_like(self) -> None:
+    def _ui_toggle_selected_candidate_good(self) -> None:
         index = self._selected_candidate_index()
         if index is None:
             messagebox.showwarning("No plan selected", "Select a successful plan first.")
             return
-        self._toggle_candidate_like(index)
+        self._toggle_candidate_good(index)
+
+    def _ui_toggle_selected_candidate_bad(self) -> None:
+        index = self._selected_candidate_index()
+        if index is None:
+            messagebox.showwarning("No plan selected", "Select a successful plan first.")
+            return
+        self._toggle_candidate_bad(index)
 
     def _planning_option_values(self) -> dict[str, object]:
+        use_gripper_spin_search = bool(self.spin_search_var.get())
         return {
             "plan_retries_per_grasp_candidate": max(1, int(self.plan_retries_var.get())),
             "planning_attempts": max(1, int(self.planning_attempts_var.get())),
             "allowed_planning_time": max(0.05, float(self.allowed_time_var.get())),
             "move_group_action_timeout_sec": max(0.1, float(self.action_timeout_var.get())),
             "use_excellent_trajectory_early_exit": bool(self.early_exit_var.get()),
-            "use_gripper_spin_search": bool(self.spin_search_var.get()),
+            "use_gripper_spin_search": use_gripper_spin_search,
+            "planner_selects_gripper_spin": not use_gripper_spin_search,
             "select_best_trajectory_candidate": bool(self.select_best_var.get()),
             "best_trajectory_selection_metric": str(self.selection_metric_var.get()),
+            "use_trajectory_naturalness_filter": bool(self.naturalness_filter_var.get()),
+            "use_wrist2_vine_guard": bool(self.wrist2_vine_guard_var.get()),
+            "limit_wrist_2_from_start": bool(self.limit_wrist2_var.get()),
+            "max_trajectory_joint_path_deg": max(0.0, float(self.max_joint_path_deg_var.get())),
+            "max_trajectory_total_path_deg": max(0.0, float(self.max_total_path_deg_var.get())),
+            "use_joint_waypoint_plan": bool(self.use_joint_waypoint_var.get()),
+            "joint_waypoint_pose": str(self.joint_waypoint_pose_var.get()),
         }
 
     def _set_planning_option_vars(self, values: dict[str, object]) -> None:
@@ -575,6 +868,22 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         self.spin_search_var.set(bool(values["use_gripper_spin_search"]))
         self.select_best_var.set(bool(values["select_best_trajectory_candidate"]))
         self.selection_metric_var.set(str(values["best_trajectory_selection_metric"]))
+        self.naturalness_filter_var.set(
+            bool(values.get("use_trajectory_naturalness_filter", self.naturalness_filter_var.get()))
+        )
+        self.wrist2_vine_guard_var.set(bool(values.get("use_wrist2_vine_guard", self.wrist2_vine_guard_var.get())))
+        self.limit_wrist2_var.set(bool(values.get("limit_wrist_2_from_start", self.limit_wrist2_var.get())))
+        self.max_joint_path_deg_var.set(
+            f"{float(values.get('max_trajectory_joint_path_deg', self.max_joint_path_deg_var.get())):.1f}"
+        )
+        self.max_total_path_deg_var.set(
+            f"{float(values.get('max_trajectory_total_path_deg', self.max_total_path_deg_var.get())):.1f}"
+        )
+        self.use_joint_waypoint_var.set(bool(values.get("use_joint_waypoint_plan", self.use_joint_waypoint_var.get())))
+        waypoint_pose = str(values.get("joint_waypoint_pose", self.joint_waypoint_pose_var.get()))
+        if waypoint_pose in {"c_pre", "c-pre", "pre_c", "cartesian_c_pre"}:
+            waypoint_pose = "b"
+        self.joint_waypoint_pose_var.set(waypoint_pose)
 
     def _ui_apply_planning_preset(self) -> None:
         preset = self.planning_preset_var.get()
@@ -591,6 +900,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 "use_gripper_spin_search": False,
                 "select_best_trajectory_candidate": True,
                 "best_trajectory_selection_metric": "duration",
+                "use_trajectory_naturalness_filter": True,
+                "use_wrist2_vine_guard": True,
+                "limit_wrist_2_from_start": True,
+                "max_trajectory_joint_path_deg": 240.0,
+                "max_trajectory_total_path_deg": 620.0,
+                "use_joint_waypoint_plan": False,
+                "joint_waypoint_pose": "a",
             },
             "review": {
                 "plan_retries_per_grasp_candidate": 4,
@@ -601,6 +917,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 "use_gripper_spin_search": False,
                 "select_best_trajectory_candidate": True,
                 "best_trajectory_selection_metric": "duration",
+                "use_trajectory_naturalness_filter": True,
+                "use_wrist2_vine_guard": True,
+                "limit_wrist_2_from_start": True,
+                "max_trajectory_joint_path_deg": 240.0,
+                "max_trajectory_total_path_deg": 620.0,
+                "use_joint_waypoint_plan": False,
+                "joint_waypoint_pose": "a",
             },
             "collect": {
                 "plan_retries_per_grasp_candidate": 10,
@@ -611,6 +934,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 "use_gripper_spin_search": True,
                 "select_best_trajectory_candidate": True,
                 "best_trajectory_selection_metric": "score",
+                "use_trajectory_naturalness_filter": True,
+                "use_wrist2_vine_guard": True,
+                "limit_wrist_2_from_start": True,
+                "max_trajectory_joint_path_deg": 240.0,
+                "max_trajectory_total_path_deg": 620.0,
+                "use_joint_waypoint_plan": False,
+                "joint_waypoint_pose": "a",
             },
         }
         self._set_planning_option_vars(presets[preset])
@@ -630,8 +960,25 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                         value=bool(values["use_excellent_trajectory_early_exit"]),
                     ),
                     Parameter("use_gripper_spin_search", value=bool(values["use_gripper_spin_search"])),
+                    Parameter("planner_selects_gripper_spin", value=bool(values["planner_selects_gripper_spin"])),
                     Parameter("select_best_trajectory_candidate", value=bool(values["select_best_trajectory_candidate"])),
                     Parameter("best_trajectory_selection_metric", value=str(values["best_trajectory_selection_metric"])),
+                    Parameter(
+                        "use_trajectory_naturalness_filter",
+                        value=bool(values["use_trajectory_naturalness_filter"]),
+                    ),
+                    Parameter("use_wrist2_vine_guard", value=bool(values["use_wrist2_vine_guard"])),
+                    Parameter("limit_wrist_2_from_start", value=bool(values["limit_wrist_2_from_start"])),
+                    Parameter(
+                        "max_trajectory_joint_path_deg",
+                        value=float(values["max_trajectory_joint_path_deg"]),
+                    ),
+                    Parameter(
+                        "max_trajectory_total_path_deg",
+                        value=float(values["max_trajectory_total_path_deg"]),
+                    ),
+                    Parameter("use_joint_waypoint_plan", value=bool(values["use_joint_waypoint_plan"])),
+                    Parameter("joint_waypoint_pose", value=str(values["joint_waypoint_pose"])),
                 ]
             )
             self._set_status(
@@ -643,7 +990,14 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 f"timeout={values['move_group_action_timeout_sec']:.2f}s "
                 f"early_exit={values['use_excellent_trajectory_early_exit']} "
                 f"spin_search={values['use_gripper_spin_search']} "
-                f"metric={values['best_trajectory_selection_metric']}",
+                f"spin_mode={'free' if values['planner_selects_gripper_spin'] else 'candidate_search'} "
+                f"metric={values['best_trajectory_selection_metric']} "
+                f"naturalness_filter={values['use_trajectory_naturalness_filter']} "
+                f"wrist2_vine_guard={values['use_wrist2_vine_guard']} "
+                f"limit_wrist2={values['limit_wrist_2_from_start']} "
+                f"max_joint_path={values['max_trajectory_joint_path_deg']:.1f}deg "
+                f"max_total_path={values['max_trajectory_total_path_deg']:.1f}deg "
+                f"joint_waypoint={values['use_joint_waypoint_plan']}:{values['joint_waypoint_pose']}",
                 "OPTIONS SET",
             )
             return True
@@ -667,6 +1021,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             self.latest_payload = None
             self.latest_valid_records = []
             self.liked_candidate_indices.clear()
+            self.bad_candidate_indices.clear()
             self._populate_candidate_tree()
             self._set_busy(
                 True,
@@ -687,6 +1042,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 self.latest_payload = None
                 self.latest_valid_records = valid_records
                 self.liked_candidate_indices.clear()
+                self.bad_candidate_indices.clear()
                 self._populate_candidate_tree()
                 if valid_records:
                     self._set_status(
@@ -702,6 +1058,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 self._assign_candidate_ids(valid_records)
             self.latest_valid_records = valid_records
             self.liked_candidate_indices.clear()
+            self.bad_candidate_indices.clear()
             payload = self._diagnostics_payload_for_labeler(record, valid_records, "gui_selected")
             self.latest_payload = payload
             plan_result = record.get("plan_result", {})
@@ -882,13 +1239,13 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         }
 
     @staticmethod
-    def _label_save_summary(sample: dict[str, object], dataset_path: str) -> str:
+    def _label_save_summary(sample: dict[str, object], dataset_path: str, operation: str = "saved") -> str:
         candidate = sample.get("candidate", {})
         trajectory = candidate.get("trajectory", {}) if isinstance(candidate, dict) else {}
         points = trajectory.get("points", []) if isinstance(trajectory, dict) else []
         point_count = len(points) if isinstance(points, list) else 0
         return (
-            f"Saved sample_id={sample.get('sample_id')} "
+            f"Label {operation}: sample_id={sample.get('sample_id')} "
             f"request={sample.get('planning_request_id')} "
             f"candidate={sample.get('candidate_id')} "
             f"label={sample.get('label')} score={sample.get('human_score')} "
@@ -900,7 +1257,7 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
             messagebox.showwarning("No plan", "Plan a selected tomato before saving a label.")
             return
         try:
-            dataset_path = str(self.get_parameter("trajectory_label_dataset_path").value)
+            dataset_path = self._active_dataset_path()
             if self.latest_payload is None:
                 valid_records = self.latest_valid_records or [self.latest_record]
                 self.latest_payload = self._diagnostics_payload_for_labeler(
@@ -916,8 +1273,12 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
                 note="gui_label",
                 candidate_rank=self.current_rank,
             )
-            append_jsonl(dataset_path, sample)
-            self._set_status(self._label_save_summary(sample, dataset_path), "SAVED")
+            operation = upsert_jsonl_by_keys(
+                dataset_path,
+                sample,
+                ["planning_request_id", "candidate_id"],
+            )
+            self._set_status(self._label_save_summary(sample, dataset_path, operation), "SAVED")
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
             self._set_status(f"Save failed: {exc}", "SAVE FAILED")
@@ -932,37 +1293,54 @@ class TrajectoryLabelerGui(MoveItHarvestSequence):
         label = "good" if normalized >= 0.5 else "bad"
         self._ui_save_label(label, normalized)
 
-    def _ui_save_checked_good(self) -> None:
+    def _ui_save_checked_labels(self) -> None:
         if not self.latest_valid_records:
             messagebox.showwarning("No plans", "Plan a selected tomato before saving checked candidates.")
             return
-        if not self.liked_candidate_indices:
-            messagebox.showwarning("No checked plans", "Check one or more successful plans first.")
-            return
+        checked_indices = sorted(self.liked_candidate_indices | self.bad_candidate_indices)
         try:
-            dataset_path = str(self.get_parameter("trajectory_label_dataset_path").value)
-            saved = 0
-            for index in sorted(self.liked_candidate_indices):
+            dataset_path = self._active_dataset_path()
+            samples: list[dict[str, object]] = []
+            saved_good = 0
+            saved_bad = 0
+            for index in checked_indices:
                 if index < 0 or index >= len(self.latest_valid_records):
                     continue
+                label = "good" if index in self.liked_candidate_indices else "bad"
+                human_score = 1.0 if label == "good" else 0.0
                 record = self.latest_valid_records[index]
                 payload = self._diagnostics_payload_for_labeler(
                     record,
                     self.latest_valid_records,
-                    "gui_checked_good",
+                    "gui_checked_labels",
                 )
                 sample = make_label_sample(
                     payload,
                     payload["selected"],
-                    label="good",
-                    human_score=1.0,
-                    note="gui_checked_good",
+                    label=label,
+                    human_score=human_score,
+                    note="gui_checked_labels",
                     candidate_rank=index + 1,
                 )
-                append_jsonl(dataset_path, sample)
-                saved += 1
-                self._set_status(self._label_save_summary(sample, dataset_path), "SAVED")
-            self._set_status(f"Saved {saved} checked good plan(s).", "SAVED")
+                samples.append(sample)
+                if label == "good":
+                    saved_good += 1
+                else:
+                    saved_bad += 1
+            request_id = str(self.latest_valid_records[0].get("planning_request_id") or self.current_planning_request_id)
+            removed, saved = replace_jsonl_by_field_value(
+                dataset_path,
+                "planning_request_id",
+                request_id,
+                samples,
+            )
+            for sample in samples:
+                self._set_status(self._label_save_summary(sample, dataset_path, "written"), "SAVED")
+            self._set_status(
+                f"Overwrote checked labels for request={request_id}: "
+                f"removed_previous={removed}, saved={saved}, good={saved_good}, bad={saved_bad}.",
+                "SAVED",
+            )
         except Exception as exc:
             messagebox.showerror("Save checked failed", str(exc))
             self._set_status(f"Save checked failed: {exc}", "SAVE FAILED")

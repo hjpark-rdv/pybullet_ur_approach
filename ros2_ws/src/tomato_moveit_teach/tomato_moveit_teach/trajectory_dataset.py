@@ -71,6 +71,40 @@ def append_jsonl(path: str | Path, payload: dict[str, Any]) -> None:
         stream.write(json.dumps(_json_safe(payload), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
 
 
+def write_jsonl(path: str | Path, payloads: list[dict[str, Any]]) -> None:
+    output_path = Path(path).expanduser()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    with temp_path.open("w", encoding="utf-8") as stream:
+        for payload in payloads:
+            stream.write(json.dumps(_json_safe(payload), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
+    temp_path.replace(output_path)
+
+
+def upsert_jsonl_by_keys(path: str | Path, payload: dict[str, Any], key_fields: list[str]) -> str:
+    records = read_jsonl(path)
+    key = tuple(payload.get(field) for field in key_fields)
+    kept = [record for record in records if tuple(record.get(field) for field in key_fields) != key]
+    operation = "updated" if len(kept) != len(records) else "inserted"
+    kept.append(payload)
+    write_jsonl(path, kept)
+    return operation
+
+
+def replace_jsonl_by_field_value(
+    path: str | Path,
+    field_name: str,
+    field_value: Any,
+    payloads: list[dict[str, Any]],
+) -> tuple[int, int]:
+    records = read_jsonl(path)
+    kept = [record for record in records if record.get(field_name) != field_value]
+    removed = len(records) - len(kept)
+    kept.extend(payloads)
+    write_jsonl(path, kept)
+    return removed, len(payloads)
+
+
 def write_json(path: str | Path, payload: dict[str, Any]) -> None:
     output_path = Path(path).expanduser()
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -31,7 +31,6 @@
 #   -p cartesian_pregrasp_distance:=0.09 \
 #   -p cartesian_fraction_threshold:=0.95 \
 #   -p cartesian_max_step:=0.005 \
-#   -p cartesian_top_view_c_pre_distance:=0.03 \
 #   -p cartesian_top_view_reference_point:=tool_tip_link \
 #   -p target_tomato_index:=0 \
 #   -p cartesian_slow_b_to_c:=true \
@@ -47,7 +46,6 @@
 #   -p cartesian_approach_mode:=top_view \
 #   -p cartesian_full_path_from_current:=true \
 #   -p cartesian_pregrasp_distance:=0.09 \
-#   -p cartesian_top_view_c_pre_distance:=0.03 \
 #   -p cartesian_top_view_reference_point:=tool_tip_link \
 #   -p cartesian_stop_at_c_pre:=false \
 #   -p cartesian_fraction_threshold:=0.95 \
@@ -71,19 +69,24 @@ cd /root/pybullet_ur_approach
 RANK=1
 GRIPPER_X_SIGN="${GRIPPER_X_SIGN:-0.0}"
 USE_GRIPPER_SPIN_SEARCH="${USE_GRIPPER_SPIN_SEARCH:-false}"
+PLANNER_SELECTS_GRIPPER_SPIN="${PLANNER_SELECTS_GRIPPER_SPIN:-false}"
 RETURN_HOME_BEFORE_EACH_TARGET="${RETURN_HOME_BEFORE_EACH_TARGET:-false}"
 HARVEST_CAMERA_VISIBLE_ONLY="${HARVEST_CAMERA_VISIBLE_ONLY:-true}"
 TOMATO_Z_SPIN_DEG="${TOMATO_Z_SPIN_DEG:-current}"
 PREPLAN_VISIBLE_HARVEST_TRAJECTORIES="${PREPLAN_VISIBLE_HARVEST_TRAJECTORIES:-false}"
 PREPLAN_EXECUTE_PARTIAL_SUCCESS="${PREPLAN_EXECUTE_PARTIAL_SUCCESS:-true}"
+TOMATO_COLLISION_RADIUS_SCALE="${TOMATO_COLLISION_RADIUS_SCALE:-1.25}"
+FINAL_GRASP_TOMATO_COLLISION_RADIUS_SCALE="${FINAL_GRASP_TOMATO_COLLISION_RADIUS_SCALE:-1.0}"
+if [ "$PLANNER_SELECTS_GRIPPER_SPIN" = "auto" ]; then
+  PLANNER_SELECTS_GRIPPER_SPIN=false
+fi
 
 ./run_tomato_harvest_fast.sh both "$TOMATO_Z_SPIN_DEG" 8 true -40 \
   -p use_cartesian_grasp_approach:=true \
-  -p planner_selects_gripper_spin:=false \
+  -p planner_selects_gripper_spin:=$PLANNER_SELECTS_GRIPPER_SPIN \
   -p cartesian_approach_mode:=top_view \
   -p cartesian_full_path_from_current:=true \
   -p cartesian_pregrasp_distance:=0.05 \
-  -p cartesian_top_view_c_pre_distance:=0.02 \
   -p cartesian_top_view_reference_point:=tool_tip_link \
   -p cartesian_stop_at_c_pre:=false \
   -p cartesian_fraction_threshold:=0.95 \
@@ -93,6 +96,12 @@ PREPLAN_EXECUTE_PARTIAL_SUCCESS="${PREPLAN_EXECUTE_PARTIAL_SUCCESS:-true}"
   -p harvest_camera_visible_only:=$HARVEST_CAMERA_VISIBLE_ONLY \
   -p preplan_visible_harvest_trajectories:=$PREPLAN_VISIBLE_HARVEST_TRAJECTORIES \
   -p preplan_execute_partial_success:=$PREPLAN_EXECUTE_PARTIAL_SUCCESS \
+  -p include_target_tomato_collision:=true \
+  -p tomato_collision_radius_scale:=$TOMATO_COLLISION_RADIUS_SCALE \
+  -p final_grasp_tomato_collision_radius_scale:=$FINAL_GRASP_TOMATO_COLLISION_RADIUS_SCALE \
+  -p disable_tomato_collision_for_rule_test:=false \
+  -p clear_target_tomato_collision:=false \
+  -p allow_target_tomato_touch:=false \
   -p use_excellent_trajectory_early_exit:=false \
   -p use_gripper_spin_search:=$USE_GRIPPER_SPIN_SEARCH \
   -p right_gripper_spin_deg:=0.0 \
@@ -103,8 +112,8 @@ PREPLAN_EXECUTE_PARTIAL_SUCCESS="${PREPLAN_EXECUTE_PARTIAL_SUCCESS:-true}"
   -p max_grasp_gripper_spin_deg:=90.0 \
   -p min_gripper_spin_deg:=-180.0 \
   -p max_gripper_spin_deg:=180.0 \
-  -p grasp_gripper_spin_limit_tolerance_deg:=999.0 \
-  -p grasp_gripper_spin_final_tolerance_deg:=30.0 \
+  -p grasp_gripper_spin_limit_tolerance_deg:=0.0 \
+  -p grasp_gripper_spin_final_tolerance_deg:=0.0 \
   -p limit_wrist_2_from_start:=false \
   -p return_home_before_each_target:=$RETURN_HOME_BEFORE_EACH_TARGET \
   -p force_gripper_x_sign:=$GRIPPER_X_SIGN \

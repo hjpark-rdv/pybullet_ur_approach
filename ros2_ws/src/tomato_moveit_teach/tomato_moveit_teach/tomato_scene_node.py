@@ -48,6 +48,8 @@ class TomatoSceneNode(Node):
         self.declare_parameter("publish_planning_scene", True)
         self.declare_parameter("include_other_tomato_collision", True)
         self.declare_parameter("include_target_tomato_collision", False)
+        self.declare_parameter("tomato_collision_radius_scale", 1.25, numeric_descriptor)
+        self.declare_parameter("target_tomato_collision_radius_scale", 1.25, numeric_descriptor)
         self.declare_parameter("include_target_branch_collision", False)
         self.declare_parameter("include_ground_collision", True)
         self.declare_parameter("include_ceiling_collision", True)
@@ -124,6 +126,10 @@ class TomatoSceneNode(Node):
         self.publish_planning_scene = bool(self.get_parameter("publish_planning_scene").value)
         self.include_other_tomato_collision = bool(self.get_parameter("include_other_tomato_collision").value)
         self.include_target_tomato_collision = bool(self.get_parameter("include_target_tomato_collision").value)
+        self.tomato_collision_radius_scale = float(self.get_parameter("tomato_collision_radius_scale").value)
+        self.target_tomato_collision_radius_scale = float(
+            self.get_parameter("target_tomato_collision_radius_scale").value
+        )
         self.include_target_branch_collision = bool(self.get_parameter("include_target_branch_collision").value)
         self.include_ground_collision = bool(self.get_parameter("include_ground_collision").value)
         self.include_ceiling_collision = bool(self.get_parameter("include_ceiling_collision").value)
@@ -258,6 +264,12 @@ class TomatoSceneNode(Node):
                     layout_changed = True
                 elif parameter.name == "include_target_tomato_collision":
                     self.include_target_tomato_collision = bool(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "tomato_collision_radius_scale":
+                    self.tomato_collision_radius_scale = float(parameter.value)
+                    layout_changed = True
+                elif parameter.name == "target_tomato_collision_radius_scale":
+                    self.target_tomato_collision_radius_scale = float(parameter.value)
                     layout_changed = True
                 elif parameter.name == "include_target_branch_collision":
                     self.include_target_branch_collision = bool(parameter.value)
@@ -594,7 +606,13 @@ class TomatoSceneNode(Node):
                 if self.include_target_branch_collision:
                     objects.append(self._remove_collision_object("target_branch"))
         elif self.include_target_tomato_collision and "target_tomato" not in suppressed:
-            objects.append(self._sphere_collision_object("target_tomato", self.object_position, self.tomato_radius))
+            objects.append(
+                self._sphere_collision_object(
+                    "target_tomato",
+                    self.object_position,
+                    self._target_tomato_collision_radius(),
+                )
+            )
         if (
             self.include_target_branch_collision
             and not target_harvested
@@ -678,10 +696,18 @@ class TomatoSceneNode(Node):
                 self._sphere_collision_object(
                     object_id,
                     entry["position"],
-                    self.tomato_radius,
+                    self._tomato_collision_radius(),
                 )
             )
         return objects
+
+    def _tomato_collision_radius(self) -> float:
+        scale = max(1.0, float(getattr(self, "tomato_collision_radius_scale", 1.0)))
+        return float(self.tomato_radius) * scale
+
+    def _target_tomato_collision_radius(self) -> float:
+        scale = max(1.0, float(getattr(self, "target_tomato_collision_radius_scale", 1.0)))
+        return float(self.tomato_radius) * scale
 
     def _sphere_collision_object(self, object_id: str, position, radius: float) -> CollisionObject:
         obj = CollisionObject()

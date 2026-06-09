@@ -16,7 +16,9 @@ from moveit_msgs.msg import (
     MoveItErrorCodes,
     OrientationConstraint,
     PositionConstraint,
+    RobotState,
 )
+from moveit_msgs.srv import GetPositionFK
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -70,6 +72,10 @@ class MoveItGraspPlanner(Node):
         self.declare_parameter("individual_stem_spin_max_deg", 360.0, numeric_descriptor)
         self.declare_parameter("position_tolerance", 0.003)
         self.declare_parameter("orientation_tolerance_deg", 1.0)
+        self.declare_parameter("validate_planned_goal_pose", False)
+        self.declare_parameter("planned_goal_position_tolerance", 0.006)
+        self.declare_parameter("planned_goal_orientation_tolerance_deg", 2.0)
+        self.declare_parameter("planned_goal_fk_timeout_sec", 1.0)
         self.declare_parameter("allowed_planning_time", 8.0)
         self.declare_parameter("planning_attempts", 8)
         self.declare_parameter("planning_pipeline_id", "ompl")
@@ -201,6 +207,7 @@ class MoveItGraspPlanner(Node):
             str(self.get_parameter("trajectory_controller_action").value),
         )
         self.display_trajectory_pub = self.create_publisher(DisplayTrajectory, "/display_planned_path", 10)
+        self.fk_client = self.create_client(GetPositionFK, "compute_fk")
         self.latest_joint_positions: dict[str, float] = {}
         self._fk_chain_cache: dict[str, list[dict[str, object]]] = {}
         self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
@@ -248,8 +255,20 @@ class MoveItGraspPlanner(Node):
     def _plan_to_pose(self, target_pose: Pose) -> bool:
         return bool(self._move_group_to_pose(target_pose)["success"])
 
-    def _move_group_to_pose(self, target_pose: Pose, plan_only: bool | None = None) -> dict[str, object]:
-        return self._move_group_to_constraints(self._pose_constraint(target_pose), plan_only, "pose")
+    def _move_group_to_pose(
+        self,
+        target_pose: Pose,
+        plan_only: bool | None = None,
+        path_constraints: Constraints | None = None,
+        start_state: RobotState | None = None,
+    ) -> dict[str, object]:
+        return self._move_group_to_constraints(
+            self._pose_constraint(target_pose),
+            plan_only,
+            "pose",
+            path_constraints=path_constraints,
+            start_state=start_state,
+        )
 
     def _move_group_to_pose_with_joint_constraints(
         self,
@@ -258,6 +277,8 @@ class MoveItGraspPlanner(Node):
         tolerance: float = 0.002,
         plan_only: bool | None = None,
         goal_label: str = "pose_with_joints",
+        path_constraints: Constraints | None = None,
+        start_state: RobotState | None = None,
     ) -> dict[str, object]:
         constraints = self._pose_constraint(target_pose)
         constraints.name = goal_label
@@ -269,7 +290,13 @@ class MoveItGraspPlanner(Node):
             joint_constraint.tolerance_below = float(tolerance)
             joint_constraint.weight = 1.0
             constraints.joint_constraints.append(joint_constraint)
-        return self._move_group_to_constraints(constraints, plan_only, goal_label)
+        return self._move_group_to_constraints(
+            constraints,
+            plan_only,
+            goal_label,
+            path_constraints=path_constraints,
+            start_state=start_state,
+        )
 
     def _joint_state_callback(self, msg: JointState) -> None:
         self.latest_joint_positions = {
@@ -307,6 +334,8 @@ class MoveItGraspPlanner(Node):
         constraints: Constraints,
         plan_only: bool | None = None,
         goal_label: str = "target",
+        path_constraints: Constraints | None = None,
+        start_state: RobotState | None = None,
     ) -> dict[str, object]:
         if plan_only is None:
             plan_only = not self.execute
@@ -319,7 +348,9 @@ class MoveItGraspPlanner(Node):
         goal.request.allowed_planning_time = float(self.get_parameter("allowed_planning_time").value)
         goal.request.max_velocity_scaling_factor = float(self.get_parameter("velocity_scale").value)
         goal.request.max_acceleration_scaling_factor = float(self.get_parameter("acceleration_scale").value)
-        if bool(self.get_parameter("use_home_start_state_for_planning").value):
+        if start_state is not None:
+            goal.request.start_state = start_state
+        elif bool(self.get_parameter("use_home_start_state_for_planning").value):
             joint_names = [str(name) for name in self.get_parameter("home_joint_names").value]
             joint_positions = [float(position) for position in self.get_parameter("home_joint_positions").value]
             if len(joint_names) == len(joint_positions):
@@ -342,6 +373,8 @@ class MoveItGraspPlanner(Node):
         goal.request.workspace_parameters.max_corner.y = 1.0
         goal.request.workspace_parameters.max_corner.z = 1.3
         goal.request.goal_constraints.append(constraints)
+        if path_constraints is not None:
+            goal.request.path_constraints = path_constraints
 
         goal.planning_options.plan_only = bool(plan_only)
         goal.planning_options.replan = True
@@ -421,6 +454,128 @@ class MoveItGraspPlanner(Node):
             f"joints={list(trajectory.joint_trajectory.joint_names)}"
         )
         return True
+
+    def _planned_goal_pose_rejection_reason(
+        self,
+        trajectory,
+        trajectory_start,
+        target_pose: Pose,
+        goal_label: str = "goal",
+    ) -> str:
+        if not bool(self.get_parameter("validate_planned_goal_pose").value):
+            return ""
+        final_state = self._robot_state_from_trajectory_final(trajectory, trajectory_start)
+        if final_state is None:
+            return f"{goal_label} FK validation could not build final robot state"
+        actual_pose = self._fk_pose_for_state(self.target_link, final_state)
+        if actual_pose is None:
+            return ""
+
+        target_xyz = np.array(
+            [target_pose.position.x, target_pose.position.y, target_pose.position.z],
+            dtype=float,
+        )
+        actual_xyz = np.array(
+            [actual_pose.position.x, actual_pose.position.y, actual_pose.position.z],
+            dtype=float,
+        )
+        position_error = float(np.linalg.norm(actual_xyz - target_xyz))
+        orientation_error = self._quaternion_angle_error_deg(actual_pose.orientation, target_pose.orientation)
+        position_tolerance = float(self.get_parameter("planned_goal_position_tolerance").value)
+        orientation_tolerance = float(self.get_parameter("planned_goal_orientation_tolerance_deg").value)
+        self.get_logger().info(
+            f"Planned {goal_label} FK validation link={self.target_link} "
+            f"position_error={position_error:.4f}m/{position_tolerance:.4f}m "
+            f"orientation_error={orientation_error:.2f}deg/{orientation_tolerance:.2f}deg"
+        )
+        if position_error > position_tolerance:
+            return (
+                f"{goal_label} final {self.target_link} position differs from requested pose "
+                f"({position_error:.4f}m > {position_tolerance:.4f}m)"
+            )
+        if orientation_error > orientation_tolerance:
+            return (
+                f"{goal_label} final {self.target_link} orientation differs from requested pose "
+                f"({orientation_error:.2f}deg > {orientation_tolerance:.2f}deg)"
+            )
+        return ""
+
+    def _robot_state_from_trajectory_final(self, trajectory, trajectory_start=None) -> RobotState | None:
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            return None
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        final_point = trajectory.joint_trajectory.points[-1]
+        if len(final_point.positions) != len(joint_names):
+            return None
+
+        ordered_names: list[str] = []
+        positions_by_name: dict[str, float] = {}
+
+        def set_joint(name: str, position: float) -> None:
+            name = str(name)
+            if name not in positions_by_name:
+                ordered_names.append(name)
+            positions_by_name[name] = float(position)
+
+        if trajectory_start is not None:
+            start_joint_state = getattr(trajectory_start, "joint_state", None)
+            if start_joint_state is not None:
+                for name, position in zip(start_joint_state.name, start_joint_state.position):
+                    set_joint(str(name), float(position))
+
+        for name, position in self.latest_joint_positions.items():
+            if name not in positions_by_name:
+                set_joint(name, position)
+
+        for name, position in zip(joint_names, final_point.positions):
+            set_joint(str(name), float(position))
+
+        if not ordered_names:
+            return None
+        state = RobotState()
+        state.is_diff = False
+        state.joint_state.name = ordered_names
+        state.joint_state.position = [positions_by_name[name] for name in ordered_names]
+        if trajectory_start is not None and getattr(trajectory_start, "multi_dof_joint_state", None) is not None:
+            state.multi_dof_joint_state = trajectory_start.multi_dof_joint_state
+        return state
+
+    def _fk_pose_for_state(self, link_name: str, robot_state: RobotState) -> Pose | None:
+        timeout_sec = max(0.0, float(self.get_parameter("planned_goal_fk_timeout_sec").value))
+        if not self.fk_client.wait_for_service(timeout_sec=min(timeout_sec, 0.5)):
+            self.get_logger().warn("compute_fk service is unavailable; skipping planned goal FK validation.")
+            return None
+        request = GetPositionFK.Request()
+        request.header.frame_id = self.base_frame
+        request.fk_link_names = [str(link_name)]
+        request.robot_state = robot_state
+        future = self.fk_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_sec)
+        if not future.done() or future.result() is None:
+            self.get_logger().warn("compute_fk did not return before timeout; skipping planned goal FK validation.")
+            return None
+        response = future.result()
+        if response.error_code.val != MoveItErrorCodes.SUCCESS or not response.pose_stamped:
+            self.get_logger().warn(
+                f"compute_fk failed for {link_name}: error_code={response.error_code.val}; "
+                "skipping planned goal FK validation."
+            )
+            return None
+        return response.pose_stamped[0].pose
+
+    @staticmethod
+    def _quaternion_angle_error_deg(actual, target) -> float:
+        actual_q = np.array([actual.x, actual.y, actual.z, actual.w], dtype=float)
+        target_q = np.array([target.x, target.y, target.z, target.w], dtype=float)
+        actual_norm = float(np.linalg.norm(actual_q))
+        target_norm = float(np.linalg.norm(target_q))
+        if actual_norm < 1e-12 or target_norm < 1e-12:
+            return 180.0
+        actual_q /= actual_norm
+        target_q /= target_norm
+        dot = abs(float(np.dot(actual_q, target_q)))
+        dot = float(np.clip(dot, -1.0, 1.0))
+        return float(math.degrees(2.0 * math.acos(dot)))
 
     def _execute_joint_trajectory(self, trajectory) -> bool:
         if trajectory is None or not trajectory.joint_trajectory.points:
