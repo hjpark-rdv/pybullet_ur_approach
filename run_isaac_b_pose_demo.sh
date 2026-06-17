@@ -32,8 +32,10 @@ Examples:
 Notes:
   - This is a MoveIt-free Isaac demo.
   - It visualizes the tomato vine, 8 tomatoes, B-pose targets, and a gripper proxy.
+  - By default it also shows a lightweight robot arm visual proxy.
+  - Hide the proxy with: --robot-visual none
   - The gripper proxy follows both B-pose position and orientation.
-  - Full robot IK/control is intentionally not included yet.
+  - Full UR articulation/IK/control is intentionally not included yet.
 USAGE
   exit 0
 fi

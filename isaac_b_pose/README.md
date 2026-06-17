@@ -10,6 +10,8 @@ MoveIt을 붙이기 전 단계의 Isaac/Isaac Lab 실험 폴더입니다.
 - CUDA batch evaluator로 다수의 랜덤 줄기 회전 상태를 GPU에서 병렬 계산합니다.
 - Isaac Sim 데모는 아직 실제 UR IK가 아니라 gripper proxy가 B pose로 이동하는 시각 검증 단계입니다.
 - Isaac Sim 데모의 gripper proxy는 B pose의 위치뿐 아니라 orientation도 같이 따라갑니다.
+- Isaac Sim 데모에는 기본적으로 lightweight robot arm visual proxy가 같이 표시됩니다.
+- robot visual proxy는 실제 UR articulation/IK가 아니라 화면 확인용입니다.
 
 ## 주요 명령
 
@@ -32,6 +34,13 @@ cd /root/pybullet_ur_approach
 ```bash
 cd /root/pybullet_ur_approach
 ./run_isaac_b_pose_demo.sh
+```
+
+로봇 proxy를 숨기고 기존 gripper-only 형태로 확인:
+
+```bash
+cd /root/pybullet_ur_approach
+./run_isaac_b_pose_demo.sh --robot-visual none
 ```
 
 화면을 닫지 않고 확인:
@@ -96,6 +105,7 @@ cd /root/pybullet_ur_approach
 - Isaac headless smoke:
   - tomato_0부터 tomato_7까지 gripper proxy가 B pose 도달 로그 확인
   - 0도/180도/랜덤 줄기 회전에서 B pose 도달 로그 확인
+  - robot visual proxy 생성 로그 확인
 
 ## 다음 단계
 
