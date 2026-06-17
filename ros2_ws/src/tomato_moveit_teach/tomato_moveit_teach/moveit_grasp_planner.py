@@ -1,3 +1,4 @@
+import copy
 import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -5,7 +6,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import rclpy
 from control_msgs.action import FollowJointTrajectory
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, PoseStamped
 from rcl_interfaces.msg import ParameterDescriptor
 from moveit_msgs.action import MoveGroup
 from moveit_msgs.msg import (
@@ -18,7 +19,7 @@ from moveit_msgs.msg import (
     PositionConstraint,
     RobotState,
 )
-from moveit_msgs.srv import GetPositionFK
+from moveit_msgs.srv import GetPositionFK, GetPositionIK
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
@@ -208,6 +209,7 @@ class MoveItGraspPlanner(Node):
         )
         self.display_trajectory_pub = self.create_publisher(DisplayTrajectory, "/display_planned_path", 10)
         self.fk_client = self.create_client(GetPositionFK, "compute_fk")
+        self.ik_client = self.create_client(GetPositionIK, "compute_ik")
         self.latest_joint_positions: dict[str, float] = {}
         self._fk_chain_cache: dict[str, list[dict[str, object]]] = {}
         self.create_subscription(JointState, "joint_states", self._joint_state_callback, 10)
@@ -461,8 +463,9 @@ class MoveItGraspPlanner(Node):
         trajectory_start,
         target_pose: Pose,
         goal_label: str = "goal",
+        force: bool = False,
     ) -> str:
-        if not bool(self.get_parameter("validate_planned_goal_pose").value):
+        if not force and not bool(self.get_parameter("validate_planned_goal_pose").value):
             return ""
         final_state = self._robot_state_from_trajectory_final(trajectory, trajectory_start)
         if final_state is None:
@@ -562,6 +565,53 @@ class MoveItGraspPlanner(Node):
             )
             return None
         return response.pose_stamped[0].pose
+
+    def _current_robot_state_seed(self) -> RobotState:
+        state = RobotState()
+        state.is_diff = False
+        state.joint_state.name = [str(name) for name in self.latest_joint_positions.keys()]
+        state.joint_state.position = [
+            float(position)
+            for position in self.latest_joint_positions.values()
+        ]
+        if not state.joint_state.name:
+            state.is_diff = True
+        return state
+
+    def _ik_state_for_pose(
+        self,
+        target_pose: Pose,
+        seed_state: RobotState | None = None,
+        timeout_sec: float = 0.25,
+        avoid_collisions: bool = True,
+    ) -> RobotState | None:
+        timeout_sec = max(0.0, float(timeout_sec))
+        if not self.ik_client.wait_for_service(timeout_sec=min(timeout_sec, 0.5)):
+            self.get_logger().warn("compute_ik service is unavailable; cannot adapt retrieved trajectory.")
+            return None
+
+        request = GetPositionIK.Request()
+        request.ik_request.group_name = self.group_name
+        request.ik_request.ik_link_name = self.target_link
+        request.ik_request.avoid_collisions = bool(avoid_collisions)
+        request.ik_request.timeout = Duration(seconds=max(timeout_sec, 0.01)).to_msg()
+        request.ik_request.pose_stamped = PoseStamped()
+        request.ik_request.pose_stamped.header.frame_id = self.base_frame
+        request.ik_request.pose_stamped.pose = target_pose
+        request.ik_request.robot_state = copy.deepcopy(seed_state) if seed_state is not None else self._current_robot_state_seed()
+
+        future = self.ik_client.call_async(request)
+        rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_sec)
+        if not future.done() or future.result() is None:
+            self.get_logger().warn("compute_ik did not return before timeout; cannot adapt retrieved trajectory.")
+            return None
+        response = future.result()
+        if response.error_code.val != MoveItErrorCodes.SUCCESS:
+            self.get_logger().warn(
+                f"compute_ik failed for retrieved trajectory target: error_code={response.error_code.val}"
+            )
+            return None
+        return response.solution
 
     @staticmethod
     def _quaternion_angle_error_deg(actual, target) -> float:

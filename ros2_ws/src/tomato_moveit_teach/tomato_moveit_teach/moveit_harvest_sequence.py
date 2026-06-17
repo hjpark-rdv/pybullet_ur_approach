@@ -20,16 +20,18 @@ from moveit_msgs.msg import (
     PlanningScene,
     PlanningSceneComponents,
     RobotState,
+    RobotTrajectory,
 )
 from moveit_msgs.srv import ApplyPlanningScene, GetPlanningScene
 from moveit_msgs.srv import GetCartesianPath
 from rclpy.executors import ExternalShutdownException
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
+from trajectory_msgs.msg import JointTrajectoryPoint
 
 from tomato_moveit_teach.geometry import quaternion_from_matrix, target_stem_axis
 from tomato_moveit_teach.moveit_grasp_planner import MoveItGraspPlanner
-from tomato_moveit_teach.trajectory_dataset import predict_good_probability, read_json
+from tomato_moveit_teach.trajectory_dataset import predict_good_probability, read_json, read_jsonl
 
 
 def matrix_from_quaternion(quaternion) -> np.ndarray:
@@ -120,6 +122,18 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         self.declare_parameter("force_valid_candidate_rank", 0)
         self.declare_parameter("best_trajectory_selection_metric", "score")
         self.declare_parameter("trajectory_selector_model_path", "")
+        self.declare_parameter("use_retrieved_trajectory_generator", False)
+        self.declare_parameter("retrieved_trajectory_label_glob", "")
+        self.declare_parameter("retrieved_trajectory_label", "good")
+        self.declare_parameter("retrieved_trajectory_top_k", 5)
+        self.declare_parameter("retrieved_trajectory_max_distance", 1.25)
+        self.declare_parameter("retrieved_trajectory_use_first_valid", True)
+        self.declare_parameter("retrieved_trajectory_validate_goal_pose", True)
+        self.declare_parameter("retrieved_trajectory_warp_to_current_goal", True)
+        self.declare_parameter("retrieved_trajectory_ik_timeout_sec", 0.25)
+        self.declare_parameter("retrieved_trajectory_avoid_collisions", True)
+        self.declare_parameter("retrieved_trajectory_max_start_warp_deg", 120.0)
+        self.declare_parameter("retrieved_trajectory_max_goal_warp_deg", 45.0)
         self.declare_parameter("plan_retries_per_grasp_candidate", 8)
         self.declare_parameter("use_excellent_trajectory_early_exit", False)
         self.declare_parameter("excellent_trajectory_score_threshold", 15.0)
@@ -250,6 +264,8 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
         )
         self.last_grasp_record: dict[str, object] | None = None
         self._trajectory_selector_model: dict[str, object] | None = None
+        self._retrieved_trajectory_labels: list[dict[str, object]] | None = None
+        self._retrieved_trajectory_label_glob_loaded = ""
         self._preplan_collect_selected_record = False
         self._preplan_last_selected_record: dict[str, object] | None = None
         self._preplan_last_valid_records: list[dict[str, object]] = []
@@ -1201,6 +1217,64 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                         )
                         continue
 
+                    if (
+                        bool(self.get_parameter("use_retrieved_trajectory_generator").value)
+                        and not use_full_cartesian_path
+                        and not candidate_use_joint_waypoint_plan
+                    ):
+                        query_record = {
+                            "entry": entry,
+                            "candidate": candidate,
+                            "target_pose": target_pose,
+                            "planning_pose": planning_pose,
+                            "gripper_spin_deg": candidate_spin_deg,
+                            "requested_gripper_spin_deg": None
+                            if planner_selects_gripper_spin
+                            else candidate_spin_deg,
+                            "planner_selects_gripper_spin": planner_selects_gripper_spin,
+                            "joint_plan_goal_pose": planning_pose_label,
+                            "joint_waypoint_planned": False,
+                            "joint_waypoint_pose": None,
+                            "joint_waypoint_pose_label": "",
+                            "cartesian_pregrasp_planned": (
+                                use_cartesian_grasp_approach
+                                and not use_full_cartesian_path
+                            ),
+                            "cartesian_full_path_planned": False,
+                            "gripper_x_sign": gripper_x_sign,
+                            "plan_retry": 0,
+                            "plan_retry_count": plan_retries,
+                            "plan_result": {"success": False, "trajectory": None, "planning_time": 0.0},
+                            "trajectory_metrics": {},
+                            "grasp_precision_score": self._grasp_precision_score(candidate),
+                        }
+                        retrieved_record = self._retrieved_trajectory_record_for_query(
+                            query_record,
+                            planning_pose_label,
+                        )
+                        if retrieved_record is not None:
+                            if self._trajectory_naturalness_rejection_reasons(
+                                retrieved_record.get("trajectory_metrics", {})
+                            ):
+                                self.get_logger().warn(
+                                    "Retrieved trajectory was rejected by current trajectory filters; "
+                                    "falling back to MoveIt planning."
+                                )
+                            else:
+                                if not select_best or bool(
+                                    self.get_parameter("retrieved_trajectory_use_first_valid").value
+                                ):
+                                    self._set_preplan_valid_records([retrieved_record], retrieved_record)
+                                    self._preplan_last_selection_reason = "retrieved_trajectory_generator"
+                                    self._write_grasp_diagnostics(
+                                        retrieved_record,
+                                        [retrieved_record],
+                                        selection_reason="retrieved_trajectory_generator",
+                                    )
+                                    return self._finish_selected_grasp_record(retrieved_record)
+                                valid_records.append(retrieved_record)
+                                self._set_preplan_valid_records(valid_records, retrieved_record)
+
                     for plan_retry in range(1, plan_retries + 1):
                         if use_full_cartesian_path:
                             if not planner_selects_gripper_spin:
@@ -1480,6 +1554,501 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
             self.get_logger().error(f"Could not score trajectory with learned selector: {exc}")
             return 0.0
 
+    def _retrieved_trajectory_label_paths(self) -> list[Path]:
+        pattern = str(self.get_parameter("retrieved_trajectory_label_glob").value).strip()
+        repo_root = Path(str(self.get_parameter("repo_root").value)).expanduser()
+        if not pattern:
+            pattern = str(repo_root / "trajectory_dataset" / "capture_labels" / "*.jsonl")
+        if pattern.startswith("~/"):
+            pattern = str(Path(pattern).expanduser())
+        if not Path(pattern).is_absolute():
+            pattern = str(repo_root / pattern)
+        base = Path(pattern)
+        if any(char in pattern for char in "*?[]"):
+            return sorted(base.parent.glob(base.name))
+        return [base] if base.exists() else []
+
+    def _load_retrieved_trajectory_labels(self) -> list[dict[str, object]]:
+        pattern = str(self.get_parameter("retrieved_trajectory_label_glob").value).strip()
+        if self._retrieved_trajectory_labels is not None and pattern == self._retrieved_trajectory_label_glob_loaded:
+            return self._retrieved_trajectory_labels
+
+        wanted_label = str(self.get_parameter("retrieved_trajectory_label").value).strip().lower() or "good"
+        labels: list[dict[str, object]] = []
+        for path in self._retrieved_trajectory_label_paths():
+            try:
+                rows = read_jsonl(path)
+            except Exception as exc:
+                self.get_logger().warn(f"Could not read trajectory label file {path}: {exc}")
+                continue
+            for row in rows:
+                if str(row.get("label", "")).strip().lower() != wanted_label:
+                    continue
+                candidate = row.get("candidate")
+                if not isinstance(candidate, dict):
+                    continue
+                trajectory = candidate.get("trajectory")
+                if not isinstance(trajectory, dict) or not trajectory.get("points"):
+                    continue
+                labels.append(row)
+
+        self._retrieved_trajectory_labels = labels
+        self._retrieved_trajectory_label_glob_loaded = pattern
+        self.get_logger().info(
+            f"Loaded {len(labels)} retrieved trajectory label(s) label={wanted_label!r} "
+            f"from {len(self._retrieved_trajectory_label_paths())} file(s)."
+        )
+        return labels
+
+    @staticmethod
+    def _pose_payload_xyz(payload: object) -> np.ndarray | None:
+        if isinstance(payload, (list, tuple)) and len(payload) >= 3:
+            try:
+                xyz = np.array([float(payload[0]), float(payload[1]), float(payload[2])], dtype=float)
+            except (TypeError, ValueError):
+                return None
+            return xyz if np.all(np.isfinite(xyz)) else None
+        if not isinstance(payload, dict):
+            return None
+        value = payload.get("xyz")
+        if value is None and isinstance(payload.get("position"), dict):
+            pos = payload["position"]
+            value = [pos.get("x"), pos.get("y"), pos.get("z")]
+        if value is None:
+            return None
+        try:
+            xyz = np.array([float(value[0]), float(value[1]), float(value[2])], dtype=float)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not np.all(np.isfinite(xyz)):
+            return None
+        return xyz
+
+    @staticmethod
+    def _rotation_from_rpy_payload(rpy_rad: object) -> np.ndarray | None:
+        try:
+            roll, pitch, yaw = [float(value) for value in rpy_rad]  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        cr, sr = math.cos(roll), math.sin(roll)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]], dtype=float)
+        ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]], dtype=float)
+        rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+        return rz @ ry @ rx
+
+    @classmethod
+    def _pose_payload_rotation(cls, payload: object) -> np.ndarray | None:
+        if not isinstance(payload, dict):
+            return None
+        if "rpy_rad" in payload:
+            return cls._rotation_from_rpy_payload(payload.get("rpy_rad"))
+        orientation = payload.get("orientation_xyzw")
+        if isinstance(orientation, dict):
+            try:
+                return matrix_from_quaternion(
+                    [
+                        orientation.get("x"),
+                        orientation.get("y"),
+                        orientation.get("z"),
+                        orientation.get("w"),
+                    ]
+                )
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _axis_rotation_distance(rotation_a: np.ndarray | None, rotation_b: np.ndarray | None) -> float:
+        if rotation_a is None or rotation_b is None:
+            return 0.0
+        # Use axis dot errors instead of a full SO(3) metric; this stays cheap and stable
+        # for the trajectory-retrieval seed ranking.
+        errors = []
+        for axis in range(3):
+            dot = abs(float(np.dot(rotation_a[:, axis], rotation_b[:, axis])))
+            errors.append(1.0 - float(np.clip(dot, -1.0, 1.0)))
+        return float(sum(errors) / len(errors))
+
+    def _retrieved_trajectory_distance(
+        self,
+        query_payload: dict[str, object],
+        label_payload: dict[str, object],
+    ) -> float:
+        query_perception = query_payload.get("perception_observation", {})
+        if not isinstance(query_perception, dict):
+            query_perception = {}
+        label_context = label_payload.get("context", {})
+        if not isinstance(label_context, dict):
+            label_context = {}
+        label_perception = label_context.get("perception_observation", {})
+        if not isinstance(label_perception, dict):
+            label_perception = {}
+
+        def selected_tomato(perception: dict[str, object]) -> dict[str, object]:
+            tomato = perception.get("selected_tomato", {})
+            return tomato if isinstance(tomato, dict) else {}
+
+        query_tomato = selected_tomato(query_perception)
+        label_tomato = selected_tomato(label_perception)
+        query_candidate = query_payload.get("candidate_metrics", {})
+        if not isinstance(query_candidate, dict):
+            query_candidate = {}
+        label_candidate = label_payload.get("candidate", {})
+        if not isinstance(label_candidate, dict):
+            label_candidate = {}
+
+        distance = 0.0
+
+        def add_xyz_distance(query_value: object, label_value: object, scale: float, weight: float = 1.0) -> None:
+            nonlocal distance
+            query_xyz = self._pose_payload_xyz(query_value)
+            label_xyz = self._pose_payload_xyz(label_value)
+            if query_xyz is None or label_xyz is None:
+                return
+            distance += weight * float(np.linalg.norm(query_xyz - label_xyz) / max(scale, 1e-6))
+
+        add_xyz_distance(
+            query_tomato.get("tomato_pose_base"),
+            label_tomato.get("tomato_pose_base"),
+            scale=0.05,
+            weight=1.5,
+        )
+        add_xyz_distance(
+            query_tomato.get("stem_pose_base"),
+            label_tomato.get("stem_pose_base"),
+            scale=0.08,
+        )
+        add_xyz_distance(
+            query_tomato.get("calyx_position_base"),
+            label_tomato.get("calyx_position_base"),
+            scale=0.05,
+        )
+        add_xyz_distance(
+            query_perception.get("selected_grasp_pose_base"),
+            label_perception.get("selected_grasp_pose_base"),
+            scale=0.05,
+            weight=1.25,
+        )
+        add_xyz_distance(
+            query_payload.get("planning_pose"),
+            label_candidate.get("planning_pose"),
+            scale=0.08,
+            weight=1.25,
+        )
+
+        query_tomato_rot = self._pose_payload_rotation(query_tomato.get("tomato_pose_base"))
+        label_tomato_rot = self._pose_payload_rotation(label_tomato.get("tomato_pose_base"))
+        query_grasp_rot = self._pose_payload_rotation(query_perception.get("selected_grasp_pose_base"))
+        label_grasp_rot = self._pose_payload_rotation(label_perception.get("selected_grasp_pose_base"))
+        distance += 2.0 * self._axis_rotation_distance(query_tomato_rot, label_tomato_rot)
+        distance += 1.5 * self._axis_rotation_distance(query_grasp_rot, label_grasp_rot)
+
+        try:
+            if float(query_payload.get("gripper_x_sign", 0.0)) != float(label_candidate.get("gripper_x_sign", 0.0)):
+                distance += 0.4
+        except (TypeError, ValueError):
+            pass
+        try:
+            distance += abs(
+                float(query_payload.get("gripper_spin_deg", 0.0))
+                - float(label_candidate.get("gripper_spin_deg", 0.0))
+            ) / 180.0
+        except (TypeError, ValueError):
+            pass
+        return float(distance)
+
+    def _trajectory_from_label_candidate(self, candidate: dict[str, object]) -> RobotTrajectory | None:
+        trajectory_payload = candidate.get("trajectory")
+        if not isinstance(trajectory_payload, dict):
+            return None
+        joint_names = trajectory_payload.get("joint_names")
+        points = trajectory_payload.get("points")
+        if not isinstance(joint_names, list) or not joint_names or not isinstance(points, list) or not points:
+            return None
+
+        trajectory = RobotTrajectory()
+        trajectory.joint_trajectory.joint_names = [str(name) for name in joint_names]
+        joint_count = len(trajectory.joint_trajectory.joint_names)
+        last_t = -1.0
+        for index, payload_point in enumerate(points):
+            if not isinstance(payload_point, dict):
+                return None
+            raw_positions = payload_point.get("positions", payload_point.get("q"))
+            if not isinstance(raw_positions, list) or len(raw_positions) != joint_count:
+                return None
+            point = JointTrajectoryPoint()
+            point.positions = [float(value) for value in raw_positions]
+            raw_velocities = payload_point.get("velocities")
+            raw_accelerations = payload_point.get("accelerations")
+            point.velocities = (
+                [float(value) for value in raw_velocities]
+                if isinstance(raw_velocities, list) and len(raw_velocities) == joint_count
+                else [0.0] * joint_count
+            )
+            point.accelerations = (
+                [float(value) for value in raw_accelerations]
+                if isinstance(raw_accelerations, list) and len(raw_accelerations) == joint_count
+                else [0.0] * joint_count
+            )
+            try:
+                t = float(payload_point.get("time_from_start_sec", payload_point.get("t", index * 0.1)))
+            except (TypeError, ValueError):
+                t = index * 0.1
+            if t <= last_t:
+                t = last_t + 0.01
+            last_t = t
+            point.time_from_start = Duration(seconds=t).to_msg()
+            trajectory.joint_trajectory.points.append(point)
+        return trajectory
+
+    def _trajectory_start_from_label_trajectory(self, trajectory: RobotTrajectory | None) -> RobotState | None:
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            return None
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        first_point = trajectory.joint_trajectory.points[0]
+        if len(first_point.positions) != len(joint_names):
+            return None
+        state = RobotState()
+        state.is_diff = False
+        state.joint_state.name = joint_names
+        state.joint_state.position = [float(value) for value in first_point.positions]
+        return state
+
+    @staticmethod
+    def _shortest_joint_delta(target: float, source: float) -> float:
+        delta = float(target) - float(source)
+        while delta > math.pi:
+            delta -= 2.0 * math.pi
+        while delta < -math.pi:
+            delta += 2.0 * math.pi
+        return float(delta)
+
+    @staticmethod
+    def _state_positions_by_joint(state: RobotState | None) -> dict[str, float]:
+        if state is None:
+            return {}
+        joint_state = getattr(state, "joint_state", None)
+        if joint_state is None:
+            return {}
+        return {
+            str(name): float(position)
+            for name, position in zip(joint_state.name, joint_state.position)
+        }
+
+    @staticmethod
+    def _robot_state_from_joint_positions(joint_positions: dict[str, float]) -> RobotState:
+        state = RobotState()
+        state.is_diff = False
+        state.joint_state.name = [str(name) for name in joint_positions.keys()]
+        state.joint_state.position = [float(value) for value in joint_positions.values()]
+        return state
+
+    def _adapt_retrieved_trajectory_to_query(
+        self,
+        trajectory: RobotTrajectory,
+        record: dict[str, object],
+    ) -> tuple[RobotTrajectory, RobotState | None, dict[str, object]] | None:
+        label_start = self._trajectory_start_from_label_trajectory(trajectory)
+        if not bool(self.get_parameter("retrieved_trajectory_warp_to_current_goal").value):
+            return trajectory, label_start, {
+                "warped": False,
+                "method": "label_trajectory_reuse",
+            }
+
+        joint_names = list(trajectory.joint_trajectory.joint_names)
+        points = list(trajectory.joint_trajectory.points)
+        if not joint_names or not points:
+            return None
+        first_positions = [float(value) for value in points[0].positions]
+        final_positions = [float(value) for value in points[-1].positions]
+        if len(first_positions) != len(joint_names) or len(final_positions) != len(joint_names):
+            return None
+
+        target_pose = record.get("planning_pose")
+        if not isinstance(target_pose, Pose):
+            return None
+
+        seed_state = self._robot_state_from_trajectory_final(trajectory, label_start)
+        ik_start_time = time.monotonic()
+        ik_state = self._ik_state_for_pose(
+            target_pose,
+            seed_state=seed_state,
+            timeout_sec=float(self.get_parameter("retrieved_trajectory_ik_timeout_sec").value),
+            avoid_collisions=bool(self.get_parameter("retrieved_trajectory_avoid_collisions").value),
+        )
+        ik_elapsed = time.monotonic() - ik_start_time
+        if ik_state is None:
+            return None
+
+        ik_positions = self._state_positions_by_joint(ik_state)
+        latest_positions = dict(self.latest_joint_positions)
+        start_targets = [
+            float(latest_positions.get(name, first_positions[index]))
+            for index, name in enumerate(joint_names)
+        ]
+        goal_targets = [
+            float(ik_positions.get(name, final_positions[index]))
+            for index, name in enumerate(joint_names)
+        ]
+
+        start_deltas = [
+            self._shortest_joint_delta(start_targets[index], first_positions[index])
+            for index in range(len(joint_names))
+        ]
+        goal_deltas = [
+            self._shortest_joint_delta(goal_targets[index], final_positions[index])
+            for index in range(len(joint_names))
+        ]
+        max_start_warp_deg = max(abs(math.degrees(value)) for value in start_deltas) if start_deltas else 0.0
+        max_goal_warp_deg = max(abs(math.degrees(value)) for value in goal_deltas) if goal_deltas else 0.0
+        start_limit = float(self.get_parameter("retrieved_trajectory_max_start_warp_deg").value)
+        goal_limit = float(self.get_parameter("retrieved_trajectory_max_goal_warp_deg").value)
+        if start_limit > 0.0 and max_start_warp_deg > start_limit:
+            self.get_logger().warn(
+                "Skipping retrieved trajectory warp because current start is too far from the stored start "
+                f"({max_start_warp_deg:.1f}deg > {start_limit:.1f}deg)."
+            )
+            return None
+        if goal_limit > 0.0 and max_goal_warp_deg > goal_limit:
+            self.get_logger().warn(
+                "Skipping retrieved trajectory warp because IK goal is too far from the stored goal "
+                f"({max_goal_warp_deg:.1f}deg > {goal_limit:.1f}deg)."
+            )
+            return None
+
+        adapted = copy.deepcopy(trajectory)
+        adapted_points = list(adapted.joint_trajectory.points)
+        denominator = max(len(adapted_points) - 1, 1)
+        joint_count = len(joint_names)
+        for point_index, point in enumerate(adapted_points):
+            if len(point.positions) != joint_count:
+                return None
+            alpha = float(point_index) / float(denominator)
+            new_positions = []
+            for joint_index, original_position in enumerate(point.positions):
+                correction = (
+                    (1.0 - alpha) * start_deltas[joint_index]
+                    + alpha * goal_deltas[joint_index]
+                )
+                new_positions.append(float(original_position) + correction)
+            point.positions = new_positions
+            point.velocities = [0.0] * joint_count
+            point.accelerations = [0.0] * joint_count
+        adapted.joint_trajectory.points = adapted_points
+        adapted_start_positions = {
+            name: start_targets[index]
+            for index, name in enumerate(joint_names)
+        }
+        return adapted, self._robot_state_from_joint_positions(adapted_start_positions), {
+            "warped": True,
+            "method": "endpoint_delta_blend_with_compute_ik",
+            "compute_ik_time_sec": float(ik_elapsed),
+            "max_start_warp_deg": float(max_start_warp_deg),
+            "max_goal_warp_deg": float(max_goal_warp_deg),
+        }
+
+    def _retrieved_trajectory_record_for_query(
+        self,
+        record: dict[str, object],
+        planning_pose_label: str,
+    ) -> dict[str, object] | None:
+        if not bool(self.get_parameter("use_retrieved_trajectory_generator").value):
+            return None
+        labels = self._load_retrieved_trajectory_labels()
+        if not labels:
+            self.get_logger().warn("Retrieved trajectory generator is enabled, but no usable label trajectories were loaded.")
+            return None
+
+        query_payload = self._record_diagnostics(record)
+        ranked = sorted(
+            (
+                (self._retrieved_trajectory_distance(query_payload, label), label)
+                for label in labels
+            ),
+            key=lambda item: item[0],
+        )
+        top_k = max(1, int(self.get_parameter("retrieved_trajectory_top_k").value))
+        max_distance = float(self.get_parameter("retrieved_trajectory_max_distance").value)
+        for rank, (distance, label) in enumerate(ranked[:top_k], start=1):
+            if distance > max_distance:
+                self.get_logger().warn(
+                    f"Retrieved trajectory rank={rank} is too far for reuse "
+                    f"(distance={distance:.3f} > {max_distance:.3f})."
+                )
+                continue
+            candidate = label.get("candidate")
+            if not isinstance(candidate, dict):
+                continue
+            trajectory = self._trajectory_from_label_candidate(candidate)
+            if trajectory is None:
+                continue
+            adapted = self._adapt_retrieved_trajectory_to_query(trajectory, record)
+            if adapted is None:
+                self.get_logger().warn(
+                    f"Skipping retrieved trajectory rank={rank} distance={distance:.3f} because it could not be adapted."
+                )
+                continue
+            trajectory, trajectory_start, adaptation_metadata = adapted
+            if bool(self.get_parameter("retrieved_trajectory_validate_goal_pose").value):
+                rejection = self._planned_goal_pose_rejection_reason(
+                    trajectory,
+                    trajectory_start,
+                    record["planning_pose"],
+                    f"retrieved_{planning_pose_label}",
+                    force=True,
+                )
+                if rejection:
+                    self.get_logger().warn(
+                        f"Skipping retrieved trajectory rank={rank} distance={distance:.3f} because {rejection}"
+                    )
+                    continue
+
+            plan_result = {
+                "success": True,
+                "error_code": 1,
+                "trajectory": trajectory,
+                "trajectory_start": trajectory_start,
+                "planning_time": 0.0,
+                "point_count": len(trajectory.joint_trajectory.points),
+                "joint_names": list(trajectory.joint_trajectory.joint_names),
+                "retrieved_trajectory": True,
+                "retrieved_distance": distance,
+                "retrieved_label_sample_id": label.get("sample_id"),
+                "retrieved_label_candidate_id": label.get("candidate_id"),
+                "retrieved_adaptation": adaptation_metadata,
+            }
+            metrics = self._trajectory_naturalness_metrics(trajectory, 0.0)
+            generated = dict(record)
+            generated["plan_result"] = plan_result
+            generated["trajectory_metrics"] = metrics
+            generated["gripper_spin_deg"] = self._trajectory_final_joint_deg(
+                trajectory,
+                "tool_gripper_z_joint",
+                float(record.get("gripper_spin_deg", 0.0)),
+            )
+            generated["requested_gripper_spin_deg"] = None
+            generated["planner_selects_gripper_spin"] = True
+            generated["retrieved_trajectory_distance"] = distance
+            generated["retrieved_trajectory_label_sample_id"] = label.get("sample_id")
+            generated["retrieved_trajectory_label_candidate_id"] = label.get("candidate_id")
+            generated["retrieved_trajectory_adaptation"] = adaptation_metadata
+            self.get_logger().info(
+                "Retrieved trajectory generator selected "
+                f"rank={rank}/{min(top_k, len(ranked))} distance={distance:.3f} "
+                f"sample_id={label.get('sample_id')} candidate_id={label.get('candidate_id')} "
+                f"adapted={bool(adaptation_metadata.get('warped', False))} "
+                f"{self._trajectory_naturalness_summary(metrics)}"
+            )
+            return generated
+
+        self.get_logger().warn(
+            f"Retrieved trajectory generator found no reusable trajectory among top {min(top_k, len(ranked))} candidate(s); "
+            "falling back to MoveIt planning."
+        )
+        return None
+
     def _finish_selected_grasp_record(self, record: dict[str, object]) -> bool:
         plan_result = record.get("plan_result", {})
         trajectory = plan_result.get("trajectory") if isinstance(plan_result, dict) else None
@@ -1613,6 +2182,10 @@ class MoveItHarvestSequence(MoveItGraspPlanner):
                 "trajectory": self._trajectory_full_diagnostics(trajectory),
                 "grasp_precision_score": record.get("grasp_precision_score"),
                 "trajectory_metrics": record.get("trajectory_metrics"),
+                "retrieved_trajectory_distance": record.get("retrieved_trajectory_distance"),
+                "retrieved_trajectory_label_sample_id": record.get("retrieved_trajectory_label_sample_id"),
+                "retrieved_trajectory_label_candidate_id": record.get("retrieved_trajectory_label_candidate_id"),
+                "retrieved_trajectory_adaptation": record.get("retrieved_trajectory_adaptation"),
                 "candidate_metrics": candidate,
                 "perception_observation": self._perception_observation_from_record(record),
             }
