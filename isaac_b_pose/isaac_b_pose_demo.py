@@ -37,12 +37,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stay-open", action="store_true", help="Keep the Isaac window open after the demo loop.")
     parser.add_argument("--max-loops", type=int, default=1)
     parser.add_argument("--save-usd", type=Path, default=None, help="Export the generated scene to this USD file.")
-    parser.add_argument(
-        "--robot-visual",
-        choices=("proxy", "none"),
-        default="proxy",
-        help="Show a lightweight robot arm visual proxy. This is not UR articulation/IK yet.",
-    )
     return parser.parse_args()
 
 
@@ -102,8 +96,6 @@ def run_isaac(args: argparse.Namespace) -> None:
     blue = make_material("/World/Materials/b_pose_blue", (0.04, 0.30, 0.95))
     yellow = make_material("/World/Materials/gripper_yellow", (0.95, 0.78, 0.10))
     white = make_material("/World/Materials/path_white", (0.85, 0.85, 0.85))
-    robot_grey = make_material("/World/Materials/robot_grey", (0.38, 0.40, 0.40))
-    robot_dark = make_material("/World/Materials/robot_dark", (0.05, 0.055, 0.06))
 
     def bind(path: str, material_path: Sdf.Path) -> None:
         UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(path)).Bind(UsdShade.Material.Get(stage, material_path))
@@ -125,11 +117,7 @@ def run_isaac(args: argparse.Namespace) -> None:
     def cylinder_between(path: str, start: np.ndarray, end: np.ndarray, radius: float, material: Sdf.Path) -> None:
         axis = np.array(end, dtype=float) - np.array(start, dtype=float)
         length = float(np.linalg.norm(axis))
-        prim = stage.GetPrimAtPath(path)
-        if prim.IsValid():
-            cylinder = UsdGeom.Cylinder(prim)
-        else:
-            cylinder = UsdGeom.Cylinder.Define(stage, path)
+        cylinder = UsdGeom.Cylinder.Define(stage, path)
         cylinder.CreateRadiusAttr(float(radius))
         cylinder.CreateHeightAttr(length)
         center = (np.array(start, dtype=float) + np.array(end, dtype=float)) * 0.5
@@ -142,11 +130,7 @@ def run_isaac(args: argparse.Namespace) -> None:
         bind(path, material)
 
     def sphere(path: str, center: np.ndarray, radius: float, material: Sdf.Path) -> None:
-        stage_prim = stage.GetPrimAtPath(path)
-        if stage_prim.IsValid():
-            prim = UsdGeom.Sphere(stage_prim)
-        else:
-            prim = UsdGeom.Sphere.Define(stage, path)
+        prim = UsdGeom.Sphere.Define(stage, path)
         prim.CreateRadiusAttr(float(radius))
         set_translate(path, center)
         bind(path, material)
@@ -159,11 +143,7 @@ def run_isaac(args: argparse.Namespace) -> None:
         xform.AddScaleOp().Set(Gf.Vec3f(float(scale[0]), float(scale[1]), float(scale[2])))
 
     def cube(path: str, center: np.ndarray, scale: tuple[float, float, float], material: Sdf.Path) -> None:
-        stage_prim = stage.GetPrimAtPath(path)
-        if stage_prim.IsValid():
-            prim = UsdGeom.Cube(stage_prim)
-        else:
-            prim = UsdGeom.Cube.Define(stage, path)
+        prim = UsdGeom.Cube.Define(stage, path)
         prim.CreateSizeAttr(1.0)
         set_cube_pose(path, center, scale)
         bind(path, material)
@@ -210,36 +190,9 @@ def run_isaac(args: argparse.Namespace) -> None:
     cube("/World/gripper_proxy/finger_a", np.array([0.0, 0.03, -0.025]), finger_scale, yellow)
     cube("/World/gripper_proxy/finger_b", np.array([0.0, -0.03, -0.025]), finger_scale, yellow)
 
-    robot_base = np.array([0.0, -0.75, 0.0], dtype=float)
-    robot_shoulder = robot_base + np.array([0.0, 0.0, 0.38], dtype=float)
-
-    def update_robot_proxy(gripper_position: np.ndarray, gripper_rotation: np.ndarray) -> None:
-        if args.robot_visual == "none":
-            return
-        wrist = np.array(gripper_position, dtype=float) - gripper_rotation[:, 0] * 0.22
-        elbow = np.array(
-            [
-                0.12,
-                (robot_shoulder[1] + wrist[1]) * 0.5,
-                max(float(robot_shoulder[2]), float(wrist[2])) + 0.18,
-            ],
-            dtype=float,
-        )
-        cube("/World/robot_proxy/mobile_base", robot_base + np.array([0.0, 0.0, 0.035]), (0.32, 0.24, 0.07), robot_dark)
-        cylinder_between("/World/robot_proxy/base_column", robot_base + np.array([0.0, 0.0, 0.07]), robot_shoulder, 0.045, robot_dark)
-        cylinder_between("/World/robot_proxy/upper_arm", robot_shoulder, elbow, 0.035, robot_grey)
-        cylinder_between("/World/robot_proxy/forearm", elbow, wrist, 0.030, robot_grey)
-        cylinder_between("/World/robot_proxy/wrist_tool", wrist, gripper_position, 0.018, robot_dark)
-        sphere("/World/robot_proxy/shoulder_joint", robot_shoulder, 0.060, robot_dark)
-        sphere("/World/robot_proxy/elbow_joint", elbow, 0.050, robot_dark)
-        sphere("/World/robot_proxy/wrist_joint", wrist, 0.040, robot_dark)
-
-    update_robot_proxy(home, np.eye(3))
-
     print(f"[isaac_b_pose_demo] stem_spin_deg={stem_spin:.3f}", flush=True)
     print("[isaac_b_pose_demo] MoveIt is not used; gripper_proxy moves to computed B poses.", flush=True)
     print("[isaac_b_pose_demo] gripper_proxy follows both B position and B orientation.", flush=True)
-    print(f"[isaac_b_pose_demo] robot_visual={args.robot_visual} (proxy is visual only; not UR IK/articulation).", flush=True)
     if args.save_usd is not None:
         args.save_usd.parent.mkdir(parents=True, exist_ok=True)
         stage.GetRootLayer().Export(str(args.save_usd))
@@ -258,7 +211,6 @@ def run_isaac(args: argparse.Namespace) -> None:
                 alpha = (step + 1) / steps
                 xyz = start * (1.0 - alpha) + target * alpha
                 set_xform_pose("/World/gripper_proxy", xyz, b_pose.rotation)
-                update_robot_proxy(xyz, b_pose.rotation)
                 app.update()
             print(f"[isaac_b_pose_demo] reached B pose for tomato_{entry.index}", flush=True)
             hold_steps = max(1, int(args.hold_seconds / frame_dt))
@@ -268,7 +220,6 @@ def run_isaac(args: argparse.Namespace) -> None:
                 alpha = (step + 1) / max(1, steps // 2)
                 xyz = target * (1.0 - alpha) + home * alpha
                 set_xform_pose("/World/gripper_proxy", xyz, b_pose.rotation)
-                update_robot_proxy(xyz, b_pose.rotation)
                 app.update()
         loops += 1
         if not app.is_running() or not args.loop or loops >= args.max_loops:
