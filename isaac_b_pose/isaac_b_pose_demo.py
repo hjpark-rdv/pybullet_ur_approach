@@ -8,7 +8,6 @@ their computed B poses, and a simple gripper proxy moving to each B pose.
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 import time
 from pathlib import Path
@@ -35,7 +34,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seconds-per-tomato", type=float, default=1.0)
     parser.add_argument("--hold-seconds", type=float, default=0.25)
     parser.add_argument("--loop", action="store_true")
+    parser.add_argument("--stay-open", action="store_true", help="Keep the Isaac window open after the demo loop.")
     parser.add_argument("--max-loops", type=int, default=1)
+    parser.add_argument("--save-usd", type=Path, default=None, help="Export the generated scene to this USD file.")
     return parser.parse_args()
 
 
@@ -99,19 +100,19 @@ def run_isaac(args: argparse.Namespace) -> None:
     def bind(path: str, material_path: Sdf.Path) -> None:
         UsdShade.MaterialBindingAPI(stage.GetPrimAtPath(path)).Bind(UsdShade.Material.Get(stage, material_path))
 
-    def set_xform_matrix(path: str, matrix: np.ndarray) -> None:
-        prim = stage.GetPrimAtPath(path)
-        xform = UsdGeom.Xformable(prim)
-        xform.ClearXformOpOrder()
-        op = xform.AddTransformOp()
-        mat = Gf.Matrix4d(*[float(x) for x in matrix.reshape(-1)])
-        op.Set(mat)
-
     def set_translate(path: str, xyz: np.ndarray) -> None:
         prim = stage.GetPrimAtPath(path)
         xform = UsdGeom.Xformable(prim)
         xform.ClearXformOpOrder()
         xform.AddTranslateOp().Set(Gf.Vec3d(float(xyz[0]), float(xyz[1]), float(xyz[2])))
+
+    def set_xform_pose(path: str, xyz: np.ndarray, rotation_matrix: np.ndarray) -> None:
+        prim = stage.GetPrimAtPath(path)
+        xform = UsdGeom.Xformable(prim)
+        xform.ClearXformOpOrder()
+        qx, qy, qz, qw = quaternion_from_matrix(rotation_matrix)
+        xform.AddTranslateOp().Set(Gf.Vec3d(float(xyz[0]), float(xyz[1]), float(xyz[2])))
+        xform.AddOrientOp().Set(Gf.Quatf(float(qw), float(qx), float(qy), float(qz)))
 
     def cylinder_between(path: str, start: np.ndarray, end: np.ndarray, radius: float, material: Sdf.Path) -> None:
         axis = np.array(end, dtype=float) - np.array(start, dtype=float)
@@ -183,12 +184,20 @@ def run_isaac(args: argparse.Namespace) -> None:
     home = np.array([0.20, -0.55, 0.62], dtype=float)
     body_scale = (0.035, 0.025, 0.025)
     finger_scale = (0.008, 0.008, 0.045)
-    cube("/World/gripper_proxy/body", home, body_scale, yellow)
-    cube("/World/gripper_proxy/finger_a", home + np.array([0.0, 0.03, -0.025]), finger_scale, yellow)
-    cube("/World/gripper_proxy/finger_b", home + np.array([0.0, -0.03, -0.025]), finger_scale, yellow)
+    UsdGeom.Xform.Define(stage, "/World/gripper_proxy")
+    set_xform_pose("/World/gripper_proxy", home, np.eye(3))
+    cube("/World/gripper_proxy/body", np.array([0.0, 0.0, 0.0]), body_scale, yellow)
+    cube("/World/gripper_proxy/finger_a", np.array([0.0, 0.03, -0.025]), finger_scale, yellow)
+    cube("/World/gripper_proxy/finger_b", np.array([0.0, -0.03, -0.025]), finger_scale, yellow)
 
     print(f"[isaac_b_pose_demo] stem_spin_deg={stem_spin:.3f}", flush=True)
     print("[isaac_b_pose_demo] MoveIt is not used; gripper_proxy moves to computed B poses.", flush=True)
+    print("[isaac_b_pose_demo] gripper_proxy follows both B position and B orientation.", flush=True)
+    if args.save_usd is not None:
+        args.save_usd.parent.mkdir(parents=True, exist_ok=True)
+        stage.GetRootLayer().Export(str(args.save_usd))
+        print(f"[isaac_b_pose_demo] saved_usd={args.save_usd}", flush=True)
+
     frame_dt = 1.0 / 60.0
     loops = 0
     while True:
@@ -201,9 +210,7 @@ def run_isaac(args: argparse.Namespace) -> None:
             for step in range(steps):
                 alpha = (step + 1) / steps
                 xyz = start * (1.0 - alpha) + target * alpha
-                set_cube_pose("/World/gripper_proxy/body", xyz, body_scale)
-                set_cube_pose("/World/gripper_proxy/finger_a", xyz + np.array([0.0, 0.03, -0.025]), finger_scale)
-                set_cube_pose("/World/gripper_proxy/finger_b", xyz + np.array([0.0, -0.03, -0.025]), finger_scale)
+                set_xform_pose("/World/gripper_proxy", xyz, b_pose.rotation)
                 app.update()
             print(f"[isaac_b_pose_demo] reached B pose for tomato_{entry.index}", flush=True)
             hold_steps = max(1, int(args.hold_seconds / frame_dt))
@@ -212,13 +219,17 @@ def run_isaac(args: argparse.Namespace) -> None:
             for step in range(steps // 2):
                 alpha = (step + 1) / max(1, steps // 2)
                 xyz = target * (1.0 - alpha) + home * alpha
-                set_cube_pose("/World/gripper_proxy/body", xyz, body_scale)
-                set_cube_pose("/World/gripper_proxy/finger_a", xyz + np.array([0.0, 0.03, -0.025]), finger_scale)
-                set_cube_pose("/World/gripper_proxy/finger_b", xyz + np.array([0.0, -0.03, -0.025]), finger_scale)
+                set_xform_pose("/World/gripper_proxy", xyz, b_pose.rotation)
                 app.update()
         loops += 1
         if not app.is_running() or not args.loop or loops >= args.max_loops:
             break
+
+    print("[isaac_b_pose_demo] demo_complete", flush=True)
+    if args.stay_open and not args.headless:
+        print("[isaac_b_pose_demo] stay-open enabled; close the Isaac window to exit.", flush=True)
+        while app.is_running():
+            app.update()
 
     time.sleep(0.2)
     app.close()

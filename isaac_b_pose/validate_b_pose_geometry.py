@@ -80,7 +80,7 @@ def validate_case(
 
 def write_outputs(records: list[dict[str, object]], output_dir: Path) -> tuple[Path, Path, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     json_path = output_dir / f"{stamp}_isaac_b_pose_validation.json"
     csv_path = output_dir / f"{stamp}_isaac_b_pose_validation.csv"
     txt_path = output_dir / f"{stamp}_isaac_b_pose_validation.log"
@@ -183,4 +183,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
