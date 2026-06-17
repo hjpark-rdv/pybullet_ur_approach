@@ -13,6 +13,7 @@ import numpy as np
 DEFAULT_OBJECT_POS = np.array([0.455, -0.175, 0.34], dtype=float)
 DEFAULT_OBJECT_RADIUS = 0.036
 DEFAULT_TOMATO_RADIUS_SCALE = 0.5
+DEFAULT_MAIN_VINE_VISUAL_LENGTH_SCALE = 5.0
 DEFAULT_TAUGHT_TOMATO_Z_SPIN_DEG = -40.0
 DEFAULT_RIGHT_TOMATO_Z_SPIN_OFFSET_DEG = -30.0
 DEFAULT_LEFT_TOMATO_Z_SPIN_OFFSET_DEG = 250.0
@@ -197,6 +198,7 @@ class TomatoVineGeometry:
         object_position: Iterable[float] = DEFAULT_OBJECT_POS,
         object_radius: float = DEFAULT_OBJECT_RADIUS,
         tomato_radius_scale: float = DEFAULT_TOMATO_RADIUS_SCALE,
+        main_vine_visual_length_scale: float = DEFAULT_MAIN_VINE_VISUAL_LENGTH_SCALE,
         tomato_z_spin_deg: float = 0.0,
         taught_tomato_z_spin_deg: float = DEFAULT_TAUGHT_TOMATO_Z_SPIN_DEG,
         right_tomato_z_spin_offset_deg: float = DEFAULT_RIGHT_TOMATO_Z_SPIN_OFFSET_DEG,
@@ -211,6 +213,7 @@ class TomatoVineGeometry:
         self.object_radius = float(object_radius)
         self.tomato_radius_scale = float(tomato_radius_scale)
         self.tomato_radius = self.object_radius * self.tomato_radius_scale
+        self.main_vine_visual_length_scale = float(main_vine_visual_length_scale)
         self.tomato_z_spin_deg = float(tomato_z_spin_deg)
         self.taught_tomato_z_spin_deg = float(taught_tomato_z_spin_deg)
         self.right_tomato_z_spin_offset_deg = float(right_tomato_z_spin_offset_deg)
@@ -221,9 +224,13 @@ class TomatoVineGeometry:
         self.individual_stem_spin_min_deg = float(individual_stem_spin_min_deg)
         self.individual_stem_spin_max_deg = float(individual_stem_spin_max_deg)
         self.main_start, self.main_end = self.vine_points()
+        self.main_visual_start, self.main_visual_end = self.scaled_main_vine_points(
+            self.main_start,
+            self.main_end,
+        )
 
     def scene_translation(self) -> np.ndarray:
-        return np.array([0.0, self.scene_y_offset, 0.0], dtype=float)
+        return np.array([0.0, -self.scene_y_offset, 0.0], dtype=float)
 
     def scene_position(self, position: Iterable[float]) -> np.ndarray:
         return np.array(position, dtype=float) + self.scene_translation()
@@ -248,6 +255,18 @@ class TomatoVineGeometry:
             dtype=float,
         )
         return main_start, main_end
+
+    def scaled_main_vine_points(
+        self,
+        main_start: Iterable[float],
+        main_end: Iterable[float],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        start = np.array(main_start, dtype=float)
+        end = np.array(main_end, dtype=float)
+        center = (start + end) * 0.5
+        half_axis = (end - start) * 0.5
+        scale = max(float(self.main_vine_visual_length_scale), 1e-6)
+        return center - half_axis * scale, center + half_axis * scale
 
     def main_vine_axis(self) -> np.ndarray:
         return normalize(self.main_end - self.main_start)
@@ -449,6 +468,41 @@ class TomatoVineGeometry:
             )
         return entries
 
+    def leaf_specs_for_entry(self, entry: TomatoEntry) -> list[tuple[np.ndarray, np.ndarray]]:
+        specs: list[tuple[np.ndarray, np.ndarray]] = []
+        basis_x, basis_y, axis = self.spun_tomato_frame_axes_for(
+            entry.base_stem_axis,
+            entry.z_spin_deg,
+            entry.main_vine_spin_deg,
+        )
+        for leaf_index in range(6):
+            angle = 2.0 * math.pi * leaf_index / 6.0
+            radial = math.cos(angle) * basis_x + math.sin(angle) * basis_y
+            center = (
+                entry.position
+                + axis * (self.tomato_radius * 1.04)
+                + radial * (self.tomato_radius * 0.24)
+            )
+            specs.append((center, axis))
+        return specs
+
+    def vine_row_offsets(self, start: float = 0.0, end: float = 5.0, spacing: float = 0.5) -> list[float]:
+        spacing = abs(float(spacing))
+        if spacing < 1e-6:
+            return [float(start)]
+        step = spacing if end >= start else -spacing
+        offsets = []
+        value = float(start)
+        if step > 0.0:
+            while value <= end + 1e-9:
+                offsets.append(value)
+                value += step
+        else:
+            while value >= end - 1e-9:
+                offsets.append(value)
+                value += step
+        return offsets
+
 
 def b_pose_for_entry(
     entry: TomatoEntry,
@@ -493,4 +547,3 @@ def b_pose_metrics(entry: TomatoEntry, b_pose: BPose) -> dict[str, float]:
         "b_c_orientation_error_deg": rotation_distance_deg(b_pose.rotation, b_pose.rotation),
         "tomato_axes_orthogonality_error": float(np.linalg.norm(entry.tomato_rotation.T @ entry.tomato_rotation - np.eye(3))),
     }
-
