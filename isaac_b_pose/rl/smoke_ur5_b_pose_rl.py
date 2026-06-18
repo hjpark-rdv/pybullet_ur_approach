@@ -176,6 +176,7 @@ def main() -> int:
         ee_quat = env.ee_quat_b[0].detach().cpu().numpy()
         target_pos = env.target_pos_b[0].detach().cpu().numpy()
         target_quat = env.target_quat_b[0].detach().cpu().numpy()
+        root_pose = env._robot.data.root_pose_w[0].detach().cpu().numpy()
         print("[smoke] final env0 joints:", flush=True)
         for name, value, lower, upper in zip(env.cfg.ik_joint_names_expr, joint_pos, joint_lower, joint_upper, strict=True):
             print(
@@ -183,6 +184,20 @@ def main() -> int:
                 f"limits=[{lower:+.3f}, {upper:+.3f}]",
                 flush=True,
             )
+        print(
+            f"[smoke] final env0 root_pos={root_pose[0:3].tolist()} "
+            f"root_quat_wxyz={root_pose[3:7].tolist()} fixed_base={env._robot.is_fixed_base}",
+            flush=True,
+        )
+        for body_name in ("base_link", "shoulder_link", "upper_arm_link", "forearm_link", "tool0", "grasp_tf"):
+            body_ids, _ = env._robot.find_bodies(body_name)
+            if len(body_ids) == 1:
+                body_pose = env._robot.data.body_pose_w[0, body_ids[0]].detach().cpu().numpy()
+                print(
+                    f"[smoke] final env0 body {body_name} "
+                    f"pos={body_pose[0:3].tolist()} quat_wxyz={body_pose[3:7].tolist()}",
+                    flush=True,
+                )
         print(
             f"[smoke] final env0 ee_pos={ee_pos.tolist()} target_pos={target_pos.tolist()} "
             f"dist={env.distance[0].item():.5f}m",
