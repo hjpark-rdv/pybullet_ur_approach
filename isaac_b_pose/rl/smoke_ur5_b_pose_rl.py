@@ -32,6 +32,7 @@ parser.add_argument("--stop-on-success", action="store_true")
 parser.add_argument("--hold-seconds-on-success", type=float, default=0.0)
 parser.add_argument("--no-reset-on-success", action="store_true")
 parser.add_argument("--no-reset-on-collision", action="store_true")
+parser.add_argument("--stay-open", action="store_true", help="Keep the Isaac GUI open after the smoke run finishes.")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -260,6 +261,13 @@ def main() -> int:
                 f"target_quat_wxyz={best_snapshot['target_quat'].tolist()}",
                 flush=True,
             )
+    if bool(args_cli.stay_open):
+        if bool(getattr(args_cli, "headless", False)):
+            print("[smoke] stay-open requested, but headless is enabled; exiting.", flush=True)
+        else:
+            print("[smoke] stay-open enabled; close the Isaac window to exit.", flush=True)
+            while simulation_app.is_running():
+                simulation_app.update()
     env.close()
     return 0 if best_success > 0.0 or args_cli.policy != "oracle" else 2
 
