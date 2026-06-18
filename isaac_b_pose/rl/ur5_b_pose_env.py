@@ -298,6 +298,8 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
     # success thresholds
     success_pos_tol = 0.025
     success_rot_tol_rad = math.radians(18.0)
+    terminate_on_success = True
+    terminate_on_collision = True
 
     # reward scales
     rew_alive = 0.05
@@ -710,7 +712,12 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         self.last_success_dones[:] = success
         self.last_collision_dones[:] = collision & ~success
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-        return success | collision, time_out
+        terminated = torch.zeros_like(success)
+        if bool(self.cfg.terminate_on_success):
+            terminated |= success
+        if bool(self.cfg.terminate_on_collision):
+            terminated |= collision
+        return terminated, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor | None) -> None:
         if env_ids is None:

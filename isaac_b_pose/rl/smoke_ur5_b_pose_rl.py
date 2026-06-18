@@ -28,6 +28,10 @@ parser.add_argument("--ik-method", choices=("dls", "pinv", "svd", "trans"), defa
 parser.add_argument("--oracle-rot-sign", type=float, default=1.0)
 parser.add_argument("--success-rot-deg", type=float, default=None)
 parser.add_argument("--print-final-state", action="store_true")
+parser.add_argument("--stop-on-success", action="store_true")
+parser.add_argument("--hold-seconds-on-success", type=float, default=0.0)
+parser.add_argument("--no-reset-on-success", action="store_true")
+parser.add_argument("--no-reset-on-collision", action="store_true")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -64,6 +68,10 @@ def main() -> int:
     cfg.target_tomato_index = int(args_cli.target_tomato_index)
     if args_cli.success_rot_deg is not None:
         cfg.success_rot_tol_rad = float(args_cli.success_rot_deg) * torch.pi / 180.0
+    if bool(args_cli.no_reset_on_success):
+        cfg.terminate_on_success = False
+    if bool(args_cli.no_reset_on_collision):
+        cfg.terminate_on_collision = False
     if args_cli.stem_spin_deg is None:
         cfg.random_stem_spin = True
     else:
@@ -87,10 +95,12 @@ def main() -> int:
     best_combined_score = float("inf")
     best_combined_dist = float("inf")
     best_combined_rot = float("inf")
+    best_snapshot = {}
     success_events = 0.0
     collision_events = 0.0
     timeout_events = 0.0
     success_seen = torch.zeros((env.num_envs,), dtype=torch.bool, device=env.device)
+    stopped_on_success = False
     for step in range(int(args_cli.steps)):
         if args_cli.policy == "oracle":
             env._refresh_ee_pose()
@@ -142,6 +152,17 @@ def main() -> int:
             best_combined_score = combined_score
             best_combined_dist = mean_dist
             best_combined_rot = mean_rot
+            best_snapshot = {
+                "step": step,
+                "joint_pos": env._robot.data.joint_pos[0, env._ik_joint_ids].detach().cpu().clone(),
+                "root_pose": env._robot.data.root_pose_w[0].detach().cpu().clone(),
+                "ee_pos": env.ee_pos_b[0].detach().cpu().clone(),
+                "ee_quat": env.ee_quat_b[0].detach().cpu().clone(),
+                "target_pos": env.target_pos_b[0].detach().cpu().clone(),
+                "target_quat": env.target_quat_b[0].detach().cpu().clone(),
+                "distance": float(env.distance[0].detach().cpu()),
+                "rotation": float(env.rot_error[0].detach().cpu()),
+            }
         if step % 20 == 0 or step == int(args_cli.steps) - 1:
             print(
                 f"[smoke] step={step:04d} success={success:.3f} "
@@ -153,6 +174,16 @@ def main() -> int:
                 f"done={(terminated | truncated).float().mean().item():.3f}",
                 flush=True,
             )
+        if bool(args_cli.stop_on_success) and bool(success_dones.any().item()):
+            print(f"[smoke] stop_on_success step={step} success_envs={success_dones.nonzero().flatten().tolist()}", flush=True)
+            stopped_on_success = True
+            break
+
+    if stopped_on_success and float(args_cli.hold_seconds_on_success) > 0.0:
+        hold_steps = max(1, int(float(args_cli.hold_seconds_on_success) / (env.cfg.sim.dt * env.cfg.decimation)))
+        zero_actions = torch.zeros((env.num_envs, env.cfg.action_space), device=env.device)
+        for _ in range(hold_steps):
+            obs, _rew, _terminated, _truncated, _info = env.step(zero_actions)
 
     print(
         f"[smoke] summary policy={args_cli.policy} "
@@ -208,6 +239,27 @@ def main() -> int:
             f"target_quat_wxyz={target_quat.tolist()} rot={env.rot_error[0].item():.5f}rad",
             flush=True,
         )
+        if best_snapshot:
+            print(
+                f"[smoke] best env0 step={best_snapshot['step']} "
+                f"dist={best_snapshot['distance']:.5f}m rot={best_snapshot['rotation']:.5f}rad",
+                flush=True,
+            )
+            print(
+                f"[smoke] best env0 root_pos={best_snapshot['root_pose'][0:3].tolist()} "
+                f"root_quat_wxyz={best_snapshot['root_pose'][3:7].tolist()} fixed_base={env._robot.is_fixed_base}",
+                flush=True,
+            )
+            print(
+                f"[smoke] best env0 ee_pos={best_snapshot['ee_pos'].tolist()} "
+                f"target_pos={best_snapshot['target_pos'].tolist()}",
+                flush=True,
+            )
+            print(
+                f"[smoke] best env0 ee_quat_wxyz={best_snapshot['ee_quat'].tolist()} "
+                f"target_quat_wxyz={best_snapshot['target_quat'].tolist()}",
+                flush=True,
+            )
     env.close()
     return 0 if best_success > 0.0 or args_cli.policy != "oracle" else 2
 
