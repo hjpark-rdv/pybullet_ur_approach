@@ -163,7 +163,7 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
     decimation = 2
     episode_length_s = 8.0
     action_space = 6
-    observation_space = 40
+    observation_space = 44
     state_space = 0
 
     # sim
@@ -273,6 +273,24 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
     show_tomato_visuals = True
     show_b_pose_visuals = True
 
+    # Analytic obstacle model used by the RL reward/done path.  The USD tomato
+    # scene is visual-only; this tensor model is what the policy actually feels.
+    enable_obstacle_avoidance = True
+    target_tomato_is_obstacle = True
+    obstacle_clearance_m = 0.025
+    obstacle_fail_margin_m = -0.002
+    obstacle_body_radius_m = 0.012
+    obstacle_tomato_radius_scale = 1.20
+    obstacle_capsule_radius_scale = 1.60
+    obstacle_body_names_expr: tuple[str, ...] = (
+        "tool_rod_link",
+        "tool_bent_rod_link",
+        "tool_tip_link",
+        "tool_gripper_spin_link",
+        "tool_gripper_link",
+        "grasp_tf",
+    )
+
     # reset
     joint_reset_noise = 0.0
 
@@ -288,6 +306,8 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
     rew_combined_pose = 12.0
     rew_joint_target = 4.0
     rew_oracle_action = 10.0
+    rew_obstacle_clearance = 5.0
+    rew_collision_penalty = 35.0
     rew_action_penalty = 0.025
     rew_joint_vel_penalty = 0.002
 
@@ -324,6 +344,25 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         self._ee_body_id = body_ids[0]
         self._ee_jacobian_id = self._ee_body_id - 1 if self._robot.is_fixed_base else self._ee_body_id
 
+        obstacle_body_ids: list[int] = []
+        obstacle_body_names: list[str] = []
+        for body_name in self.cfg.obstacle_body_names_expr:
+            ids, names = self._robot.find_bodies(body_name)
+            if not ids:
+                continue
+            body_id = int(ids[0])
+            if body_id in obstacle_body_ids:
+                continue
+            obstacle_body_ids.append(body_id)
+            obstacle_body_names.append(str(names[0]))
+        if not obstacle_body_ids:
+            raise RuntimeError(
+                "No obstacle-check body ids were found from "
+                f"{self.cfg.obstacle_body_names_expr!r}"
+            )
+        self._obstacle_body_ids = torch.tensor(obstacle_body_ids, device=self.device, dtype=torch.long)
+        self._obstacle_body_names = tuple(obstacle_body_names)
+
         self._joint_lower = self._robot.data.soft_joint_pos_limits[0, self._ik_joint_ids, 0].to(self.device)
         self._joint_upper = self._robot.data.soft_joint_pos_limits[0, self._ik_joint_ids, 1].to(self.device)
         self._joint_targets = self._robot.data.default_joint_pos[:, self._ik_joint_ids].clone()
@@ -339,6 +378,36 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         self.target_tomato_indices = torch.zeros((self.num_envs,), dtype=torch.long, device=self.device)
         self.target_stem_spin_deg = torch.zeros((self.num_envs,), dtype=torch.float32, device=self.device)
 
+        self._max_obstacle_spheres = 8
+        self._max_obstacle_capsules = 25
+        self.obstacle_sphere_centers_b = torch.zeros(
+            (self.num_envs, self._max_obstacle_spheres, 3),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.obstacle_sphere_radii = torch.zeros(
+            (self.num_envs, self._max_obstacle_spheres),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.obstacle_capsule_start_b = torch.zeros(
+            (self.num_envs, self._max_obstacle_capsules, 3),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.obstacle_capsule_end_b = torch.zeros_like(self.obstacle_capsule_start_b)
+        self.obstacle_capsule_radii = torch.zeros(
+            (self.num_envs, self._max_obstacle_capsules),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.min_obstacle_clearance = torch.full((self.num_envs,), 1.0, dtype=torch.float32, device=self.device)
+        self.mean_obstacle_clearance = torch.full((self.num_envs,), 1.0, dtype=torch.float32, device=self.device)
+        self.collision_buf = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.success_buf = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.last_collision_dones = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+        self.last_success_dones = torch.zeros((self.num_envs,), dtype=torch.bool, device=self.device)
+
         self.ee_pos_b = torch.zeros((self.num_envs, 3), device=self.device)
         self.ee_quat_b = torch.zeros((self.num_envs, 4), device=self.device)
         self.pos_error = torch.zeros((self.num_envs, 3), device=self.device)
@@ -349,7 +418,8 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         print(
             "[UR5TomatoBPoseEnv] "
             f"num_envs={self.num_envs} device={self.device} "
-            f"ik_joints={self.cfg.ik_joint_names_expr} ee_body={self.cfg.ee_body_name}",
+            f"ik_joints={self.cfg.ik_joint_names_expr} ee_body={self.cfg.ee_body_name} "
+            f"obstacle_bodies={self._obstacle_body_names}",
             flush=True,
         )
 
@@ -543,6 +613,7 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
 
     def _get_observations(self) -> dict:
         self._refresh_ee_pose()
+        self._refresh_obstacle_metrics()
         joint_pos = self._robot.data.joint_pos[:, self._ik_joint_ids]
         joint_vel = self._robot.data.joint_vel[:, self._ik_joint_ids]
         self.joint_pos_error = self.target_joint_pos - joint_pos
@@ -550,6 +621,10 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         joint_pos_scaled = 2.0 * (joint_pos - self._joint_lower) / (self._joint_upper - self._joint_lower) - 1.0
         stem_spin_norm = (self.target_stem_spin_deg / 180.0).unsqueeze(-1)
         tomato_norm = (self.target_tomato_indices.float() / 7.0).unsqueeze(-1)
+        min_clearance_norm = (self.min_obstacle_clearance / 0.10).unsqueeze(-1)
+        mean_clearance_norm = (self.mean_obstacle_clearance / 0.10).unsqueeze(-1)
+        collision_flag = self.collision_buf.float().unsqueeze(-1)
+        clearance_margin_norm = ((self.min_obstacle_clearance - self.cfg.obstacle_clearance_m) / 0.10).unsqueeze(-1)
         obs = torch.cat(
             (
                 joint_pos_scaled,
@@ -560,6 +635,10 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
                 tomato_norm,
                 self.joint_pos_error * self.cfg.joint_target_error_scale,
                 self.command_target_error * self.cfg.joint_target_error_scale,
+                min_clearance_norm,
+                mean_clearance_norm,
+                collision_flag,
+                clearance_margin_norm,
             ),
             dim=-1,
         )
@@ -567,6 +646,7 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
 
     def _get_rewards(self) -> torch.Tensor:
         self._refresh_ee_pose()
+        self._refresh_obstacle_metrics()
         distance_reward = torch.exp(-18.0 * self.distance)
         orientation_reward = torch.exp(-2.0 * self.rot_error)
         normalized_distance = self.distance / max(float(self.cfg.success_pos_tol), 1e-6)
@@ -587,6 +667,10 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         action_penalty = torch.sum(torch.square(self._actions), dim=-1)
         joint_vel_penalty = torch.sum(torch.square(self._robot.data.joint_vel[:, self._ik_joint_ids]), dim=-1)
         success = (self.distance <= self.cfg.success_pos_tol) & (self.rot_error <= self.cfg.success_rot_tol_rad)
+        self.success_buf[:] = success
+        obstacle_deficit = torch.clamp(float(self.cfg.obstacle_clearance_m) - self.min_obstacle_clearance, min=0.0)
+        obstacle_clearance_reward = torch.exp(-60.0 * obstacle_deficit)
+        collision_penalty = self.collision_buf.float()
         rewards = (
             self.cfg.rew_alive
             + self.cfg.rew_distance * distance_reward
@@ -594,27 +678,37 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
             + self.cfg.rew_combined_pose * combined_pose_reward
             + self.cfg.rew_joint_target * joint_target_reward
             + self.cfg.rew_oracle_action * oracle_action_reward
+            + self.cfg.rew_obstacle_clearance * obstacle_clearance_reward
             - self.cfg.rew_action_penalty * action_penalty
             - self.cfg.rew_joint_vel_penalty * joint_vel_penalty
+            - self.cfg.rew_collision_penalty * collision_penalty
             + self.cfg.rew_success * success.float()
         )
         self.extras["log"] = {
             "distance_m": self.distance.mean(),
             "rot_error_rad": self.rot_error.mean(),
             "success_rate": success.float().mean(),
+            "collision_rate": self.collision_buf.float().mean(),
+            "min_obstacle_clearance_m": self.min_obstacle_clearance.mean(),
             "distance_reward": distance_reward.mean(),
             "orientation_reward": orientation_reward.mean(),
             "combined_pose_reward": combined_pose_reward.mean(),
             "joint_target_reward": joint_target_reward.mean(),
             "oracle_action_reward": oracle_action_reward.mean(),
+            "obstacle_clearance_reward": obstacle_clearance_reward.mean(),
         }
         return rewards
 
     def _get_dones(self) -> tuple[torch.Tensor, torch.Tensor]:
         self._refresh_ee_pose()
+        self._refresh_obstacle_metrics()
         success = (self.distance <= self.cfg.success_pos_tol) & (self.rot_error <= self.cfg.success_rot_tol_rad)
+        self.success_buf[:] = success
+        collision = self.collision_buf if bool(self.cfg.enable_obstacle_avoidance) else torch.zeros_like(success)
+        self.last_success_dones[:] = success
+        self.last_collision_dones[:] = collision & ~success
         time_out = self.episode_length_buf >= self.max_episode_length - 1
-        return success, time_out
+        return success | collision, time_out
 
     def _reset_idx(self, env_ids: Sequence[int] | torch.Tensor | None) -> None:
         if env_ids is None:
@@ -717,6 +811,118 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         self.target_joint_pos[env_ids] = torch.tensor(joint_targets, dtype=torch.float32, device=self.device)
         self.target_tomato_indices[env_ids] = torch.tensor(tomato_indices, dtype=torch.long, device=self.device)
         self.target_stem_spin_deg[env_ids] = torch.tensor(stem_spins, dtype=torch.float32, device=self.device)
+        self._sample_obstacles(env_ids, tomato_indices, stem_spins)
+
+    def _sample_obstacles(
+        self,
+        env_ids: torch.Tensor,
+        tomato_indices: np.ndarray,
+        stem_spins_deg: np.ndarray,
+    ) -> None:
+        sphere_centers = np.zeros((len(tomato_indices), self._max_obstacle_spheres, 3), dtype=np.float32)
+        sphere_radii = np.full((len(tomato_indices), self._max_obstacle_spheres), -1.0e6, dtype=np.float32)
+        capsule_start = np.zeros((len(tomato_indices), self._max_obstacle_capsules, 3), dtype=np.float32)
+        capsule_end = np.zeros_like(capsule_start)
+        capsule_radii = np.full((len(tomato_indices), self._max_obstacle_capsules), -1.0e6, dtype=np.float32)
+
+        for row, (target_index, stem_spin_deg) in enumerate(zip(tomato_indices, stem_spins_deg, strict=True)):
+            scene = TomatoVineGeometry(tomato_z_spin_deg=float(stem_spin_deg))
+            tomato_radius = scene.tomato_radius * float(self.cfg.obstacle_tomato_radius_scale)
+            branch_radius = scene.object_radius * 0.06 * float(self.cfg.obstacle_capsule_radius_scale)
+            calyx_radius = scene.tomato_radius * 0.11 * float(self.cfg.obstacle_capsule_radius_scale)
+            main_radius = scene.object_radius * 0.15 * float(self.cfg.obstacle_capsule_radius_scale)
+
+            entries = scene.tomato_entries()
+            for sphere_index, entry in enumerate(entries):
+                sphere_centers[row, sphere_index] = entry.position.astype(np.float32)
+                if bool(self.cfg.target_tomato_is_obstacle) or int(entry.index) != int(target_index):
+                    sphere_radii[row, sphere_index] = float(tomato_radius)
+
+            capsule_index = 0
+            capsule_start[row, capsule_index] = scene.main_visual_start.astype(np.float32)
+            capsule_end[row, capsule_index] = scene.main_visual_end.astype(np.float32)
+            capsule_radii[row, capsule_index] = float(main_radius)
+            capsule_index += 1
+            for entry in entries:
+                capsule_start[row, capsule_index] = entry.branch_start.astype(np.float32)
+                capsule_end[row, capsule_index] = entry.branch_elbow.astype(np.float32)
+                capsule_radii[row, capsule_index] = float(branch_radius)
+                capsule_index += 1
+                capsule_start[row, capsule_index] = entry.branch_elbow.astype(np.float32)
+                capsule_end[row, capsule_index] = entry.calyx_tip.astype(np.float32)
+                capsule_radii[row, capsule_index] = float(branch_radius)
+                capsule_index += 1
+                capsule_start[row, capsule_index] = (
+                    entry.position + entry.stem_axis * scene.tomato_radius
+                ).astype(np.float32)
+                capsule_end[row, capsule_index] = entry.calyx_tip.astype(np.float32)
+                capsule_radii[row, capsule_index] = float(calyx_radius)
+                capsule_index += 1
+
+        self.obstacle_sphere_centers_b[env_ids] = torch.tensor(sphere_centers, dtype=torch.float32, device=self.device)
+        self.obstacle_sphere_radii[env_ids] = torch.tensor(sphere_radii, dtype=torch.float32, device=self.device)
+        self.obstacle_capsule_start_b[env_ids] = torch.tensor(capsule_start, dtype=torch.float32, device=self.device)
+        self.obstacle_capsule_end_b[env_ids] = torch.tensor(capsule_end, dtype=torch.float32, device=self.device)
+        self.obstacle_capsule_radii[env_ids] = torch.tensor(capsule_radii, dtype=torch.float32, device=self.device)
+
+    @staticmethod
+    def _point_segment_distance(points: torch.Tensor, start: torch.Tensor, end: torch.Tensor) -> torch.Tensor:
+        segment = end - start
+        segment_len_sq = torch.clamp(torch.sum(torch.square(segment), dim=-1), min=1e-9)
+        point_to_start = points[:, :, None, :] - start[:, None, :, :]
+        t = torch.sum(point_to_start * segment[:, None, :, :], dim=-1) / segment_len_sq[:, None, :]
+        t = torch.clamp(t, 0.0, 1.0)
+        closest = start[:, None, :, :] + t[..., None] * segment[:, None, :, :]
+        return torch.linalg.norm(points[:, :, None, :] - closest, dim=-1)
+
+    def _refresh_obstacle_metrics(self, env_ids: torch.Tensor | None = None) -> None:
+        if env_ids is None:
+            env_ids = self._robot._ALL_INDICES
+        if not bool(self.cfg.enable_obstacle_avoidance):
+            self.min_obstacle_clearance[env_ids] = 1.0
+            self.mean_obstacle_clearance[env_ids] = 1.0
+            self.collision_buf[env_ids] = False
+            return
+
+        body_pose_w = self._robot.data.body_pose_w[env_ids][:, self._obstacle_body_ids]
+        root_pose_w = self._robot.data.root_pose_w[env_ids]
+        env_count = int(body_pose_w.shape[0])
+        body_count = int(body_pose_w.shape[1])
+        root_pos = root_pose_w[:, None, 0:3].expand(env_count, body_count, 3).reshape(-1, 3)
+        root_quat = root_pose_w[:, None, 3:7].expand(env_count, body_count, 4).reshape(-1, 4)
+        body_pos = body_pose_w[:, :, 0:3].reshape(-1, 3)
+        body_quat = body_pose_w[:, :, 3:7].reshape(-1, 4)
+        body_points_b, _body_quat_b = subtract_frame_transforms(root_pos, root_quat, body_pos, body_quat)
+        body_points_b = body_points_b.reshape(env_count, body_count, 3)
+
+        sphere_distance = torch.linalg.norm(
+            body_points_b[:, :, None, :] - self.obstacle_sphere_centers_b[env_ids][:, None, :, :],
+            dim=-1,
+        )
+        sphere_clearance = (
+            sphere_distance
+            - self.obstacle_sphere_radii[env_ids][:, None, :]
+            - float(self.cfg.obstacle_body_radius_m)
+        )
+
+        capsule_distance = self._point_segment_distance(
+            body_points_b,
+            self.obstacle_capsule_start_b[env_ids],
+            self.obstacle_capsule_end_b[env_ids],
+        )
+        capsule_clearance = (
+            capsule_distance
+            - self.obstacle_capsule_radii[env_ids][:, None, :]
+            - float(self.cfg.obstacle_body_radius_m)
+        )
+
+        per_body_clearance = torch.minimum(
+            torch.min(sphere_clearance, dim=-1).values,
+            torch.min(capsule_clearance, dim=-1).values,
+        )
+        self.min_obstacle_clearance[env_ids] = torch.min(per_body_clearance, dim=-1).values
+        self.mean_obstacle_clearance[env_ids] = torch.mean(per_body_clearance, dim=-1)
+        self.collision_buf[env_ids] = self.min_obstacle_clearance[env_ids] <= float(self.cfg.obstacle_fail_margin_m)
 
     def _refresh_ee_pose(self, env_ids: torch.Tensor | None = None) -> None:
         if env_ids is None:

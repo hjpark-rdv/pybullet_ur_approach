@@ -88,6 +88,7 @@ def main() -> int:
     best_combined_dist = float("inf")
     best_combined_rot = float("inf")
     success_events = 0.0
+    collision_events = 0.0
     timeout_events = 0.0
     success_seen = torch.zeros((env.num_envs,), dtype=torch.bool, device=env.device)
     for step in range(int(args_cli.steps)):
@@ -117,17 +118,22 @@ def main() -> int:
 
         obs, _rew, terminated, truncated, _info = env.step(actions)
         del _rew
-        success_seen |= terminated
-        success_events += float(terminated.float().sum().item())
+        success_dones = env.last_success_dones
+        collision_dones = env.last_collision_dones
+        success_seen |= success_dones
+        success_events += float(success_dones.float().sum().item())
+        collision_events += float(collision_dones.float().sum().item())
         timeout_events += float(truncated.float().sum().item())
         env._refresh_ee_pose()
+        env._refresh_obstacle_metrics()
         pose_success = (
             (env.distance <= env.cfg.success_pos_tol)
             & (env.rot_error <= env.cfg.success_rot_tol_rad)
         ).float().mean().item()
-        success = max(float(terminated.float().mean().item()), pose_success)
+        success = max(float(success_dones.float().mean().item()), pose_success)
         mean_dist = env.distance.mean().item()
         mean_rot = env.rot_error.mean().item()
+        mean_clearance = env.min_obstacle_clearance.mean().item()
         combined_score = (env.distance / env.cfg.success_pos_tol + env.rot_error / env.cfg.success_rot_tol_rad).mean().item()
         best_success = max(best_success, success)
         best_dist = min(best_dist, mean_dist)
@@ -140,8 +146,9 @@ def main() -> int:
             print(
                 f"[smoke] step={step:04d} success={success:.3f} "
                 f"mean_dist={mean_dist:.4f}m mean_rot={mean_rot:.4f}rad "
-                f"combined={combined_score:.3f} "
+                f"clearance={mean_clearance:.4f}m combined={combined_score:.3f} "
                 f"terminated={terminated.float().mean().item():.3f} "
+                f"collision={collision_dones.float().mean().item():.3f} "
                 f"truncated={truncated.float().mean().item():.3f} "
                 f"done={(terminated | truncated).float().mean().item():.3f}",
                 flush=True,
@@ -152,8 +159,9 @@ def main() -> int:
         f"best_success={best_success:.3f} best_mean_dist={best_dist:.4f}m "
         f"best_mean_rot={best_rot:.4f}rad "
         f"rollout_success_coverage={success_seen.float().mean().item():.3f} "
-        f"episode_success_rate={success_events / max(success_events + timeout_events, 1.0):.3f} "
-        f"success_events={success_events:.0f} timeout_events={timeout_events:.0f} "
+        f"episode_success_rate={success_events / max(success_events + collision_events + timeout_events, 1.0):.3f} "
+        f"success_events={success_events:.0f} collision_events={collision_events:.0f} "
+        f"timeout_events={timeout_events:.0f} "
         f"best_combined={best_combined_score:.3f} "
         f"best_combined_dist={best_combined_dist:.4f}m "
         f"best_combined_rot={best_combined_rot:.4f}rad",

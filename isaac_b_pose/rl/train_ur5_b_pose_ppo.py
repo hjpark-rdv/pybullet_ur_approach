@@ -65,7 +65,8 @@ class ProgressCallback(BaseCallback):
                 f"[train] steps={self.num_timesteps} "
                 f"mean_dist={raw_env.distance.mean().item():.4f}m "
                 f"mean_rot={raw_env.rot_error.mean().item():.4f}rad "
-                f"last_success={raw_env.extras.get('log', {}).get('success_rate', torch.tensor(0.0)).item():.3f}",
+                f"last_success={raw_env.extras.get('log', {}).get('success_rate', torch.tensor(0.0)).item():.3f} "
+                f"last_collision={raw_env.extras.get('log', {}).get('collision_rate', torch.tensor(0.0)).item():.3f}",
                 flush=True,
             )
         return True
@@ -157,29 +158,34 @@ def validate_policy(model: PPO, env: UR5TomatoBPoseEnv, steps: int) -> dict[str,
     best_dist = float("inf")
     best_rot = float("inf")
     success_events = 0.0
+    collision_events = 0.0
     timeout_events = 0.0
     success_seen = torch.zeros((env.num_envs,), dtype=torch.bool, device=env.device)
     for _ in range(int(steps)):
         action_np, _ = model.predict(obs["policy"].detach().cpu().numpy(), deterministic=True)
         actions = torch.as_tensor(action_np, dtype=torch.float32, device=env.device)
         obs, _rew, terminated, truncated, _info = env.step(actions)
-        success_seen |= terminated
-        success_events += float(terminated.float().sum().item())
+        success_dones = env.last_success_dones
+        collision_dones = env.last_collision_dones
+        success_seen |= success_dones
+        success_events += float(success_dones.float().sum().item())
+        collision_events += float(collision_dones.float().sum().item())
         timeout_events += float(truncated.float().sum().item())
         env._refresh_ee_pose()
         pose_success = (
             (env.distance <= env.cfg.success_pos_tol)
             & (env.rot_error <= env.cfg.success_rot_tol_rad)
         ).float().mean().item()
-        success = max(float(terminated.float().mean().item()), pose_success)
+        success = max(float(success_dones.float().mean().item()), pose_success)
         best_success = max(best_success, success)
         best_dist = min(best_dist, env.distance.mean().item())
         best_rot = min(best_rot, env.rot_error.mean().item())
     return {
         "best_success": best_success,
         "rollout_success_coverage": float(success_seen.float().mean().item()),
-        "episode_success_rate": success_events / max(success_events + timeout_events, 1.0),
+        "episode_success_rate": success_events / max(success_events + collision_events + timeout_events, 1.0),
         "success_events": success_events,
+        "collision_events": collision_events,
         "timeout_events": timeout_events,
         "best_mean_distance_m": best_dist,
         "best_mean_rotation_rad": best_rot,
