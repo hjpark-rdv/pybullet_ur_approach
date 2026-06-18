@@ -16,7 +16,7 @@ ISAAC_B_POSE_DIR = THIS_DIR.parent
 if str(ISAAC_B_POSE_DIR) not in sys.path:
     sys.path.insert(0, str(ISAAC_B_POSE_DIR))
 
-from b_pose_geometry import TomatoVineGeometry, b_pose_for_entry, quaternion_from_matrix  # noqa: E402
+from b_pose_geometry import TomatoVineGeometry, b_pose_for_entry, normalize, quaternion_from_matrix  # noqa: E402
 from export_rviz_robot_urdf import export_urdf  # noqa: E402
 
 import isaaclab.sim as sim_utils
@@ -270,6 +270,8 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
     stem_spin_min_deg = -180.0
     stem_spin_max_deg = 180.0
     target_tomato_index = -1
+    show_tomato_visuals = True
+    show_b_pose_visuals = True
 
     # reset
     joint_reset_noise = 0.0
@@ -360,6 +362,160 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
             self.scene.filter_collisions(global_prim_paths=["/World/ground"])
         light_cfg = sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
         light_cfg.func("/World/Light", light_cfg)
+        if bool(self.cfg.show_tomato_visuals):
+            self._spawn_tomato_scene_visuals()
+
+    def _spawn_tomato_scene_visuals(self) -> None:
+        """Draw one RViz-matched tomato cluster for visual inspection.
+
+        The RL target math samples per environment, but visual geometry is kept
+        as a single global, non-colliding scene.  This keeps large headless
+        batches light while still showing the correct tomato layout when
+        running one visual environment.
+        """
+        from pxr import Gf, Sdf, UsdGeom, UsdShade
+
+        import omni.usd
+
+        stage = omni.usd.get_context().get_stage()
+        root_path = "/World/tomato_scene"
+        UsdGeom.Xform.Define(stage, root_path)
+        UsdGeom.Xform.Define(stage, f"{root_path}/tomatoes")
+        UsdGeom.Xform.Define(stage, f"{root_path}/b_targets")
+        UsdGeom.Xform.Define(stage, f"{root_path}/b_to_c")
+
+        def make_material(path: str, color: tuple[float, float, float]) -> Sdf.Path:
+            material = UsdShade.Material.Define(stage, path)
+            shader = UsdShade.Shader.Define(stage, f"{path}/PreviewSurface")
+            shader.CreateIdAttr("UsdPreviewSurface")
+            shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
+            shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.55)
+            material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+            return material.GetPath()
+
+        tomato_red = make_material("/World/Materials/rl_tomato_red", (0.92, 0.05, 0.035))
+        stem_green = make_material("/World/Materials/rl_stem_green", (0.24, 0.40, 0.18))
+        branch_green = make_material("/World/Materials/rl_branch_green", (0.25, 0.42, 0.20))
+        leaf_green = make_material("/World/Materials/rl_leaf_green", (0.0, 0.52, 0.08))
+        target_blue = make_material("/World/Materials/rl_b_pose_blue", (0.04, 0.30, 0.95))
+        path_white = make_material("/World/Materials/rl_path_white", (0.85, 0.85, 0.85))
+
+        def bind(path: str, material_path: Sdf.Path) -> None:
+            prim = stage.GetPrimAtPath(path)
+            if prim.IsValid():
+                UsdShade.MaterialBindingAPI(prim).Bind(UsdShade.Material.Get(stage, material_path))
+
+        def quat_from_z_axis(z_axis: np.ndarray) -> tuple[float, float, float, float]:
+            z = normalize(z_axis)
+            x_hint = np.array([1.0, 0.0, 0.0], dtype=float)
+            if abs(float(np.dot(z, x_hint))) > 0.95:
+                x_hint = np.array([0.0, 1.0, 0.0], dtype=float)
+            y = normalize(np.cross(z, x_hint))
+            x = normalize(np.cross(y, z))
+            return quaternion_from_matrix(np.column_stack((x, y, z)))
+
+        def set_translate(path: str, xyz: np.ndarray) -> None:
+            prim = stage.GetPrimAtPath(path)
+            xform = UsdGeom.Xformable(prim)
+            xform.ClearXformOpOrder()
+            xform.AddTranslateOp().Set(Gf.Vec3d(float(xyz[0]), float(xyz[1]), float(xyz[2])))
+
+        def cylinder_between(path: str, start: np.ndarray, end: np.ndarray, radius: float, material: Sdf.Path) -> None:
+            axis = np.array(end, dtype=float) - np.array(start, dtype=float)
+            length = float(np.linalg.norm(axis))
+            if length < 1e-9:
+                return
+            cylinder = UsdGeom.Cylinder.Define(stage, path)
+            cylinder.CreateRadiusAttr(float(radius))
+            cylinder.CreateHeightAttr(length)
+            center = (np.array(start, dtype=float) + np.array(end, dtype=float)) * 0.5
+            qx, qy, qz, qw = quat_from_z_axis(axis)
+            xform = UsdGeom.Xformable(cylinder.GetPrim())
+            xform.ClearXformOpOrder()
+            xform.AddTranslateOp().Set(Gf.Vec3d(float(center[0]), float(center[1]), float(center[2])))
+            xform.AddOrientOp().Set(Gf.Quatf(float(qw), float(qx), float(qy), float(qz)))
+            bind(path, material)
+
+        def sphere(path: str, center: np.ndarray, radius: float, material: Sdf.Path) -> None:
+            UsdGeom.Sphere.Define(stage, path).CreateRadiusAttr(float(radius))
+            set_translate(path, center)
+            bind(path, material)
+
+        def z_axis_cube(
+            path: str,
+            center: np.ndarray,
+            z_axis: np.ndarray,
+            scale: tuple[float, float, float],
+            material: Sdf.Path,
+        ) -> None:
+            cube = UsdGeom.Cube.Define(stage, path)
+            cube.CreateSizeAttr(1.0)
+            qx, qy, qz, qw = quat_from_z_axis(z_axis)
+            xform = UsdGeom.Xformable(cube.GetPrim())
+            xform.ClearXformOpOrder()
+            xform.AddTranslateOp().Set(Gf.Vec3d(float(center[0]), float(center[1]), float(center[2])))
+            xform.AddOrientOp().Set(Gf.Quatf(float(qw), float(qx), float(qy), float(qz)))
+            xform.AddScaleOp().Set(Gf.Vec3f(float(scale[0]), float(scale[1]), float(scale[2])))
+            bind(path, material)
+
+        if bool(self.cfg.random_stem_spin):
+            visual_spin_deg = 0.0
+        else:
+            visual_spin_deg = float(self.cfg.stem_spin_min_deg)
+        scene = TomatoVineGeometry(tomato_z_spin_deg=visual_spin_deg)
+        cylinder_between(
+            f"{root_path}/main_vine",
+            scene.main_visual_start,
+            scene.main_visual_end,
+            scene.object_radius * 0.15,
+            stem_green,
+        )
+
+        for entry in scene.tomato_entries():
+            tomato_root = f"{root_path}/tomatoes/tomato_{entry.index}"
+            sphere(tomato_root, entry.position, scene.tomato_radius, tomato_red)
+            cylinder_between(f"{tomato_root}_branch_0", entry.branch_start, entry.branch_elbow, scene.object_radius * 0.06, branch_green)
+            cylinder_between(f"{tomato_root}_branch_1", entry.branch_elbow, entry.calyx_tip, scene.object_radius * 0.06, branch_green)
+            cylinder_between(
+                f"{tomato_root}_calyx_stem",
+                entry.position + entry.stem_axis * scene.tomato_radius,
+                entry.calyx_tip,
+                scene.tomato_radius * 0.11,
+                leaf_green,
+            )
+            for leaf_index, (leaf_center, leaf_axis) in enumerate(scene.leaf_specs_for_entry(entry)):
+                z_axis_cube(
+                    f"{tomato_root}_leaf_{leaf_index}",
+                    leaf_center,
+                    leaf_axis,
+                    (
+                        scene.tomato_radius * 0.72,
+                        scene.tomato_radius * 0.20,
+                        scene.tomato_radius * 0.08,
+                    ),
+                    leaf_green,
+                )
+            if bool(self.cfg.show_b_pose_visuals):
+                b_pose = b_pose_for_entry(
+                    entry,
+                    pregrasp_distance=float(self.cfg.pregrasp_distance),
+                    approach_sign=float(self.cfg.approach_sign),
+                    gripper_x_sign=float(self.cfg.gripper_x_sign),
+                )
+                sphere(f"{root_path}/b_targets/b_{entry.index}", b_pose.b_position, scene.tomato_radius * 0.20, target_blue)
+                cylinder_between(
+                    f"{root_path}/b_to_c/b_to_c_{entry.index}",
+                    b_pose.b_position,
+                    b_pose.c_position,
+                    scene.tomato_radius * 0.025,
+                    path_white,
+                )
+
+        print(
+            f"[UR5TomatoBPoseEnv] tomato visuals spawned stem_spin_deg={visual_spin_deg:.3f} "
+            f"entries=8 root={root_path}",
+            flush=True,
+        )
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self._actions = actions.clamp(-1.0, 1.0)
