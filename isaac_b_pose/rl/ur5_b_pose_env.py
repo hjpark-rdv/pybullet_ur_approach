@@ -197,6 +197,7 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
             ),
             articulation_props=sim_utils.ArticulationRootPropertiesCfg(
                 enabled_self_collisions=False,
+                fix_root_link=True,
                 solver_position_iteration_count=16,
                 solver_velocity_iteration_count=1,
             ),
@@ -418,6 +419,7 @@ class UR5TomatoBPoseEnv(DirectRLEnv):
         print(
             "[UR5TomatoBPoseEnv] "
             f"num_envs={self.num_envs} device={self.device} "
+            f"fixed_base={self._robot.is_fixed_base} "
             f"ik_joints={self.cfg.ik_joint_names_expr} ee_body={self.cfg.ee_body_name} "
             f"obstacle_bodies={self._obstacle_body_names}",
             flush=True,
