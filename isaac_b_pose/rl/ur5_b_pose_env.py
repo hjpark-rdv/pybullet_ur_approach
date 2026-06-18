@@ -182,7 +182,7 @@ class UR5TomatoBPoseEnvCfg(DirectRLEnvCfg):
         num_envs=256,
         env_spacing=1.6,
         replicate_physics=True,
-        clone_in_fabric=True,
+        clone_in_fabric=False,
     )
 
     # robot

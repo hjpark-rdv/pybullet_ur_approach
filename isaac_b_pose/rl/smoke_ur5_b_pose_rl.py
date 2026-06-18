@@ -13,6 +13,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--num-envs", type=int, default=32)
 parser.add_argument("--steps", type=int, default=240)
+parser.add_argument("--seed", type=int, default=11)
 parser.add_argument("--policy", choices=("oracle", "random", "zero", "ppo"), default="oracle")
 parser.add_argument("--target-tomato-index", type=int, default=-1)
 parser.add_argument("--stem-spin-deg", type=float, default=None)
@@ -47,6 +48,7 @@ def main() -> int:
     cfg = UR5TomatoBPoseEnvCfg()
     cfg.scene.num_envs = int(args_cli.num_envs)
     cfg.sim.device = args_cli.device
+    cfg.seed = int(args_cli.seed)
     cfg.control_mode = str(args_cli.control_mode)
     cfg.action_space = 8 if cfg.control_mode == "joint_delta" else 6
     if args_cli.pregrasp_distance is not None:
