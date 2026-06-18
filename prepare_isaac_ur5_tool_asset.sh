@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+URDF_OUT="${ISAAC_RVIZ_ROBOT_URDF:-/tmp/pybullet_ur_approach_rviz_ur5_tool_rl.urdf}"
+USD_OUT="${ISAAC_UR5_TOOL_USD:-/root/pybullet_ur_approach/isaac_b_pose/assets/rviz_ur5_tool/rviz_ur5_tool.usd}"
+ISAACLAB_ROOT="${ISAACLAB_ROOT:-/root/works/IsaacLab}"
+
+mkdir -p "$(dirname "${USD_OUT}")"
+
+/usr/bin/python3.10 isaac_b_pose/export_rviz_robot_urdf.py --output "${URDF_OUT}" >/dev/null
+
+cd "${ISAACLAB_ROOT}"
+TERM=xterm ./isaaclab.sh -p scripts/tools/convert_urdf.py \
+  "${URDF_OUT}" \
+  "${USD_OUT}" \
+  --fix-base \
+  --joint-stiffness 600 \
+  --joint-damping 40 \
+  --headless
+
+echo "[prepare_isaac_ur5_tool_asset] urdf=${URDF_OUT}"
+echo "[prepare_isaac_ur5_tool_asset] usd=${USD_OUT}"

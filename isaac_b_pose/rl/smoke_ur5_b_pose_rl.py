@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Smoke-test the Isaac Lab UR5 tomato B-pose RL environment."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from isaaclab.app import AppLauncher
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--num-envs", type=int, default=32)
+parser.add_argument("--steps", type=int, default=240)
+parser.add_argument("--policy", choices=("oracle", "random", "zero", "ppo"), default="oracle")
+parser.add_argument("--target-tomato-index", type=int, default=-1)
+parser.add_argument("--stem-spin-deg", type=float, default=None)
+parser.add_argument("--control-mode", choices=("task_space_ik", "joint_delta"), default="task_space_ik")
+parser.add_argument("--pregrasp-distance", type=float, default=None)
+parser.add_argument("--approach-sign", type=float, default=None)
+parser.add_argument("--gripper-x-sign", type=float, default=None)
+parser.add_argument("--disable-auto-pose-candidate", action="store_true")
+parser.add_argument("--robot-usd-path", type=Path, default=None)
+parser.add_argument("--checkpoint", type=Path, default=None)
+parser.add_argument("--ik-method", choices=("dls", "pinv", "svd", "trans"), default=None)
+parser.add_argument("--oracle-rot-sign", type=float, default=1.0)
+parser.add_argument("--success-rot-deg", type=float, default=None)
+parser.add_argument("--print-final-state", action="store_true")
+AppLauncher.add_app_launcher_args(parser)
+args_cli = parser.parse_args()
+
+app_launcher = AppLauncher(args_cli)
+simulation_app = app_launcher.app
+
+import torch  # noqa: E402
+from stable_baselines3 import PPO  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "isaac_b_pose" / "rl") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "isaac_b_pose" / "rl"))
+
+from ur5_b_pose_env import UR5TomatoBPoseEnv, UR5TomatoBPoseEnvCfg  # noqa: E402
+
+
+def main() -> int:
+    cfg = UR5TomatoBPoseEnvCfg()
+    cfg.scene.num_envs = int(args_cli.num_envs)
+    cfg.sim.device = args_cli.device
+    cfg.control_mode = str(args_cli.control_mode)
+    cfg.action_space = 8 if cfg.control_mode == "joint_delta" else 6
+    if args_cli.pregrasp_distance is not None:
+        cfg.pregrasp_distance = float(args_cli.pregrasp_distance)
+    if args_cli.approach_sign is not None:
+        cfg.approach_sign = 1.0 if float(args_cli.approach_sign) >= 0.0 else -1.0
+    if args_cli.gripper_x_sign is not None:
+        cfg.gripper_x_sign = 1.0 if float(args_cli.gripper_x_sign) >= 0.0 else -1.0
+    if args_cli.disable_auto_pose_candidate:
+        cfg.auto_select_pose_candidate = False
+    if args_cli.ik_method is not None:
+        cfg.ik_controller.ik_method = args_cli.ik_method
+    cfg.target_tomato_index = int(args_cli.target_tomato_index)
+    if args_cli.success_rot_deg is not None:
+        cfg.success_rot_tol_rad = float(args_cli.success_rot_deg) * torch.pi / 180.0
+    if args_cli.stem_spin_deg is None:
+        cfg.random_stem_spin = True
+    else:
+        cfg.random_stem_spin = False
+        cfg.stem_spin_min_deg = float(args_cli.stem_spin_deg)
+        cfg.stem_spin_max_deg = float(args_cli.stem_spin_deg)
+    if args_cli.robot_usd_path is not None:
+        cfg.robot_usd_path = str(args_cli.robot_usd_path.expanduser().resolve())
+
+    env = UR5TomatoBPoseEnv(cfg)
+    obs, _ = env.reset()
+    model = None
+    if args_cli.policy == "ppo":
+        if args_cli.checkpoint is None:
+            raise ValueError("--checkpoint is required when --policy ppo")
+        model = PPO.load(str(args_cli.checkpoint.expanduser().resolve()), device="cuda")
+
+    best_success = 0.0
+    best_dist = float("inf")
+    best_rot = float("inf")
+    best_combined_score = float("inf")
+    best_combined_dist = float("inf")
+    best_combined_rot = float("inf")
+    success_events = 0.0
+    timeout_events = 0.0
+    success_seen = torch.zeros((env.num_envs,), dtype=torch.bool, device=env.device)
+    for step in range(int(args_cli.steps)):
+        if args_cli.policy == "oracle":
+            env._refresh_ee_pose()
+            actions = torch.zeros((env.num_envs, env.cfg.action_space), device=env.device)
+            if env.cfg.control_mode == "joint_delta":
+                actions[:, : len(env._ik_joint_ids)] = torch.clamp(
+                    (env.target_joint_pos - env._joint_targets) / env.cfg.joint_action_scale,
+                    -1.0,
+                    1.0,
+                )
+            else:
+                actions[:, :3] = torch.clamp(env.pos_error / env.cfg.position_action_scale, -1.0, 1.0)
+                actions[:, 3:6] = torch.clamp(
+                    float(args_cli.oracle_rot_sign) * env.rot_error_axis_angle / env.cfg.rotation_action_scale,
+                    -1.0,
+                    1.0,
+                )
+        elif args_cli.policy == "random":
+            actions = torch.rand((env.num_envs, env.cfg.action_space), device=env.device) * 2.0 - 1.0
+        elif args_cli.policy == "ppo":
+            action_np, _ = model.predict(obs["policy"].detach().cpu().numpy(), deterministic=True)
+            actions = torch.as_tensor(action_np, dtype=torch.float32, device=env.device)
+        else:
+            actions = torch.zeros((env.num_envs, env.cfg.action_space), device=env.device)
+
+        obs, _rew, terminated, truncated, _info = env.step(actions)
+        del _rew
+        success_seen |= terminated
+        success_events += float(terminated.float().sum().item())
+        timeout_events += float(truncated.float().sum().item())
+        env._refresh_ee_pose()
+        pose_success = (
+            (env.distance <= env.cfg.success_pos_tol)
+            & (env.rot_error <= env.cfg.success_rot_tol_rad)
+        ).float().mean().item()
+        success = max(float(terminated.float().mean().item()), pose_success)
+        mean_dist = env.distance.mean().item()
+        mean_rot = env.rot_error.mean().item()
+        combined_score = (env.distance / env.cfg.success_pos_tol + env.rot_error / env.cfg.success_rot_tol_rad).mean().item()
+        best_success = max(best_success, success)
+        best_dist = min(best_dist, mean_dist)
+        best_rot = min(best_rot, mean_rot)
+        if combined_score < best_combined_score:
+            best_combined_score = combined_score
+            best_combined_dist = mean_dist
+            best_combined_rot = mean_rot
+        if step % 20 == 0 or step == int(args_cli.steps) - 1:
+            print(
+                f"[smoke] step={step:04d} success={success:.3f} "
+                f"mean_dist={mean_dist:.4f}m mean_rot={mean_rot:.4f}rad "
+                f"combined={combined_score:.3f} "
+                f"terminated={terminated.float().mean().item():.3f} "
+                f"truncated={truncated.float().mean().item():.3f} "
+                f"done={(terminated | truncated).float().mean().item():.3f}",
+                flush=True,
+            )
+
+    print(
+        f"[smoke] summary policy={args_cli.policy} "
+        f"best_success={best_success:.3f} best_mean_dist={best_dist:.4f}m "
+        f"best_mean_rot={best_rot:.4f}rad "
+        f"rollout_success_coverage={success_seen.float().mean().item():.3f} "
+        f"episode_success_rate={success_events / max(success_events + timeout_events, 1.0):.3f} "
+        f"success_events={success_events:.0f} timeout_events={timeout_events:.0f} "
+        f"best_combined={best_combined_score:.3f} "
+        f"best_combined_dist={best_combined_dist:.4f}m "
+        f"best_combined_rot={best_combined_rot:.4f}rad",
+        flush=True,
+    )
+    if args_cli.print_final_state:
+        env._refresh_ee_pose()
+        joint_pos = env._robot.data.joint_pos[0, env._ik_joint_ids].detach().cpu().numpy()
+        joint_lower = env._joint_lower.detach().cpu().numpy()
+        joint_upper = env._joint_upper.detach().cpu().numpy()
+        ee_pos = env.ee_pos_b[0].detach().cpu().numpy()
+        ee_quat = env.ee_quat_b[0].detach().cpu().numpy()
+        target_pos = env.target_pos_b[0].detach().cpu().numpy()
+        target_quat = env.target_quat_b[0].detach().cpu().numpy()
+        print("[smoke] final env0 joints:", flush=True)
+        for name, value, lower, upper in zip(env.cfg.ik_joint_names_expr, joint_pos, joint_lower, joint_upper, strict=True):
+            print(
+                f"  {name}: {value:+.4f} rad ({value * 180.0 / torch.pi:+.1f} deg), "
+                f"limits=[{lower:+.3f}, {upper:+.3f}]",
+                flush=True,
+            )
+        print(
+            f"[smoke] final env0 ee_pos={ee_pos.tolist()} target_pos={target_pos.tolist()} "
+            f"dist={env.distance[0].item():.5f}m",
+            flush=True,
+        )
+        print(
+            f"[smoke] final env0 ee_quat_wxyz={ee_quat.tolist()} "
+            f"target_quat_wxyz={target_quat.tolist()} rot={env.rot_error[0].item():.5f}rad",
+            flush=True,
+        )
+    env.close()
+    return 0 if best_success > 0.0 or args_cli.policy != "oracle" else 2
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    finally:
+        simulation_app.close()
