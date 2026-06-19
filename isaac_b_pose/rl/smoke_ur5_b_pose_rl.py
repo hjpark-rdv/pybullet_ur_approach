@@ -161,6 +161,105 @@ def _apply_target_command(env: UR5TomatoBPoseEnv, command: dict[str, object]) ->
     return int(command.get("steps", args_cli.steps))
 
 
+def _trajectory_from_command(command: dict[str, object]) -> dict[str, object] | None:
+    trajectory = command.get("trajectory")
+    if isinstance(trajectory, dict):
+        return trajectory
+    candidate = command.get("candidate")
+    if isinstance(candidate, dict) and isinstance(candidate.get("trajectory"), dict):
+        return candidate["trajectory"]
+    return None
+
+
+def _run_joint_trajectory_replay(
+    env: UR5TomatoBPoseEnv,
+    command: dict[str, object],
+    *,
+    label: str,
+) -> dict[str, torch.Tensor]:
+    trajectory = _trajectory_from_command(command)
+    if trajectory is None:
+        raise ValueError("Replay command must contain trajectory or candidate.trajectory.")
+    joint_names = trajectory.get("joint_names")
+    points = trajectory.get("points")
+    if not isinstance(joint_names, list) or not isinstance(points, list) or not points:
+        raise ValueError("Replay trajectory must contain joint_names and non-empty points.")
+
+    env_joint_names = list(env.cfg.ik_joint_names_expr)
+    joint_index_by_name = {name: index for index, name in enumerate(joint_names)}
+    missing = [name for name in env_joint_names if name not in joint_index_by_name]
+    if missing:
+        raise ValueError(f"Replay trajectory is missing joint(s): {missing}")
+
+    obs, _ = env.reset()
+    env._refresh_ee_pose()
+    action_scale = float(env.cfg.joint_action_scale)
+    max_substeps = max(1, int(command.get("max_substeps_per_point", 12)))
+    replay_speed = max(1.0e-6, float(command.get("replay_speed", 1.0)))
+    hold_seconds = max(0.0, float(command.get("hold_seconds", 0.0)))
+    loop_count = max(1, int(command.get("loop_count", 1)))
+    verbose_every = max(1, int(command.get("verbose_every", 10)))
+
+    ordered_targets: list[torch.Tensor] = []
+    ordered_times: list[float] = []
+    for point in points:
+        if not isinstance(point, dict):
+            continue
+        q = point.get("q", point.get("positions"))
+        if not isinstance(q, list):
+            continue
+        if len(q) < len(joint_names):
+            continue
+        ordered = [float(q[joint_index_by_name[name]]) for name in env_joint_names]
+        ordered_targets.append(torch.tensor(ordered, dtype=torch.float32, device=env.device))
+        ordered_times.append(float(point.get("t", 0.0)))
+    if not ordered_targets:
+        raise ValueError("Replay trajectory had no usable joint points.")
+
+    print(
+        f"[smoke] {label} replay start points={len(ordered_targets)} loops={loop_count} "
+        f"speed={replay_speed:.3f} joints={env_joint_names}",
+        flush=True,
+    )
+    total_steps = 0
+    for loop_index in range(loop_count):
+        previous_t = ordered_times[0]
+        for point_index, (target, point_t) in enumerate(zip(ordered_targets, ordered_times, strict=True)):
+            if point_index == 0:
+                desired_substeps = 1
+            else:
+                dt = max(0.0, (point_t - previous_t) / replay_speed)
+                desired_substeps = max(1, min(max_substeps, int(round(dt / max(env.dt, 1.0e-6)))))
+            previous_t = point_t
+            for _ in range(desired_substeps):
+                delta = target.unsqueeze(0) - env._joint_targets
+                actions = torch.clamp(delta / action_scale, -1.0, 1.0)
+                obs, _rew, _terminated, _truncated, _info = env.step(actions)
+                total_steps += 1
+            if point_index % verbose_every == 0 or point_index == len(ordered_targets) - 1:
+                err = torch.max(torch.abs(target.unsqueeze(0) - env._joint_targets)).item()
+                print(
+                    f"[smoke] {label} replay loop={loop_index + 1}/{loop_count} "
+                    f"point={point_index + 1}/{len(ordered_targets)} max_target_err={err:.4f}rad",
+                    flush=True,
+                )
+
+    if hold_seconds > 0.0:
+        hold_steps = max(1, int(round(hold_seconds / max(env.dt, 1.0e-6))))
+        zero_actions = torch.zeros((env.num_envs, env.cfg.action_space), dtype=torch.float32, device=env.device)
+        for _ in range(hold_steps):
+            obs, _rew, _terminated, _truncated, _info = env.step(zero_actions)
+            total_steps += 1
+
+    env._refresh_ee_pose()
+    print(
+        f"[smoke] {label} replay done total_steps={total_steps} "
+        f"ee_pos={env.ee_pos_b[0].detach().cpu().numpy().tolist()}",
+        flush=True,
+    )
+    return obs
+
+
 def _policy_actions(env: UR5TomatoBPoseEnv, obs: dict[str, torch.Tensor], model) -> torch.Tensor:
     if args_cli.policy == "oracle":
         env._refresh_ee_pose()
@@ -407,11 +506,15 @@ def main() -> int:
             if bool(args_cli.clear_target_command_file) and command_path.exists():
                 command_path.unlink()
             steps = _apply_target_command(env, command)
-            obs, _ = env.reset()
             run_count += 1
             print(f"[smoke] interactive run {run_count} command={command}", flush=True)
-            obs, run_success = _run_rollout(env, obs, model, steps=steps, label=f"run{run_count}")
-            best_success = max(best_success, run_success)
+            mode = str(command.get("mode", "target")).strip().lower()
+            if mode in {"replay", "replay_trajectory", "trajectory"} or _trajectory_from_command(command) is not None:
+                obs = _run_joint_trajectory_replay(env, command, label=f"run{run_count}")
+            else:
+                obs, _ = env.reset()
+                obs, run_success = _run_rollout(env, obs, model, steps=steps, label=f"run{run_count}")
+                best_success = max(best_success, run_success)
         env.close()
         return 0 if best_success > 0.0 or args_cli.policy != "oracle" else 2
 
