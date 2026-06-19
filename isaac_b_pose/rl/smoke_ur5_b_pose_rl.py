@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from isaaclab.app import AppLauncher
@@ -33,6 +34,9 @@ parser.add_argument("--hold-seconds-on-success", type=float, default=0.0)
 parser.add_argument("--no-reset-on-success", action="store_true")
 parser.add_argument("--no-reset-on-collision", action="store_true")
 parser.add_argument("--stay-open", action="store_true", help="Keep the Isaac GUI open after the smoke run finishes.")
+parser.add_argument("--wait-for-start-file", type=Path, default=None)
+parser.add_argument("--clear-start-file", action="store_true")
+parser.add_argument("--start-poll-sec", type=float, default=0.1)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
@@ -89,6 +93,22 @@ def main() -> int:
         if args_cli.checkpoint is None:
             raise ValueError("--checkpoint is required when --policy ppo")
         model = PPO.load(str(args_cli.checkpoint.expanduser().resolve()), device="cuda")
+
+    if args_cli.wait_for_start_file is not None:
+        start_file = args_cli.wait_for_start_file.expanduser().resolve()
+        if bool(args_cli.clear_start_file) and start_file.exists():
+            start_file.unlink()
+        print(f"[smoke] ready; waiting for start file: {start_file}", flush=True)
+        while simulation_app.is_running() and not start_file.exists():
+            simulation_app.update()
+            time.sleep(max(0.01, float(args_cli.start_poll_sec)))
+        if not simulation_app.is_running():
+            env.close()
+            print("[smoke] Isaac app closed before start file was received.", flush=True)
+            return 130
+        print(f"[smoke] start file received: {start_file}", flush=True)
+        if bool(args_cli.clear_start_file) and start_file.exists():
+            start_file.unlink()
 
     best_success = 0.0
     best_dist = float("inf")
