@@ -40,6 +40,11 @@ parser.add_argument("--start-poll-sec", type=float, default=0.1)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
+if args_cli.wait_for_start_file is not None and bool(args_cli.clear_start_file):
+    initial_start_file = args_cli.wait_for_start_file.expanduser().resolve()
+    if initial_start_file.exists():
+        initial_start_file.unlink()
+
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
@@ -96,8 +101,6 @@ def main() -> int:
 
     if args_cli.wait_for_start_file is not None:
         start_file = args_cli.wait_for_start_file.expanduser().resolve()
-        if bool(args_cli.clear_start_file) and start_file.exists():
-            start_file.unlink()
         print(f"[smoke] ready; waiting for start file: {start_file}", flush=True)
         while simulation_app.is_running() and not start_file.exists():
             simulation_app.update()
