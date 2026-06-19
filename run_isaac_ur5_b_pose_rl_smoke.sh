@@ -6,6 +6,35 @@ cd "$(dirname "$0")"
 ISAACLAB_ROOT="${ISAACLAB_ROOT:-/root/works/IsaacLab}"
 USD_PATH="${ISAAC_UR5_TOOL_USD:-/root/pybullet_ur_approach/isaac_b_pose/assets/rviz_ur5_tool/rviz_ur5_tool.usd}"
 
+HEADLESS=0
+for arg in "$@"; do
+  if [[ "${arg}" == "--headless" ]]; then
+    HEADLESS=1
+    break
+  fi
+done
+
+if [[ "${HEADLESS}" == "0" ]]; then
+  if [[ -z "${DISPLAY:-}" ]]; then
+    cat >&2 <<'WARN'
+[run_isaac_ur5_b_pose_rl_smoke] WARNING: DISPLAY is empty.
+  Isaac GUI needs a GPU-capable X/GL/Vulkan display. Use --headless for compute-only runs.
+WARN
+  elif command -v glxinfo >/dev/null 2>&1 && ! DISPLAY="${DISPLAY}" glxinfo -B >/tmp/isaac_glx_preflight.log 2>&1; then
+    cat >&2 <<WARN
+[run_isaac_ur5_b_pose_rl_smoke] WARNING: DISPLAY=${DISPLAY} is not GLX/GPU usable.
+  Isaac GUI may print errors such as:
+    CUDA libs are present, but no suitable CUDA GPU was found
+    Cannot setup ExternalDragDrop without a default window
+  glxinfo failure:
+$(sed -n '1,8p' /tmp/isaac_glx_preflight.log)
+
+  Headless RL still works. For GUI, run from a GPU-backed desktop/VirtualGL/TurboVNC/NICE DCV session,
+  or fix the X server/GLX forwarding before launching Isaac.
+WARN
+  fi
+fi
+
 if [[ ! -f "${USD_PATH}" ]]; then
   ./prepare_isaac_ur5_tool_asset.sh
 fi
