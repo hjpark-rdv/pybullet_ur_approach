@@ -15,12 +15,13 @@ for arg in "$@"; do
 done
 
 if [[ "${HEADLESS}" == "0" ]]; then
+  export ISAAC_PYBULLET_IK_SUBPROCESS="${ISAAC_PYBULLET_IK_SUBPROCESS:-1}"
   if [[ -z "${DISPLAY:-}" ]]; then
     cat >&2 <<'WARN'
 [run_isaac_ur5_b_pose_rl_smoke] WARNING: DISPLAY is empty.
   Isaac GUI needs a GPU-capable X/GL/Vulkan display. Use --headless for compute-only runs.
 WARN
-  elif command -v glxinfo >/dev/null 2>&1 && ! DISPLAY="${DISPLAY}" glxinfo -B >/tmp/isaac_glx_preflight.log 2>&1; then
+  elif command -v glxinfo >/dev/null 2>&1 && ! timeout 5s env DISPLAY="${DISPLAY}" glxinfo -B >/tmp/isaac_glx_preflight.log 2>&1; then
     cat >&2 <<WARN
 [run_isaac_ur5_b_pose_rl_smoke] WARNING: DISPLAY=${DISPLAY} is not GLX/GPU usable.
   Isaac GUI may print errors such as:
@@ -29,6 +30,7 @@ WARN
   glxinfo failure:
 $(sed -n '1,8p' /tmp/isaac_glx_preflight.log)
 
+  The GLX preflight is capped at 5s so it cannot block Isaac startup.
   Headless RL still works. For GUI, run from a GPU-backed desktop/VirtualGL/TurboVNC/NICE DCV session,
   or fix the X server/GLX forwarding before launching Isaac.
 WARN

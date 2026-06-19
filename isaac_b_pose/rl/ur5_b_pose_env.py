@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import math
+import json
+import os
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -50,18 +53,26 @@ class PyBulletGraspIkSolver:
     """Small URDF IK helper used to provide joint-space targets for RL rewards."""
 
     def __init__(self, urdf_path: Path | None = None) -> None:
-        import pybullet as p
-
         if urdf_path is None:
             urdf_path = Path("/tmp/pybullet_ur_approach_rviz_ur5_tool_rl.urdf")
         urdf_path = Path(urdf_path)
         if not urdf_path.exists():
             export_urdf(urdf_path, REPO_ROOT)
 
+        self.urdf_path = urdf_path
+        self.joint_names = tuple(HOME_JOINT_POS.keys())
+        self._use_subprocess = os.environ.get("ISAAC_PYBULLET_IK_SUBPROCESS", "0") == "1"
+        self._helper_path = THIS_DIR / "pybullet_grasp_ik_helper.py"
+        if self._use_subprocess:
+            if not self._helper_path.exists():
+                raise FileNotFoundError(f"PyBullet IK helper does not exist: {self._helper_path}")
+            return
+
+        import pybullet as p
+
         self.p = p
         self.client_id = p.connect(p.DIRECT)
         self.robot_id = p.loadURDF(str(urdf_path), useFixedBase=True, physicsClientId=self.client_id)
-        self.joint_names = tuple(HOME_JOINT_POS.keys())
         self.name_to_jid: dict[str, int] = {}
         self.link_to_jid: dict[str, int] = {}
         self.movable: list[tuple[int, str]] = []
@@ -88,6 +99,35 @@ class PyBulletGraspIkSolver:
             self.rest_poses.append(float(HOME_JOINT_POS.get(name, 0.0)))
 
     def solve(self, target_pos: np.ndarray, target_quat_wxyz: np.ndarray) -> np.ndarray:
+        if self._use_subprocess:
+            request = {
+                "urdf_path": str(self.urdf_path),
+                "target_pos": [float(v) for v in target_pos],
+                "target_quat_wxyz": [float(v) for v in target_quat_wxyz],
+            }
+            completed = subprocess.run(
+                [sys.executable, str(self._helper_path)],
+                input=json.dumps(request),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            payload_line = None
+            for line in reversed(completed.stdout.splitlines()):
+                json_start = line.find("{")
+                if json_start >= 0:
+                    payload_line = line[json_start:].strip()
+                    break
+            if payload_line is None:
+                raise RuntimeError(
+                    "PyBullet IK helper did not return JSON. "
+                    f"stdout={completed.stdout!r} stderr={completed.stderr!r}"
+                )
+            payload = json.loads(payload_line)
+            if not payload.get("ok", False):
+                raise RuntimeError(f"PyBullet IK helper failed: {payload}")
+            return np.array([payload["joints"][name] for name in self.joint_names], dtype=np.float32)
+
         p = self.p
         for name, value in HOME_JOINT_POS.items():
             p.resetJointState(

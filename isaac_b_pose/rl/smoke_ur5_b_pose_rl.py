@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import sys
 import time
 from pathlib import Path
@@ -57,6 +58,59 @@ simulation_app = app_launcher.app
 import torch  # noqa: E402
 from stable_baselines3 import PPO  # noqa: E402
 
+
+def _install_numpy_pickle_compat_aliases() -> None:
+    """Let SB3 checkpoints pickled with NumPy 2 load inside Isaac's NumPy 1 path."""
+    try:
+        importlib.import_module("numpy._core")
+        return
+    except ModuleNotFoundError:
+        pass
+
+    try:
+        importlib.import_module("numpy")
+        numpy_core = importlib.import_module("numpy.core")
+    except Exception as exc:  # pragma: no cover - diagnostic path
+        print(f"[smoke] WARNING: could not install NumPy pickle aliases: {exc}", flush=True)
+        return
+
+    sys.modules.setdefault("numpy._core", numpy_core)
+    for name in ("multiarray", "numeric", "umath", "fromnumeric", "shape_base"):
+        try:
+            sys.modules.setdefault(f"numpy._core.{name}", importlib.import_module(f"numpy.core.{name}"))
+        except Exception:
+            pass
+
+
+def _ppo_load_custom_objects() -> dict:
+    """Avoid unpickling Gymnasium Box RNG state across Isaac/NumPy versions."""
+    import numpy as np
+    from gymnasium import spaces
+
+    return {
+        "observation_space": spaces.Box(-np.inf, np.inf, shape=(44,), dtype=np.float32),
+        "action_space": spaces.Box(-100.0, 100.0, shape=(8,), dtype=np.float32),
+    }
+
+
+preloaded_ppo_model = None
+if args_cli.policy == "ppo":
+    if args_cli.checkpoint is None:
+        raise ValueError("--checkpoint is required when --policy ppo")
+    checkpoint_path = args_cli.checkpoint.expanduser().resolve()
+    print(
+        f"[smoke] loading PPO checkpoint before env creation: {checkpoint_path} "
+        f"device={args_cli.policy_device}",
+        flush=True,
+    )
+    _install_numpy_pickle_compat_aliases()
+    preloaded_ppo_model = PPO.load(
+        str(checkpoint_path),
+        device=str(args_cli.policy_device),
+        custom_objects=_ppo_load_custom_objects(),
+    )
+    print("[smoke] PPO checkpoint loaded before env creation.", flush=True)
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "isaac_b_pose" / "rl") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "isaac_b_pose" / "rl"))
@@ -101,12 +155,8 @@ def main() -> int:
     obs, _ = env.reset()
     model = None
     if args_cli.policy == "ppo":
-        if args_cli.checkpoint is None:
-            raise ValueError("--checkpoint is required when --policy ppo")
-        checkpoint_path = args_cli.checkpoint.expanduser().resolve()
-        print(f"[smoke] loading PPO checkpoint: {checkpoint_path} device={args_cli.policy_device}", flush=True)
-        model = PPO.load(str(checkpoint_path), device=str(args_cli.policy_device))
-        print("[smoke] PPO checkpoint loaded.", flush=True)
+        model = preloaded_ppo_model
+        print("[smoke] PPO checkpoint ready.", flush=True)
 
     if args_cli.wait_for_start_file is not None:
         start_file = args_cli.wait_for_start_file.expanduser().resolve()
