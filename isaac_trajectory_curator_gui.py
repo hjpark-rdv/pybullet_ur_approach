@@ -26,6 +26,14 @@ from typing import Any
 REPO_DIR = Path(__file__).resolve().parent
 DEFAULT_COMMAND_FILE = Path("/tmp/isaac_ur5_b_pose_target.json")
 DEFAULT_LABEL_PATH = REPO_DIR / "trajectory_dataset" / "isaac_curation_labels.jsonl"
+DEFAULT_SELECTOR_MODEL_PATH = (
+    REPO_DIR
+    / "trajectory_dataset"
+    / "curated_selector_runs"
+    / "20260619_160959"
+    / "normalized_mlp_selector"
+    / "mlp_selector_model.pt"
+)
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -113,10 +121,10 @@ def _candidate_metrics(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _selected_object_id(record: dict[str, Any]) -> str:
-    value = _nested_get(record, "context", "selected_object_id")
+    value = _nested_get(record, "context", "perception_observation", "selected_tomato", "object_id")
     if value:
         return str(value)
-    value = _nested_get(record, "context", "perception_observation", "selected_tomato", "object_id")
+    value = _nested_get(record, "context", "selected_object_id")
     return str(value) if value else "?"
 
 
@@ -127,6 +135,8 @@ class IsaacTrajectoryCuratorGui:
         self.candidate_path = Path(args.candidate_jsonl).expanduser() if args.candidate_jsonl else _latest_capture_label_file()
         self.records: list[dict[str, Any]] = []
         self.labels_by_key: dict[str, dict[str, Any]] = {}
+        self.selector_scores_by_key: dict[str, float] = {}
+        self.selector_model_path = Path(args.selector_model).expanduser() if args.selector_model else DEFAULT_SELECTOR_MODEL_PATH
         self.isaac_process: subprocess.Popen[str] | None = None
 
         self.root = tk.Tk()
@@ -137,6 +147,16 @@ class IsaacTrajectoryCuratorGui:
         self.path_var = tk.StringVar(value=str(self.candidate_path or ""))
         self.command_var = tk.StringVar(value=str(self.command_file))
         self.label_path_var = tk.StringVar(value=str(self.label_path))
+        self.selector_model_var = tk.StringVar(value=str(self.selector_model_path))
+        self.selector_threshold_var = tk.StringVar(value=f"{args.selector_threshold:.2f}")
+        self.selector_top_k_var = tk.StringVar(value=str(args.selector_top_k))
+        self.selector_uncertain_min_var = tk.StringVar(value=f"{args.selector_uncertain_min:.2f}")
+        self.selector_uncertain_max_var = tk.StringVar(value=f"{args.selector_uncertain_max:.2f}")
+        self.selector_filter_var = tk.BooleanVar(value=args.selector_filter)
+        self.selector_sort_var = tk.BooleanVar(value=args.selector_sort)
+        self.selector_per_object_top_k_var = tk.BooleanVar(value=args.selector_per_object_top_k)
+        self.selector_uncertain_only_var = tk.BooleanVar(value=args.selector_uncertain_only)
+        self.selector_unreviewed_only_var = tk.BooleanVar(value=args.selector_unreviewed_only)
         self.loop_var = tk.StringVar(value="1")
         self.hold_var = tk.StringVar(value="1.0")
         self.speed_var = tk.StringVar(value="1.0")
@@ -149,6 +169,11 @@ class IsaacTrajectoryCuratorGui:
         self._load_labels()
         if self.candidate_path:
             self._load_candidates(self.candidate_path)
+        if args.selector_autoload and self.selector_model_path.exists() and self.records:
+            try:
+                self._score_candidates_with_selector()
+            except Exception as exc:
+                self._set_status(f"Selector autoload failed: {exc}")
 
     def _build_ui(self) -> None:
         root = self.root
@@ -170,6 +195,37 @@ class IsaacTrajectoryCuratorGui:
         ttk.Label(path_frame, text="Command").grid(row=2, column=0, sticky=tk.W)
         ttk.Entry(path_frame, textvariable=self.command_var).grid(row=2, column=1, sticky=tk.EW, padx=4)
         path_frame.columnconfigure(1, weight=1)
+
+        selector_frame = ttk.LabelFrame(top, text="MLP trajectory selector", padding=6)
+        selector_frame.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(selector_frame, text="Model").grid(row=0, column=0, sticky=tk.W)
+        ttk.Entry(selector_frame, textvariable=self.selector_model_var).grid(row=0, column=1, sticky=tk.EW, padx=4)
+        ttk.Button(selector_frame, text="Browse", command=self._browse_selector_model).grid(row=0, column=2, padx=2)
+        ttk.Button(selector_frame, text="Load / Score", command=self._ui_score_candidates_with_selector).grid(row=0, column=3, padx=2)
+        ttk.Checkbutton(selector_frame, text="sort by prob", variable=self.selector_sort_var, command=self._populate_tree).grid(
+            row=1, column=0, sticky=tk.W, pady=(4, 0)
+        )
+        ttk.Checkbutton(selector_frame, text="show prob >=", variable=self.selector_filter_var, command=self._populate_tree).grid(
+            row=1, column=1, sticky=tk.W, pady=(4, 0)
+        )
+        ttk.Entry(selector_frame, width=6, textvariable=self.selector_threshold_var).grid(row=1, column=1, sticky=tk.W, padx=(118, 4), pady=(4, 0))
+        ttk.Checkbutton(selector_frame, text="per-object top", variable=self.selector_per_object_top_k_var, command=self._populate_tree).grid(
+            row=1, column=2, sticky=tk.W, padx=2, pady=(4, 0)
+        )
+        ttk.Entry(selector_frame, width=4, textvariable=self.selector_top_k_var).grid(row=1, column=2, sticky=tk.W, padx=(112, 2), pady=(4, 0))
+        ttk.Checkbutton(selector_frame, text="unreviewed only", variable=self.selector_unreviewed_only_var, command=self._populate_tree).grid(
+            row=1, column=3, sticky=tk.W, padx=2, pady=(4, 0)
+        )
+        ttk.Checkbutton(selector_frame, text="uncertain", variable=self.selector_uncertain_only_var, command=self._populate_tree).grid(
+            row=2, column=0, sticky=tk.W, pady=(4, 0)
+        )
+        ttk.Label(selector_frame, text="min").grid(row=2, column=1, sticky=tk.W, pady=(4, 0))
+        ttk.Entry(selector_frame, width=6, textvariable=self.selector_uncertain_min_var).grid(row=2, column=1, sticky=tk.W, padx=(28, 4), pady=(4, 0))
+        ttk.Label(selector_frame, text="max").grid(row=2, column=1, sticky=tk.W, padx=(90, 4), pady=(4, 0))
+        ttk.Entry(selector_frame, width=6, textvariable=self.selector_uncertain_max_var).grid(row=2, column=1, sticky=tk.W, padx=(122, 4), pady=(4, 0))
+        ttk.Button(selector_frame, text="Apply View", command=self._populate_tree).grid(row=2, column=2, sticky=tk.W, padx=2, pady=(4, 0))
+        ttk.Button(selector_frame, text="Clear Scores", command=self._clear_selector_scores).grid(row=2, column=3, sticky=tk.W, padx=2, pady=(4, 0))
+        selector_frame.columnconfigure(1, weight=1)
 
         control_frame = ttk.LabelFrame(top, text="Isaac replay / label", padding=6)
         control_frame.pack(fill=tk.X, pady=(8, 0))
@@ -198,11 +254,12 @@ class IsaacTrajectoryCuratorGui:
         middle.add(left, weight=4)
         middle.add(right, weight=2)
 
-        columns = ("label", "object", "score", "duration", "joint_path", "points", "spin", "id")
+        columns = ("label", "object", "prob", "score", "duration", "joint_path", "points", "spin", "id")
         self.tree = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
         for column, title, width in (
             ("label", "Label", 72),
             ("object", "Object", 126),
+            ("prob", "GoodProb", 76),
             ("score", "Score", 78),
             ("duration", "Duration", 82),
             ("joint_path", "JointPath", 86),
@@ -234,16 +291,48 @@ class IsaacTrajectoryCuratorGui:
     def _load_candidates(self, path: Path) -> None:
         self.candidate_path = path.expanduser()
         self.records = [record for record in _read_jsonl(self.candidate_path) if _trajectory(record) is not None]
+        self.selector_scores_by_key = {}
         self.path_var.set(str(self.candidate_path))
         self._populate_tree()
         self._set_status(f"Loaded {len(self.records)} replayable candidate(s) from {self.candidate_path}")
 
     def _populate_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
-        for index, record in enumerate(self.records):
+        indices = list(range(len(self.records)))
+        threshold = self._selector_threshold()
+        if self.selector_unreviewed_only_var.get():
+            indices = [
+                index
+                for index in indices
+                if _record_key(self.records[index]) not in self.labels_by_key
+            ]
+        if self.selector_filter_var.get():
+            indices = [
+                index
+                for index in indices
+                if self.selector_scores_by_key.get(_record_key(self.records[index]), -1.0) >= threshold
+            ]
+        if self.selector_uncertain_only_var.get():
+            low, high = self._selector_uncertain_range()
+            indices = [
+                index
+                for index in indices
+                if low <= self.selector_scores_by_key.get(_record_key(self.records[index]), -1.0) <= high
+            ]
+        if self.selector_sort_var.get() and self.selector_scores_by_key:
+            indices.sort(key=lambda index: self.selector_scores_by_key.get(_record_key(self.records[index]), -1.0), reverse=True)
+        if self.selector_per_object_top_k_var.get() and self.selector_scores_by_key:
+            indices = self._limit_indices_per_object(indices, self._selector_top_k())
+        for index in indices:
+            record = self.records[index]
             self.tree.insert("", tk.END, iid=str(index), values=self._row_values(record))
+        if self.records:
+            suffix = ""
+            if self.selector_scores_by_key:
+                suffix = f" | scored={len(self.selector_scores_by_key)} visible={len(indices)}"
+            self._set_status(f"Loaded {len(self.records)} candidate(s){suffix}")
 
-    def _row_values(self, record: dict[str, Any]) -> tuple[str, str, str, str, str, str, str, str]:
+    def _row_values(self, record: dict[str, Any]) -> tuple[str, str, str, str, str, str, str, str, str]:
         key = _record_key(record)
         saved_label = self.labels_by_key.get(key, {}).get("label", record.get("label", ""))
         candidate = _candidate(record)
@@ -253,6 +342,7 @@ class IsaacTrajectoryCuratorGui:
         return (
             str(saved_label or ""),
             _selected_object_id(record),
+            self._selector_probability_text(record),
             _float_text(metrics.get("score", metrics.get("trajectory_score")), 3),
             _float_text(metrics.get("duration", metrics.get("trajectory_duration_sec")), 3, "s"),
             _float_text(metrics.get("joint_path_length", metrics.get("total_path_motion")), 3),
@@ -286,6 +376,15 @@ class IsaacTrajectoryCuratorGui:
         if filename:
             self.path_var.set(filename)
 
+    def _browse_selector_model(self) -> None:
+        filename = filedialog.askopenfilename(
+            title="Open MLP selector model",
+            initialdir=str(self.selector_model_path.parent),
+            filetypes=(("PyTorch model", "*.pt"), ("All files", "*")),
+        )
+        if filename:
+            self.selector_model_var.set(filename)
+
     def _ui_load_candidates(self) -> None:
         try:
             self._load_labels()
@@ -293,6 +392,144 @@ class IsaacTrajectoryCuratorGui:
         except Exception as exc:
             messagebox.showerror("Load failed", str(exc))
             self._set_status(f"Load failed: {exc}")
+
+    def _ui_score_candidates_with_selector(self) -> None:
+        try:
+            self._score_candidates_with_selector()
+        except Exception as exc:
+            messagebox.showerror("Selector failed", str(exc))
+            self._set_status(f"Selector failed: {exc}")
+
+    def _selector_threshold(self) -> float:
+        try:
+            value = float(self.selector_threshold_var.get())
+        except ValueError:
+            value = 0.90
+        return max(0.0, min(1.0, value))
+
+    def _selector_top_k(self) -> int:
+        try:
+            value = int(float(self.selector_top_k_var.get()))
+        except ValueError:
+            value = 3
+        return max(1, min(999, value))
+
+    def _selector_uncertain_range(self) -> tuple[float, float]:
+        try:
+            low = float(self.selector_uncertain_min_var.get())
+        except ValueError:
+            low = 0.40
+        try:
+            high = float(self.selector_uncertain_max_var.get())
+        except ValueError:
+            high = 0.80
+        low = max(0.0, min(1.0, low))
+        high = max(0.0, min(1.0, high))
+        if low > high:
+            low, high = high, low
+        return low, high
+
+    def _limit_indices_per_object(self, indices: list[int], top_k: int) -> list[int]:
+        buckets: dict[str, list[int]] = {}
+        for index in indices:
+            buckets.setdefault(_selected_object_id(self.records[index]), []).append(index)
+        selected: list[int] = []
+        for object_id in sorted(buckets):
+            bucket = buckets[object_id]
+            bucket.sort(key=lambda index: self.selector_scores_by_key.get(_record_key(self.records[index]), -1.0), reverse=True)
+            selected.extend(bucket[:top_k])
+        if self.selector_sort_var.get():
+            selected.sort(key=lambda index: self.selector_scores_by_key.get(_record_key(self.records[index]), -1.0), reverse=True)
+        return selected
+
+    def _selector_probability_text(self, record: dict[str, Any]) -> str:
+        value = self.selector_scores_by_key.get(_record_key(record))
+        if value is None:
+            return ""
+        return f"{value:.3f}"
+
+    def _clear_selector_scores(self) -> None:
+        self.selector_scores_by_key = {}
+        self._populate_tree()
+        self._set_status("Cleared selector scores.")
+
+    def _score_candidates_with_selector(self) -> None:
+        if not self.records:
+            raise RuntimeError("Load candidate JSONL first.")
+        model_path = Path(self.selector_model_var.get()).expanduser()
+        if not model_path.exists():
+            raise FileNotFoundError(model_path)
+        scores = self._predict_selector_probabilities(model_path, self.records)
+        self.selector_scores_by_key = {
+            _record_key(record): score
+            for record, score in zip(self.records, scores)
+        }
+        self.selector_model_path = model_path
+        self._populate_tree()
+        top_score = max(scores) if scores else 0.0
+        self._set_status(
+            f"Scored {len(scores)} candidate(s) with {model_path.name}; top_good_prob={top_score:.3f}"
+        )
+
+    def _predict_selector_probabilities(self, model_path: Path, records: list[dict[str, Any]]) -> list[float]:
+        try:
+            import numpy as np
+            import torch
+            import torch.nn as nn
+        except ImportError as exc:
+            raise RuntimeError("PyTorch/numpy is required to use the MLP selector.") from exc
+
+        src_dir = REPO_DIR / "ros2_ws" / "src" / "tomato_moveit_teach"
+        if str(src_dir) not in sys.path:
+            sys.path.insert(0, str(src_dir))
+        from tomato_moveit_teach.trajectory_dataset import FEATURE_NAMES, extract_features
+
+        try:
+            payload = torch.load(model_path, map_location="cpu", weights_only=False)
+        except TypeError:
+            payload = torch.load(model_path, map_location="cpu")
+        if not isinstance(payload, dict) or "state_dict" not in payload:
+            raise ValueError(f"{model_path} is not a supported MLP selector model.")
+
+        input_dim = int(payload.get("input_dim", len(FEATURE_NAMES)))
+        hidden_dims = tuple(int(value) for value in payload.get("hidden_dims", (64, 32)))
+        dropout = float(payload.get("dropout", 0.0))
+        class SelectorMlp(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                layers: list[nn.Module] = []
+                previous = input_dim
+                for hidden in hidden_dims:
+                    layers.append(nn.Linear(previous, hidden))
+                    layers.append(nn.ReLU())
+                    if dropout > 0.0:
+                        layers.append(nn.Dropout(dropout))
+                    previous = hidden
+                layers.append(nn.Linear(previous, 1))
+                self.net = nn.Sequential(*layers)
+
+            def forward(self, x):
+                return self.net(x).squeeze(-1)
+
+        model = SelectorMlp()
+        model.load_state_dict(payload["state_dict"])
+        model.eval()
+
+        features = []
+        for record in records:
+            vector = extract_features(record)
+            if len(vector) != input_dim:
+                raise ValueError(f"Feature length mismatch: {len(vector)} != {input_dim}")
+            features.append(vector)
+        mean = np.asarray(payload.get("mean"), dtype=np.float32)
+        std = np.asarray(payload.get("std"), dtype=np.float32)
+        if mean.shape != (input_dim,) or std.shape != (input_dim,):
+            raise ValueError("Model mean/std shape does not match input_dim.")
+        std = np.where(std < 1e-6, 1.0, std)
+        x = torch.as_tensor((np.asarray(features, dtype=np.float32) - mean) / std, dtype=torch.float32)
+        with torch.no_grad():
+            probabilities = torch.sigmoid(model(x)).cpu().numpy()
+        return [float(value) for value in probabilities]
 
     def _show_selected_details(self) -> None:
         record = self._selected_record()
@@ -307,6 +544,7 @@ class IsaacTrajectoryCuratorGui:
             "selected_object_id": _selected_object_id(record),
             "candidate_id": record.get("candidate_id"),
             "sample_id": record.get("sample_id"),
+            "selector_good_probability": self.selector_scores_by_key.get(key),
             "metrics": _candidate_metrics(record),
             "planning_pose": _candidate(record).get("planning_pose"),
             "start_state": _candidate(record).get("start_state"),
@@ -355,6 +593,8 @@ class IsaacTrajectoryCuratorGui:
             "sample_id": record.get("sample_id"),
             "candidate_id": record.get("candidate_id"),
             "selected_object_id": _selected_object_id(record),
+            "selector_good_probability": self.selector_scores_by_key.get(key),
+            "selector_model": str(self.selector_model_path) if self.selector_scores_by_key else "",
             "metrics": _candidate_metrics(record),
         }
         self.tree.item(str(index), values=self._row_values(record))
@@ -434,6 +674,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--candidate-jsonl", type=Path, default=None)
     parser.add_argument("--label-jsonl", type=Path, default=DEFAULT_LABEL_PATH)
     parser.add_argument("--command-file", type=Path, default=DEFAULT_COMMAND_FILE)
+    parser.add_argument("--selector-model", type=Path, default=DEFAULT_SELECTOR_MODEL_PATH)
+    parser.add_argument("--selector-threshold", type=float, default=0.90)
+    parser.add_argument("--selector-top-k", type=int, default=3)
+    parser.add_argument("--selector-uncertain-min", type=float, default=0.40)
+    parser.add_argument("--selector-uncertain-max", type=float, default=0.80)
+    parser.add_argument("--selector-filter", action="store_true")
+    parser.add_argument("--selector-per-object-top-k", action="store_true")
+    parser.add_argument("--selector-uncertain-only", action="store_true")
+    parser.add_argument("--selector-unreviewed-only", action="store_true")
+    parser.add_argument("--no-selector-sort", dest="selector_sort", action="store_false")
+    parser.add_argument("--selector-autoload", action="store_true")
+    parser.set_defaults(selector_sort=True)
     return parser.parse_args()
 
 

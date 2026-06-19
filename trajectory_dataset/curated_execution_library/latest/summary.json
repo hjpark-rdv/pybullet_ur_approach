@@ -1,0 +1,35 @@
+{
+  "accepted_labels": [
+    "good"
+  ],
+  "all_trajectories": "trajectory_dataset/curated_execution_library/latest/good_trajectories.jsonl",
+  "count": 8,
+  "created_unix": 1781856792.0565114,
+  "labels": "trajectory_dataset/isaac_curation_labels.jsonl",
+  "missing": [],
+  "missing_count": 0,
+  "objects": {
+    "other_tomato_1": {
+      "count": 3,
+      "top_sample_id": "req_1781017747232_cand_000014_1781017892920",
+      "top_score": 0.9998937845230103
+    },
+    "other_tomato_5": {
+      "count": 2,
+      "top_sample_id": "req_1781021093620_cand_000009_1781021210937",
+      "top_score": 0.9194952249526978
+    },
+    "other_tomato_6": {
+      "count": 3,
+      "top_sample_id": "req_1781018910529_cand_000016_1781019114202",
+      "top_score": 0.9933289289474487
+    }
+  },
+  "output_dir": "trajectory_dataset/curated_execution_library/latest",
+  "schema": "isaac_curated_trajectory_library.v1",
+  "source_files": [
+    "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/all_normalized.jsonl"
+  ],
+  "top_per_object": "trajectory_dataset/curated_execution_library/latest/top1_per_object.jsonl",
+  "top_per_object_count": 3
+}

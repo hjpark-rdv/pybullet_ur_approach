@@ -1,0 +1,14 @@
+{
+  "epoch": 200,
+  "false_negative": 1,
+  "false_positive": 6,
+  "feature_count": 84,
+  "model": "torch_mlp_64_32",
+  "negative_mean_prob": 0.18708394376980406,
+  "positive_mean_prob": 0.8639098564783733,
+  "test_accuracy": 0.8541666666666666,
+  "test_balanced_accuracy": 0.8757575757575757,
+  "test_count": 48,
+  "train_accuracy_at_best": 0.9263157844543457,
+  "train_count": 190
+}

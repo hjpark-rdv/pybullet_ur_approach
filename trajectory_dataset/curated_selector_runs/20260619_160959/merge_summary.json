@@ -1,0 +1,120 @@
+{
+  "all_count": 238,
+  "all_labels": {
+    "bad": 165,
+    "good": 73
+  },
+  "files": [
+    {
+      "count": 32,
+      "labels": {
+        "bad": 23,
+        "good": 9
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_000016_438.jsonl"
+    },
+    {
+      "count": 31,
+      "labels": {
+        "bad": 15,
+        "good": 16
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_002032_842.jsonl"
+    },
+    {
+      "count": 31,
+      "labels": {
+        "bad": 18,
+        "good": 13
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_004113_666.jsonl"
+    },
+    {
+      "count": 15,
+      "labels": {
+        "bad": 13,
+        "good": 2
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_005417_424.jsonl"
+    },
+    {
+      "count": 16,
+      "labels": {
+        "bad": 11,
+        "good": 5
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_005826_755.jsonl"
+    },
+    {
+      "count": 5,
+      "labels": {
+        "bad": 3,
+        "good": 2
+      },
+      "path": "trajectory_dataset/capture_labels/labels_20260610_010331_848.jsonl"
+    },
+    {
+      "count": 31,
+      "labels": {
+        "bad": 24,
+        "good": 7
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_165752_862.jsonl"
+    },
+    {
+      "count": 27,
+      "labels": {
+        "bad": 14,
+        "good": 13
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_172345_477.jsonl"
+    },
+    {
+      "count": 8,
+      "labels": {
+        "bad": 7,
+        "good": 1
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_181736_544.jsonl"
+    },
+    {
+      "count": 16,
+      "labels": {
+        "bad": 14,
+        "good": 2
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_190844_651.jsonl"
+    },
+    {
+      "count": 13,
+      "labels": {
+        "bad": 11,
+        "good": 2
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_193717_019.jsonl"
+    },
+    {
+      "count": 13,
+      "labels": {
+        "bad": 12,
+        "good": 1
+      },
+      "path": "trajectory_dataset/legacy_before_abc_waypoint/capture_labels/labels_20260609_194056_190.jsonl"
+    }
+  ],
+  "inputs": [
+    "trajectory_dataset/capture_labels",
+    "trajectory_dataset/legacy_before_abc_waypoint/capture_labels"
+  ],
+  "out_dir": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959",
+  "test_count": 48,
+  "test_labels": {
+    "bad": 33,
+    "good": 15
+  },
+  "train_count": 190,
+  "train_labels": {
+    "bad": 132,
+    "good": 58
+  }
+}

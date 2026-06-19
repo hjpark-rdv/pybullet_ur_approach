@@ -1,0 +1,112 @@
+{
+  "all_bad": 165,
+  "all_count": 238,
+  "all_good": 73,
+  "all_metrics": {
+    "accuracy": 0.9117647058823529,
+    "balanced_accuracy": 0.924906600249066,
+    "false_negative": 3,
+    "false_positive": 18,
+    "negative_mean_prob": 0.1282641738653183,
+    "positive_mean_prob": 0.8870153427124023,
+    "true_negative": 147,
+    "true_positive": 70
+  },
+  "all_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/all_normalized.jsonl",
+  "all_threshold_precision": [
+    {
+      "count": 41,
+      "good": 41,
+      "precision": 1.0,
+      "threshold": 0.95
+    },
+    {
+      "count": 49,
+      "good": 48,
+      "precision": 0.9795918367346939,
+      "threshold": 0.9
+    },
+    {
+      "count": 57,
+      "good": 54,
+      "precision": 0.9473684210526315,
+      "threshold": 0.85
+    },
+    {
+      "count": 64,
+      "good": 60,
+      "precision": 0.9375,
+      "threshold": 0.8
+    },
+    {
+      "count": 75,
+      "good": 65,
+      "precision": 0.8666666666666667,
+      "threshold": 0.7
+    },
+    {
+      "count": 81,
+      "good": 67,
+      "precision": 0.8271604938271605,
+      "threshold": 0.6
+    },
+    {
+      "count": 88,
+      "good": 70,
+      "precision": 0.7954545454545454,
+      "threshold": 0.5
+    }
+  ],
+  "best_checkpoint_metrics": {
+    "accuracy": 0.8541666666666666,
+    "balanced_accuracy": 0.8757575757575757,
+    "epoch": 180,
+    "false_negative": 1,
+    "false_positive": 6,
+    "loss": 0.22100083529949188,
+    "negative_mean_prob": 0.19543777406215668,
+    "positive_mean_prob": 0.855065107345581,
+    "train_accuracy": 0.9263157894736842,
+    "true_negative": 27,
+    "true_positive": 14
+  },
+  "best_epoch": 180,
+  "dropout": 0.1,
+  "feature_count": 84,
+  "hidden_dims": [
+    64,
+    32
+  ],
+  "model_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/normalized_mlp_selector/mlp_selector_model.pt",
+  "schema": "tomato_trajectory_selector.torch_mlp_run.v1",
+  "seed": 7,
+  "test_bad": 33,
+  "test_count": 48,
+  "test_good": 15,
+  "test_metrics": {
+    "accuracy": 0.8541666666666666,
+    "balanced_accuracy": 0.8757575757575757,
+    "false_negative": 1,
+    "false_positive": 6,
+    "negative_mean_prob": 0.19543777406215668,
+    "positive_mean_prob": 0.855065107345581,
+    "true_negative": 27,
+    "true_positive": 14
+  },
+  "test_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/test_normalized.jsonl",
+  "threshold": 0.5,
+  "train_bad": 132,
+  "train_count": 190,
+  "train_good": 58,
+  "train_metrics": {
+    "accuracy": 0.9263157894736842,
+    "balanced_accuracy": 0.9373040752351097,
+    "false_negative": 2,
+    "false_positive": 12,
+    "negative_mean_prob": 0.1114707812666893,
+    "positive_mean_prob": 0.8952783346176147,
+    "true_negative": 120,
+    "true_positive": 56
+  },
+  "train_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/train_normalized.jsonl"
+}

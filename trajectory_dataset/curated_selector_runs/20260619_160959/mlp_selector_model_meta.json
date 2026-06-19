@@ -1,0 +1,22 @@
+{
+  "best": {
+    "accuracy": 0.8541666666666666,
+    "balanced_accuracy": 0.8757575757575757,
+    "epoch": 160,
+    "false_negative": 1,
+    "false_positive": 6,
+    "negative_mean_prob": 0.1927718073129654,
+    "positive_mean_prob": 0.838306725025177,
+    "train_accuracy": 0.9263157844543457
+  },
+  "model_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/mlp_selector_model.pt",
+  "schema": "tomato_trajectory_selector.torch_mlp.v1",
+  "test_bad": 33,
+  "test_count": 48,
+  "test_good": 15,
+  "test_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/test.jsonl",
+  "train_bad": 132,
+  "train_count": 190,
+  "train_good": 58,
+  "train_path": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959/train.jsonl"
+}

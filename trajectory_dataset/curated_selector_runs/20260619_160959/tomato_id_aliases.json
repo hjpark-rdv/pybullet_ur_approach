@@ -1,0 +1,62 @@
+{
+  "schema": "tomato_trajectory_selector.tomato_id_aliases.v1",
+  "created_for_run": "/root/pybullet_ur_approach/trajectory_dataset/curated_selector_runs/20260619_160959",
+  "aliases": [
+    {
+      "canonical_object_id": "other_tomato_4",
+      "display_id": "tomato_4",
+      "canonical_tomato_index": 4,
+      "source_object_id": "target_tomato",
+      "reference_sample_id": "req_1781019868371_cand_000005_1781020031201",
+      "reference_b_pose": {
+        "rpy_rad": [
+          -0.8472355338546603,
+          0.7853981633974482,
+          -0.36717383381821905
+        ],
+        "xyz": [
+          0.40561674298861156,
+          -0.2121745294330842,
+          0.3072532323980532
+        ]
+      },
+      "exact_sample_ids": [
+        "req_1781019868371_cand_000001_1781020030965",
+        "req_1781019868371_cand_000002_1781020031156",
+        "req_1781019868371_cand_000003_1781020031099",
+        "req_1781019868371_cand_000004_1781020030898",
+        "req_1781019868371_cand_000005_1781020031201",
+        "req_1781019868371_cand_000006_1781020031179",
+        "req_1781019868371_cand_000007_1781020030943",
+        "req_1781019868371_cand_000008_1781020030832"
+      ],
+      "match_rule": {
+        "label_files": "candidate.planning_pose equals reference pose within 1e-6",
+        "prediction_files": "sample_id is in exact_sample_ids derived from all.jsonl"
+      },
+      "note": "User confirmed this target_tomato/B-pose group should be treated as tomato 4."
+    }
+  ],
+  "outputs": {
+    "all_normalized.jsonl": {
+      "total": 238,
+      "normalized_to_tomato4": 8
+    },
+    "train_normalized.jsonl": {
+      "total": 190,
+      "normalized_to_tomato4": 7
+    },
+    "test_normalized.jsonl": {
+      "total": 48,
+      "normalized_to_tomato4": 1
+    },
+    "mlp_all_predictions_normalized.jsonl": {
+      "total": 238,
+      "normalized_to_tomato4": 8
+    },
+    "test_predictions_normalized.jsonl": {
+      "total": 48,
+      "normalized_to_tomato4": 1
+    }
+  }
+}

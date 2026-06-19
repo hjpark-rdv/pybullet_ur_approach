@@ -5,6 +5,13 @@ ros2_ws/build/
 ros2_ws/install/
 ros2_ws/log/
 
+build/
+install/
+log/
+isaac_b_pose/logs/
+pose_snapshots/
+*.swp
+
 condition_results/
 models/
 

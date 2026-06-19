@@ -1,0 +1,89 @@
+{
+  "accuracy": 0.7083333333333334,
+  "false_negative": 7,
+  "false_positive": 7,
+  "label_counts": {
+    "bad": 33,
+    "good": 15
+  },
+  "negative_mean_prob": 0.2757755198136929,
+  "positive_mean_prob": 0.49519672757673805,
+  "test_count": 48,
+  "top_features": [
+    {
+      "abs_effect": 32.91314188191724,
+      "feature": "stem_base_y",
+      "weight": 0.05224264520870677
+    },
+    {
+      "abs_effect": 32.440653104423525,
+      "feature": "grasp_minus_tomato_base_z",
+      "weight": 0.010534170757170966
+    },
+    {
+      "abs_effect": 19.71249500861401,
+      "feature": "planning_minus_grasp_local_x",
+      "weight": 0.4471695054071927
+    },
+    {
+      "abs_effect": 16.574127978652967,
+      "feature": "stem_minus_tomato_local_z",
+      "weight": 0.11451355377019996
+    },
+    {
+      "abs_effect": 16.456570940977006,
+      "feature": "stem_base_x",
+      "weight": -0.05224264520876516
+    },
+    {
+      "abs_effect": 13.923956731813796,
+      "feature": "calyx_base_x",
+      "weight": 0.10364960967919579
+    },
+    {
+      "abs_effect": 13.252208085022396,
+      "feature": "tomato_base_x",
+      "weight": 0.10245369743987262
+    },
+    {
+      "abs_effect": 12.357995005678363,
+      "feature": "stem_tomato_distance",
+      "weight": 0.11166401172882812
+    },
+    {
+      "abs_effect": 11.874693892155374,
+      "feature": "planning_minus_grasp_local_y",
+      "weight": -0.17849624869191646
+    },
+    {
+      "abs_effect": 11.194798298241466,
+      "feature": "planning_minus_grasp_base_y",
+      "weight": -0.26018858814525037
+    },
+    {
+      "abs_effect": 10.065726186402356,
+      "feature": "planning_minus_grasp_base_z",
+      "weight": -0.07193885172800914
+    },
+    {
+      "abs_effect": 8.212096036136984,
+      "feature": "grasp_minus_tomato_base_x",
+      "weight": 0.028806089418910965
+    },
+    {
+      "abs_effect": 8.200438922113472,
+      "feature": "grasp_base_x",
+      "weight": 0.08558029166570046
+    },
+    {
+      "abs_effect": 6.949757002893857,
+      "feature": "planning_minus_grasp_local_z",
+      "weight": -0.11320202545044863
+    },
+    {
+      "abs_effect": 4.67381006939039,
+      "feature": "stem_minus_tomato_local_y",
+      "weight": 0.054905225982272765
+    }
+  ]
+}
