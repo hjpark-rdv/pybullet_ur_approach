@@ -16,6 +16,12 @@ parser.add_argument("--num-envs", type=int, default=32)
 parser.add_argument("--steps", type=int, default=240)
 parser.add_argument("--seed", type=int, default=11)
 parser.add_argument("--policy", choices=("oracle", "random", "zero", "ppo"), default="oracle")
+parser.add_argument(
+    "--policy-device",
+    choices=("cpu", "cuda", "auto"),
+    default="cpu",
+    help="Device used only for PPO policy inference. CPU avoids GUI CUDA contention and is fast enough for smoke runs.",
+)
 parser.add_argument("--target-tomato-index", type=int, default=-1)
 parser.add_argument("--stem-spin-deg", type=float, default=None)
 parser.add_argument("--control-mode", choices=("task_space_ik", "joint_delta"), default="task_space_ik")
@@ -97,7 +103,10 @@ def main() -> int:
     if args_cli.policy == "ppo":
         if args_cli.checkpoint is None:
             raise ValueError("--checkpoint is required when --policy ppo")
-        model = PPO.load(str(args_cli.checkpoint.expanduser().resolve()), device="cuda")
+        checkpoint_path = args_cli.checkpoint.expanduser().resolve()
+        print(f"[smoke] loading PPO checkpoint: {checkpoint_path} device={args_cli.policy_device}", flush=True)
+        model = PPO.load(str(checkpoint_path), device=str(args_cli.policy_device))
+        print("[smoke] PPO checkpoint loaded.", flush=True)
 
     if args_cli.wait_for_start_file is not None:
         start_file = args_cli.wait_for_start_file.expanduser().resolve()
