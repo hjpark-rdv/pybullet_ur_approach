@@ -240,14 +240,16 @@ def tomato_layout_entry(
     }
 
 
-def target_b_pose(
+def target_b_c_pose(
     target_index: int,
     pregrasp_distance: float,
     tomato_z_spin_deg: float,
     taught_tomato_z_spin_deg: float,
     right_tomato_z_spin_offset_deg: float,
     left_tomato_z_spin_offset_deg: float,
-) -> tuple[np.ndarray, tuple[float, float, float, float], dict[str, object]]:
+    approach_sign: float = 1.0,
+    gripper_x_sign: float = -1.0,
+) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float, float], dict[str, object]]:
     entry = tomato_layout_entry(
         target_index,
         tomato_z_spin_deg,
@@ -260,10 +262,8 @@ def target_b_pose(
     tomato_y = tomato_rotation[:, 1]
     tomato_z = tomato_rotation[:, 2]
 
-    approach_sign = 1.0
-    gripper_x_sign = -1.0
-    gripper_x = gripper_x_sign * tomato_z
-    gripper_z = approach_sign * tomato_y
+    gripper_x = float(gripper_x_sign) * tomato_z
+    gripper_z = float(approach_sign) * tomato_y
     gripper_y = normalize(np.cross(gripper_z, gripper_x))
     gripper_z = normalize(np.cross(gripper_x, gripper_y))
     gripper_rotation = np.column_stack((gripper_x, gripper_y, gripper_z))
@@ -275,7 +275,39 @@ def target_b_pose(
     target_reference_axis_distance = float(np.dot(tool_tip_reference - object_position, axis_xyz))
     reference_pose_xyz = object_position + axis_xyz * (target_reference_axis_distance - pregrasp_distance)
     b_pos = reference_pose_xyz + target_from_reference
-    return b_pos, quaternion_from_matrix(gripper_rotation), entry
+    entry = dict(entry)
+    entry.update(
+        {
+            "object_position": object_position,
+            "approach_sign": float(approach_sign),
+            "gripper_x_sign": float(gripper_x_sign),
+            "tool_tip_position": tool_tip_reference,
+        }
+    )
+    return b_pos, c_pos, quaternion_from_matrix(gripper_rotation), entry
+
+
+def target_b_pose(
+    target_index: int,
+    pregrasp_distance: float,
+    tomato_z_spin_deg: float,
+    taught_tomato_z_spin_deg: float,
+    right_tomato_z_spin_offset_deg: float,
+    left_tomato_z_spin_offset_deg: float,
+    approach_sign: float = 1.0,
+    gripper_x_sign: float = -1.0,
+) -> tuple[np.ndarray, tuple[float, float, float, float], dict[str, object]]:
+    b_pos, _, quat_xyzw, entry = target_b_c_pose(
+        target_index,
+        pregrasp_distance,
+        tomato_z_spin_deg,
+        taught_tomato_z_spin_deg,
+        right_tomato_z_spin_offset_deg,
+        left_tomato_z_spin_offset_deg,
+        approach_sign=approach_sign,
+        gripper_x_sign=gripper_x_sign,
+    )
+    return b_pos, quat_xyzw, entry
 
 
 def generated_robot_urdf(repo_root: Path) -> Path:

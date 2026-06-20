@@ -1,0 +1,1057 @@
+#!/usr/bin/env python3
+"""Tk GUI for replaying cuRobo B-pose plans without rebuilding the planner each time."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import queue
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+import numpy as np
+import rclpy
+import torch
+from control_msgs.action import FollowJointTrajectory
+from geometry_msgs.msg import Pose
+from moveit_msgs.srv import GetCartesianPath
+from rclpy.duration import Duration
+from rclpy.time import Time
+from sensor_msgs.msg import JointState as RosJointState
+from tf2_ros import Buffer, TransformException, TransformListener
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+
+from curobo._src.types.device_cfg import DeviceCfg
+from curobo._src.types.robot import RobotCfg
+from curobo._src.robot.kinematics.kinematics import Kinematics
+from curobo.motion_planner import MotionPlanner, MotionPlannerCfg
+from curobo.types import GoalToolPose, JointState
+
+from curobo_tomato0_b_pose_replay import (
+    HOME,
+    JOINT_NAMES,
+    CuroboReplay,
+    generated_robot_urdf,
+    target_b_c_pose,
+    target_b_pose,
+)
+
+MOBILE_BASE_CENTER = np.array([0.0, 0.0, -0.05], dtype=float)
+MOBILE_BASE_DIMS = np.array([0.60, 1.00, 0.10], dtype=float)
+MOBILE_BASE_SCENE_DIMS = np.array([0.62, 1.02, 0.12], dtype=float)
+BASE_MOUNT_IGNORE_RADIUS = 0.24
+GUARD_LINK_NAMES = (
+    "shoulder_link",
+    "upper_arm_link",
+    "forearm_link",
+    "wrist_1_link",
+    "wrist_2_link",
+    "wrist_3_link",
+    "tool0",
+    "tool_rod_link",
+    "tool_bent_rod_link",
+    "tool_tip_link",
+    "tool_gripper_spin_link",
+    "tool_gripper_link",
+    "grasp_tf",
+)
+TOOL_FRAME_NAMES = tuple(dict.fromkeys(("grasp_tf", *GUARD_LINK_NAMES)))
+GUARD_POINT_RADII = {
+    "tool0": 0.04,
+    "tool_rod_link": 0.04,
+    "tool_bent_rod_link": 0.035,
+    "tool_tip_link": 0.03,
+    "tool_gripper_spin_link": 0.05,
+    "tool_gripper_link": 0.045,
+    "grasp_tf": 0.025,
+}
+ARM_SEGMENT_GUARD_RADIUS = 0.045
+TOOL_SEGMENT_GUARD_RADIUS = 0.035
+CARTESIAN_GROUP_NAME = "ur5_harvest"
+CARTESIAN_BASE_FRAME = "base_link"
+CARTESIAN_LINK_NAME = "grasp_tf"
+CARTESIAN_A_FRACTION = 0.5
+CARTESIAN_LANE_DISTANCE = 0.12
+CARTESIAN_MAX_STEP = 0.005
+CARTESIAN_FRACTION_THRESHOLD = 0.95
+CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS = (-1.0, 1.0)
+
+
+class ReusableCuroboBPosePlanner:
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root
+        self.home = torch.tensor([HOME], device="cuda", dtype=torch.float32)
+        self.home_np = np.array(HOME, dtype=float)
+        urdf_path = generated_robot_urdf(repo_root)
+        robot_cfg = RobotCfg.from_basic(
+            str(urdf_path),
+            "base_link",
+            ["grasp_tf"],
+            DeviceCfg.from_basic("cuda", 0),
+            False,
+        )
+        guard_robot_cfg = RobotCfg.from_basic(
+            str(urdf_path),
+            "base_link",
+            list(TOOL_FRAME_NAMES),
+            DeviceCfg.from_basic("cuda", 0),
+            False,
+        )
+        robot_cfg.kinematics.cspace.default_joint_position.copy_(self.home[0])
+        guard_robot_cfg.kinematics.cspace.default_joint_position.copy_(self.home[0])
+        self.guard_kinematics = Kinematics(guard_robot_cfg.kinematics, compute_spheres=False)
+        self.planner = MotionPlanner(
+            MotionPlannerCfg.create(
+                robot=robot_cfg,
+                scene_model={
+                    "cuboid": {
+                        "mobile_base_clearance_box": {
+                            "dims": MOBILE_BASE_SCENE_DIMS.tolist(),
+                            "pose": [0.0, 0.0, -0.05, 1.0, 0.0, 0.0, 0.0],
+                        }
+                    }
+                },
+                collision_cache={"cuboid": 1},
+                use_cuda_graph=False,
+                self_collision_check=False,
+                num_ik_seeds=64,
+                num_trajopt_seeds=8,
+                position_tolerance=0.01,
+                orientation_tolerance=0.1,
+            )
+        )
+        self.planner.warmup(enable_graph=False, num_warmup_iterations=1)
+        self.q_start = self._joint_state(self.home_np)
+
+    def _joint_state(self, positions: np.ndarray) -> JointState:
+        q = np.asarray(positions, dtype=np.float32).reshape(1, len(JOINT_NAMES))
+        return JointState.from_position(torch.tensor(q, device="cuda"), joint_names=JOINT_NAMES)
+
+    def _goal_pose(self, position: np.ndarray, quat_xyzw: tuple[float, float, float, float]) -> GoalToolPose:
+        qx, qy, qz, qw = quat_xyzw
+        return GoalToolPose(
+            tool_frames=["grasp_tf"],
+            position=torch.tensor(
+                [[[[[float(position[0]), float(position[1]), float(position[2])]]]]],
+                device="cuda",
+            ),
+            quaternion=torch.tensor([[[[[float(qw), float(qx), float(qy), float(qz)]]]]], device="cuda"),
+        )
+
+    def _extract_plan_positions(self, result) -> np.ndarray:
+        plan = result.get_interpolated_plan()
+        positions = plan.position.reshape(-1, plan.position.shape[-1])[:, : len(JOINT_NAMES)]
+        return positions.detach().cpu().numpy()
+
+    def _validate_mobile_base_guard(self, positions: np.ndarray, margin: float) -> tuple[bool, str]:
+        q = torch.tensor(np.asarray(positions, dtype=np.float32), device="cuda")
+        state = JointState.from_position(q, joint_names=JOINT_NAMES)
+        kin = self.planner.compute_kinematics(state)
+        spheres = getattr(kin, "robot_spheres", None)
+        if spheres is not None and int(spheres.numel()) > 0:
+            data = spheres.detach().cpu().numpy().reshape(-1, 4)
+            data = data[data[:, 3] > 0.0]
+        else:
+            data = np.empty((0, 4), dtype=float)
+
+        if data.size == 0:
+            return self._validate_mobile_base_link_guard(state, margin)
+
+        return self._validate_mobile_base_points(data[:, :3], data[:, 3], margin, "sphere")
+
+    def _validate_mobile_base_link_guard(self, state: JointState, margin: float) -> tuple[bool, str]:
+        kin = self.guard_kinematics.compute_kinematics(state)
+        pose_positions = kin.tool_poses.position.detach().cpu().numpy()
+        if pose_positions.shape[-2] != len(TOOL_FRAME_NAMES):
+            return True, "mobile-base guard skipped: link FK frame count mismatch"
+
+        frame_positions = pose_positions.reshape(-1, len(TOOL_FRAME_NAMES), 3)
+        guard_indices = [TOOL_FRAME_NAMES.index(name) for name in GUARD_LINK_NAMES]
+        guard_positions = frame_positions[:, guard_indices, :]
+
+        points: list[np.ndarray] = []
+        radii: list[float] = []
+        for frame_set in guard_positions:
+            for name, point in zip(GUARD_LINK_NAMES, frame_set):
+                radius = GUARD_POINT_RADII.get(name)
+                if radius is None:
+                    continue
+                points.append(point)
+                radii.append(float(radius))
+            for idx in range(len(frame_set) - 1):
+                p0 = frame_set[idx]
+                p1 = frame_set[idx + 1]
+                radius = ARM_SEGMENT_GUARD_RADIUS if idx < 6 else TOOL_SEGMENT_GUARD_RADIUS
+                for alpha in (0.25, 0.5, 0.75):
+                    points.append(p0 * (1.0 - alpha) + p1 * alpha)
+                    radii.append(radius)
+
+        if not points:
+            return True, "mobile-base guard skipped: no link FK samples"
+        return self._validate_mobile_base_points(np.asarray(points), np.asarray(radii), margin, "link-fk")
+
+    def _validate_mobile_base_points(
+        self,
+        points: np.ndarray,
+        radii: np.ndarray,
+        margin: float,
+        source: str,
+    ) -> tuple[bool, str]:
+        half = MOBILE_BASE_DIMS * 0.5 + float(margin)
+        center = MOBILE_BASE_CENTER
+        worst_clearance = float("inf")
+        hit_count = 0
+        for point, radius in zip(points, radii):
+            x, y, z = point
+            if radius <= 0.0:
+                continue
+            # The fixed base sits on the mobile platform by design; ignore only that central mount volume.
+            if z < 0.14 and math.hypot(float(x), float(y)) < BASE_MOUNT_IGNORE_RADIUS:
+                continue
+            delta = np.abs(np.array([x, y, z], dtype=float) - center) - half
+            outside = np.maximum(delta, 0.0)
+            outside_distance = float(np.linalg.norm(outside))
+            inside = bool(np.all(delta <= 0.0))
+            clearance = -float(radius) if inside else outside_distance - float(radius)
+            worst_clearance = min(worst_clearance, clearance)
+            if inside or clearance < 0.0:
+                hit_count += 1
+
+        if hit_count:
+            return False, (
+                f"mobile-base guard rejected path: source={source} hits={hit_count} "
+                f"worst_clearance={worst_clearance:.4f}m"
+            )
+        if worst_clearance == float("inf"):
+            return True, f"mobile-base guard skipped: no active {source} samples checked"
+        return True, f"mobile-base guard ok: source={source} min_clearance={worst_clearance:.4f}m"
+
+    def _plan_to_pose(
+        self,
+        start_positions: np.ndarray,
+        target_pos: np.ndarray,
+        quat_xyzw: tuple[float, float, float, float],
+        guard_enabled: bool,
+        guard_margin: float,
+    ) -> tuple[np.ndarray, float, str]:
+        result = self.planner.plan_pose(self._goal_pose(target_pos, quat_xyzw), self._joint_state(start_positions))
+        if result is None or not bool(result.success.any().item()):
+            raise RuntimeError("cuRobo did not find a valid pose plan.")
+        positions = self._extract_plan_positions(result)
+        guard_message = "mobile-base guard disabled"
+        if guard_enabled:
+            ok, guard_message = self._validate_mobile_base_guard(positions, guard_margin)
+            if not ok:
+                raise RuntimeError(guard_message)
+        return positions, float(result.solve_time), guard_message
+
+    def _plan_to_joint(
+        self,
+        start_positions: np.ndarray,
+        goal_positions: np.ndarray,
+        guard_enabled: bool,
+        guard_margin: float,
+    ) -> tuple[np.ndarray, float, str]:
+        result = self.planner.plan_cspace(
+            self._joint_state(goal_positions),
+            self._joint_state(start_positions),
+        )
+        if result is None or not bool(result.success.any().item()):
+            raise RuntimeError("cuRobo did not find a valid joint-space plan.")
+        positions = self._extract_plan_positions(result)
+        guard_message = "mobile-base guard disabled"
+        if guard_enabled:
+            ok, guard_message = self._validate_mobile_base_guard(positions, guard_margin)
+            if not ok:
+                raise RuntimeError(guard_message)
+        return positions, float(result.solve_time), guard_message
+
+    def _twist_sequence(self, start_positions: np.ndarray, twist_deg: float) -> np.ndarray:
+        q0 = np.asarray(start_positions, dtype=float).copy()
+        seq = []
+        for offset_deg in (0.0, twist_deg, 0.0, -twist_deg, 0.0):
+            q = q0.copy()
+            q[-1] = q0[-1] + math.radians(float(offset_deg))
+            seq.append(q)
+        return np.asarray(seq, dtype=float)
+
+    @staticmethod
+    def _concat_segments(*segments: np.ndarray) -> np.ndarray:
+        merged: list[np.ndarray] = []
+        for segment in segments:
+            if segment is None or len(segment) == 0:
+                continue
+            segment = np.asarray(segment, dtype=float)
+            if merged and np.allclose(merged[-1], segment[0], atol=1e-6):
+                merged.extend(segment[1:])
+            else:
+                merged.extend(segment)
+        if not merged:
+            raise RuntimeError("No trajectory points were generated.")
+        return np.asarray(merged, dtype=float)
+
+    def plan(
+        self,
+        target_index: int,
+        pregrasp_distance: float,
+        tomato_z_spin_deg: float,
+        taught_tomato_z_spin_deg: float,
+        right_tomato_z_spin_offset_deg: float,
+        left_tomato_z_spin_offset_deg: float,
+        guard_enabled: bool,
+        guard_margin: float,
+    ) -> tuple[np.ndarray, np.ndarray, float, dict[str, object]]:
+        b_pos, quat_xyzw, entry = target_b_pose(
+            target_index,
+            pregrasp_distance,
+            tomato_z_spin_deg,
+            taught_tomato_z_spin_deg,
+            right_tomato_z_spin_offset_deg,
+            left_tomato_z_spin_offset_deg,
+        )
+        positions, solve_time, guard_message = self._plan_to_pose(
+            self.home_np,
+            b_pos,
+            quat_xyzw,
+            guard_enabled,
+            guard_margin,
+        )
+        entry = dict(entry)
+        entry["mobile_base_guard"] = guard_message
+        return positions, b_pos, solve_time, entry
+
+    def plan_b_c_harvest_home(
+        self,
+        target_index: int,
+        pregrasp_distance: float,
+        tomato_z_spin_deg: float,
+        taught_tomato_z_spin_deg: float,
+        right_tomato_z_spin_offset_deg: float,
+        left_tomato_z_spin_offset_deg: float,
+        guard_enabled: bool,
+        guard_margin: float,
+        twist_deg: float,
+    ) -> tuple[np.ndarray, dict[str, object]]:
+        b_pos, c_pos, quat_xyzw, entry = target_b_c_pose(
+            target_index,
+            pregrasp_distance,
+            tomato_z_spin_deg,
+            taught_tomato_z_spin_deg,
+            right_tomato_z_spin_offset_deg,
+            left_tomato_z_spin_offset_deg,
+        )
+        b_plan, b_solve, b_guard = self._plan_to_pose(
+            self.home_np,
+            b_pos,
+            quat_xyzw,
+            guard_enabled,
+            guard_margin,
+        )
+        c_plan, c_solve, c_guard = self._plan_to_pose(
+            b_plan[-1],
+            c_pos,
+            quat_xyzw,
+            guard_enabled,
+            guard_margin,
+        )
+        twist_plan = self._twist_sequence(c_plan[-1], twist_deg)
+        twist_guard = "mobile-base guard disabled"
+        if guard_enabled:
+            ok, twist_guard = self._validate_mobile_base_guard(twist_plan, guard_margin)
+            if not ok:
+                raise RuntimeError(twist_guard)
+        home_plan, home_solve, home_guard = self._plan_to_joint(
+            twist_plan[-1],
+            self.home_np,
+            guard_enabled,
+            guard_margin,
+        )
+        full_plan = self._concat_segments(b_plan, c_plan, twist_plan, home_plan)
+        info = dict(entry)
+        info.update(
+            {
+                "B": b_pos,
+                "C": c_pos,
+                "B_solve_time": b_solve,
+                "C_solve_time": c_solve,
+                "home_solve_time": home_solve,
+                "B_guard": b_guard,
+                "C_guard": c_guard,
+                "twist_guard": twist_guard,
+                "home_guard": home_guard,
+                "points": int(full_plan.shape[0]),
+            }
+        )
+        return full_plan, info
+
+
+class CuroboBPoseGui:
+    def __init__(self, root: tk.Tk, repo_root: Path) -> None:
+        self.root = root
+        self.repo_root = repo_root
+        self.root.title("cuRobo Tomato B-Pose Replay")
+        self.root.geometry("720x560")
+
+        self.worker_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.planner: ReusableCuroboBPosePlanner | None = None
+        self.replay_node: CuroboReplay | None = None
+        self.tf_node = None
+        self.tf_buffer: Buffer | None = None
+        self.tf_listener: TransformListener | None = None
+        self.cartesian_path_client = None
+        self.last_plan: np.ndarray | None = None
+        self.busy = False
+
+        self.target_index = tk.IntVar(value=0)
+        self.duration_sec = tk.StringVar(value="2.0")
+        self.pregrasp_distance = tk.StringVar(value="0.05")
+        self.tomato_z_spin_deg = tk.StringVar(value="0.0")
+        self.taught_tomato_z_spin_deg = tk.StringVar(value="-40.0")
+        self.right_offset_deg = tk.StringVar(value="-30.0")
+        self.left_offset_deg = tk.StringVar(value="250.0")
+        self.mobile_base_guard = tk.BooleanVar(value=True)
+        self.mobile_base_margin_m = tk.StringVar(value="0.02")
+        self.harvest_twist_deg = tk.StringVar(value="90.0")
+
+        self._build_ui()
+        self.root.after(100, self._poll_worker_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        target_frame = ttk.LabelFrame(outer, text="Tomato Target")
+        target_frame.pack(fill="x", pady=(0, 8))
+        for idx in range(8):
+            ttk.Radiobutton(
+                target_frame,
+                text=str(idx),
+                variable=self.target_index,
+                value=idx,
+            ).grid(row=0, column=idx, padx=6, pady=6, sticky="w")
+
+        params = ttk.LabelFrame(outer, text="Planning Parameters")
+        params.pack(fill="x", pady=(0, 8))
+        self._entry(params, "Duration sec", self.duration_sec, 0, "Replay speed only. Try 1.5-4.0.")
+        self._entry(params, "B distance m", self.pregrasp_distance, 1, "Distance behind grasp pose on tomato Y axis.")
+        self._entry(params, "Stem spin deg", self.tomato_z_spin_deg, 2, "Whole main-vine spin angle.")
+        self._entry(params, "Taught spin deg", self.taught_tomato_z_spin_deg, 3, "Base taught tomato frame spin.")
+        self._entry(params, "Right offset deg", self.right_offset_deg, 4, "Right tomato local spin offset.")
+        self._entry(params, "Left offset deg", self.left_offset_deg, 5, "Left tomato local spin offset.")
+        ttk.Checkbutton(
+            params,
+            text="mobile base guard",
+            variable=self.mobile_base_guard,
+        ).grid(row=6, column=0, padx=(6, 4), pady=3, sticky="w")
+        self._entry(params, "Guard margin m", self.mobile_base_margin_m, 7, "Extra clearance around the mobile base box.")
+        self._entry(params, "Harvest twist deg", self.harvest_twist_deg, 8, "Post-grasp spin amount before returning home.")
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", pady=(0, 8))
+        self.warmup_button = ttk.Button(buttons, text="Warmup / Reload cuRobo", command=self.warmup)
+        self.plan_button = ttk.Button(buttons, text="Plan Only", command=self.plan_only)
+        self.execute_button = ttk.Button(buttons, text="Execute Last Plan", command=self.execute_last_plan)
+        self.plan_execute_button = ttk.Button(buttons, text="Plan + Execute", command=self.plan_and_execute)
+        self.cartesian_hab_button = ttk.Button(buttons, text="Cartesian H->A->B", command=self.cartesian_h_a_b)
+        self.harvest_button = ttk.Button(buttons, text="B->C Harvest Home", command=self.plan_harvest_home)
+        self.home_button = ttk.Button(buttons, text="Home", command=self.home)
+        self.warmup_button.pack(side="left", padx=(0, 6))
+        self.plan_button.pack(side="left", padx=(0, 6))
+        self.execute_button.pack(side="left", padx=(0, 6))
+        self.plan_execute_button.pack(side="left", padx=(0, 6))
+        self.cartesian_hab_button.pack(side="left", padx=(0, 6))
+        self.harvest_button.pack(side="left", padx=(0, 6))
+        self.home_button.pack(side="left")
+
+        self.status = ttk.Label(outer, text="cuRobo is not warmed up.", anchor="w")
+        self.status.pack(fill="x", pady=(0, 4))
+
+        log_frame = ttk.LabelFrame(outer, text="Status Log")
+        log_frame.pack(fill="both", expand=True)
+        self.log_text = tk.Text(log_frame, height=16, wrap="word")
+        scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+    def _entry(self, parent: ttk.Frame, label: str, variable: tk.StringVar, row: int, hint: str) -> None:
+        ttk.Label(parent, text=label, width=18).grid(row=row, column=0, padx=(6, 4), pady=3, sticky="w")
+        ttk.Entry(parent, textvariable=variable, width=12).grid(row=row, column=1, padx=4, pady=3, sticky="w")
+        ttk.Label(parent, text=hint).grid(row=row, column=2, padx=8, pady=3, sticky="w")
+
+    def log(self, text: str) -> None:
+        self.log_text.insert("end", text.rstrip() + "\n")
+        self.log_text.see("end")
+
+    def set_busy(self, busy: bool, status: str | None = None) -> None:
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for button in (
+            self.warmup_button,
+            self.plan_button,
+            self.execute_button,
+            self.plan_execute_button,
+            self.cartesian_hab_button,
+            self.harvest_button,
+            self.home_button,
+        ):
+            button.configure(state=state)
+        if status:
+            self.status.configure(text=status)
+
+    def _numbers(self) -> tuple[int, float, float, float, float, float, float, bool, float, float]:
+        return (
+            int(self.target_index.get()),
+            float(self.pregrasp_distance.get()),
+            float(self.tomato_z_spin_deg.get()),
+            float(self.taught_tomato_z_spin_deg.get()),
+            float(self.right_offset_deg.get()),
+            float(self.left_offset_deg.get()),
+            float(self.duration_sec.get()),
+            bool(self.mobile_base_guard.get()),
+            float(self.mobile_base_margin_m.get()),
+            float(self.harvest_twist_deg.get()),
+        )
+
+    def _run_worker(self, label: str, fn) -> None:
+        if self.busy:
+            self.log("Busy. Wait for the current command to finish.")
+            return
+        self.set_busy(True, f"{label} ...")
+
+        def wrapped() -> None:
+            try:
+                result = fn()
+                self.worker_queue.put(("ok", (label, result)))
+            except Exception as exc:  # noqa: BLE001 - surface GUI command failures.
+                self.worker_queue.put(("error", (label, exc)))
+
+        threading.Thread(target=wrapped, daemon=True).start()
+
+    def _ensure_planner(self) -> ReusableCuroboBPosePlanner:
+        if self.planner is None:
+            start = time.monotonic()
+            self.planner = ReusableCuroboBPosePlanner(self.repo_root)
+            self.worker_queue.put(("log", f"cuRobo warmup complete in {time.monotonic() - start:.3f}s."))
+        return self.planner
+
+    def _ensure_replay_node(self) -> CuroboReplay:
+        if self.replay_node is None:
+            self.replay_node = CuroboReplay("/fake_ur5_controller/follow_joint_trajectory")
+        return self.replay_node
+
+    def _ensure_cartesian_path_client(self):
+        if self.cartesian_path_client is None:
+            self.cartesian_path_client = self._ensure_replay_node().create_client(
+                GetCartesianPath,
+                "compute_cartesian_path",
+            )
+        return self.cartesian_path_client
+
+    def _ensure_tf_listener(self) -> None:
+        if self.tf_buffer is None:
+            self.tf_node = rclpy.create_node("curobo_b_pose_gui_tf_listener")
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self.tf_node, spin_thread=True)
+
+    def _current_cartesian_link_pose_from_tf(self, timeout_sec: float = 2.0) -> Pose:
+        self._ensure_tf_listener()
+        assert self.tf_buffer is not None
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        last_exception: TransformException | None = None
+        transform = None
+        while rclpy.ok():
+            remaining = deadline - time.monotonic()
+            try:
+                transform = self.tf_buffer.lookup_transform(
+                    CARTESIAN_BASE_FRAME,
+                    CARTESIAN_LINK_NAME,
+                    Time(),
+                    timeout=Duration(seconds=min(0.10, max(0.0, remaining))),
+                )
+                break
+            except TransformException as exc:
+                last_exception = exc
+                if remaining <= 0.0:
+                    break
+                time.sleep(min(0.05, max(0.0, remaining)))
+
+        if transform is None:
+            raise RuntimeError(
+                f"Could not look up current {CARTESIAN_BASE_FRAME}->{CARTESIAN_LINK_NAME} TF: {last_exception}"
+            )
+
+        pose = Pose()
+        pose.position.x = float(transform.transform.translation.x)
+        pose.position.y = float(transform.transform.translation.y)
+        pose.position.z = float(transform.transform.translation.z)
+        pose.orientation.x = float(transform.transform.rotation.x)
+        pose.orientation.y = float(transform.transform.rotation.y)
+        pose.orientation.z = float(transform.transform.rotation.z)
+        pose.orientation.w = float(transform.transform.rotation.w)
+        return pose
+
+    def _read_current_joint_state(self, timeout_sec: float = 1.0) -> RosJointState:
+        node = self._ensure_replay_node()
+        holder: dict[str, RosJointState] = {}
+
+        def callback(msg: RosJointState) -> None:
+            holder["msg"] = msg
+
+        subscription = node.create_subscription(RosJointState, "/joint_states", callback, 10)
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        try:
+            while rclpy.ok() and "msg" not in holder and time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.05)
+        finally:
+            node.destroy_subscription(subscription)
+        if "msg" not in holder:
+            raise RuntimeError("No /joint_states sample was received for Cartesian H pose.")
+        return holder["msg"]
+
+    def _joint_state_msg_to_positions(self, msg: RosJointState) -> np.ndarray:
+        by_name = {name: float(value) for name, value in zip(msg.name, msg.position)}
+        missing = [name for name in JOINT_NAMES if name not in by_name]
+        if missing:
+            raise RuntimeError(f"/joint_states is missing required joints: {missing}")
+        return np.array([by_name[name] for name in JOINT_NAMES], dtype=float)
+
+    def _grasp_pose_from_joint_positions(self, planner: ReusableCuroboBPosePlanner, positions: np.ndarray) -> Pose:
+        state = planner._joint_state(positions)
+        kin = planner.guard_kinematics.compute_kinematics(state)
+        pose_positions = kin.tool_poses.position.detach().cpu().numpy().reshape(-1, len(TOOL_FRAME_NAMES), 3)
+        pose_quaternions = kin.tool_poses.quaternion.detach().cpu().numpy().reshape(-1, len(TOOL_FRAME_NAMES), 4)
+        frame_index = TOOL_FRAME_NAMES.index(CARTESIAN_LINK_NAME)
+        pose = Pose()
+        xyz = pose_positions[0, frame_index]
+        quat_wxyz = pose_quaternions[0, frame_index]
+        pose.position.x = float(xyz[0])
+        pose.position.y = float(xyz[1])
+        pose.position.z = float(xyz[2])
+        pose.orientation.w = float(quat_wxyz[0])
+        pose.orientation.x = float(quat_wxyz[1])
+        pose.orientation.y = float(quat_wxyz[2])
+        pose.orientation.z = float(quat_wxyz[3])
+        return pose
+
+    @staticmethod
+    def _pose_from_xyz_quat(xyz: np.ndarray, quat_xyzw: tuple[float, float, float, float]) -> Pose:
+        pose = Pose()
+        pose.position.x = float(xyz[0])
+        pose.position.y = float(xyz[1])
+        pose.position.z = float(xyz[2])
+        pose.orientation.x = float(quat_xyzw[0])
+        pose.orientation.y = float(quat_xyzw[1])
+        pose.orientation.z = float(quat_xyzw[2])
+        pose.orientation.w = float(quat_xyzw[3])
+        return pose
+
+    def _cartesian_a_pose(
+        self,
+        h_pose: Pose,
+        b_pos: np.ndarray,
+        quat_xyzw,
+        approach_axis: np.ndarray,
+    ) -> Pose:
+        approach_axis = np.array(approach_axis, dtype=float)
+        axis_xy = np.array([approach_axis[0], approach_axis[1]], dtype=float)
+        norm = float(np.linalg.norm(axis_xy))
+        if norm < 1e-9:
+            h_xyz = np.array([h_pose.position.x, h_pose.position.y, h_pose.position.z], dtype=float)
+            a_xyz = h_xyz + (np.array(b_pos, dtype=float) - h_xyz) * CARTESIAN_A_FRACTION
+            a_xyz[2] = float(b_pos[2])
+            return self._pose_from_xyz_quat(a_xyz, quat_xyzw)
+
+        axis_xy = axis_xy / norm
+        perpendicular_xy = np.array([-axis_xy[1], axis_xy[0]], dtype=float)
+        h_xy = np.array([h_pose.position.x, h_pose.position.y], dtype=float)
+        b_xy = np.array([b_pos[0], b_pos[1]], dtype=float)
+        h_from_b = h_xy - b_xy
+        perpendicular_offset = float(np.dot(h_from_b, perpendicular_xy)) * CARTESIAN_A_FRACTION
+        if abs(perpendicular_offset) < 1e-4:
+            perpendicular_offset = CARTESIAN_LANE_DISTANCE
+
+        a_xyz = np.array(b_pos, dtype=float)
+        a_xyz[0:2] = b_xy + perpendicular_xy * perpendicular_offset
+        a_xyz[2] = float(b_pos[2])
+        return self._pose_from_xyz_quat(a_xyz, quat_xyzw)
+
+    @staticmethod
+    def _retime_joint_trajectory(trajectory: JointTrajectory, duration_sec: float) -> None:
+        points = list(trajectory.points)
+        if not points:
+            return
+        step_duration = float(duration_sec) / max(1, len(points) - 1)
+        joint_count = len(trajectory.joint_names)
+        for index, point in enumerate(points):
+            t = index * step_duration
+            point.time_from_start.sec = int(t)
+            point.time_from_start.nanosec = int((t - int(t)) * 1_000_000_000)
+            if len(point.velocities) != joint_count:
+                point.velocities = [0.0] * joint_count
+            if len(point.accelerations) != joint_count:
+                point.accelerations = [0.0] * joint_count
+
+    def _execute_robot_trajectory(self, trajectory: JointTrajectory, timeout_padding_sec: float = 10.0) -> bool:
+        node = self._ensure_replay_node()
+        if not node.client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError("FollowJointTrajectory action server was not found. Start RViz first.")
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory = trajectory
+        future = node.client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=10.0)
+        handle = future.result()
+        if handle is None or not handle.accepted:
+            raise RuntimeError("Cartesian H->A->B trajectory goal was rejected.")
+        duration_sec = 0.0
+        if trajectory.points:
+            stamp = trajectory.points[-1].time_from_start
+            duration_sec = float(stamp.sec) + float(stamp.nanosec) * 1e-9
+        result_future = handle.get_result_async()
+        rclpy.spin_until_future_complete(node, result_future, timeout_sec=duration_sec + timeout_padding_sec)
+        result = result_future.result()
+        if result is None:
+            raise RuntimeError("No trajectory result received for Cartesian H->A->B.")
+        ok = result.result.error_code == FollowJointTrajectory.Result.SUCCESSFUL
+        if not ok:
+            raise RuntimeError(f"Cartesian H->A->B execution failed: {result.result.error_string!r}")
+        return True
+
+    def _robot_trajectory_to_numpy(self, trajectory: JointTrajectory) -> np.ndarray | None:
+        index_by_name = {name: index for index, name in enumerate(trajectory.joint_names)}
+        if any(name not in index_by_name for name in JOINT_NAMES):
+            return None
+        rows = []
+        for point in trajectory.points:
+            rows.append([float(point.positions[index_by_name[name]]) for name in JOINT_NAMES])
+        return np.array(rows, dtype=float) if rows else None
+
+    @staticmethod
+    def _joint_trajectory_duration_sec(trajectory: JointTrajectory) -> float:
+        if not trajectory.points:
+            return 0.0
+        stamp = trajectory.points[-1].time_from_start
+        return float(stamp.sec) + float(stamp.nanosec) * 1e-9
+
+    @staticmethod
+    def _joint_trajectory_total_path_deg(trajectory: JointTrajectory) -> float:
+        index_by_name = {name: index for index, name in enumerate(trajectory.joint_names)}
+        present_names = [name for name in JOINT_NAMES if name in index_by_name]
+        if len(trajectory.points) < 2 or not present_names:
+            return 0.0
+        total = 0.0
+        previous = trajectory.points[0]
+        for point in trajectory.points[1:]:
+            for name in present_names:
+                index = index_by_name[name]
+                total += abs(float(point.positions[index]) - float(previous.positions[index]))
+            previous = point
+        return math.degrees(total)
+
+    def warmup(self) -> None:
+        def work() -> None:
+            self.planner = None
+            self.last_plan = None
+            self._ensure_planner()
+
+        self._run_worker("Warmup cuRobo", work)
+
+    def _plan_current(self) -> tuple[np.ndarray, np.ndarray, float, dict[str, object]]:
+        target, distance, stem_spin, taught_spin, right_offset, left_offset, _, guard_enabled, guard_margin, _ = (
+            self._numbers()
+        )
+        planner = self._ensure_planner()
+        start = time.monotonic()
+        plan, b_pos, solve_time, entry = planner.plan(
+            target,
+            distance,
+            stem_spin,
+            taught_spin,
+            right_offset,
+            left_offset,
+            guard_enabled,
+            guard_margin,
+        )
+        self.last_plan = plan
+        self.worker_queue.put(
+            (
+                "log",
+                "plan ok "
+                f"idx={entry['index']} side={entry['side']} "
+                f"main_spin={entry['main_vine_spin_deg']:.1f}deg local_z_spin={entry['local_z_spin_deg']:.1f}deg "
+                f"solve={solve_time:.3f}s wall={time.monotonic() - start:.3f}s "
+                f"points={plan.shape[0]} B=({b_pos[0]:.4f},{b_pos[1]:.4f},{b_pos[2]:.4f}) "
+                f"{entry.get('mobile_base_guard', '')}",
+            )
+        )
+        return plan, b_pos, solve_time, entry
+
+    def plan_only(self) -> None:
+        self._run_worker("Plan Only", self._plan_current)
+
+    def execute_last_plan(self) -> None:
+        def work() -> bool:
+            if self.last_plan is None:
+                raise RuntimeError("No plan is available. Press Plan Only or Plan + Execute first.")
+            duration = float(self.duration_sec.get())
+            return self._ensure_replay_node().execute(self.last_plan, duration)
+
+        self._run_worker("Execute Last Plan", work)
+
+    def plan_and_execute(self) -> None:
+        def work() -> bool:
+            plan, _, _, _ = self._plan_current()
+            duration = float(self.duration_sec.get())
+            return self._ensure_replay_node().execute(plan, duration)
+
+        self._run_worker("Plan + Execute", work)
+
+    def cartesian_h_a_b(self) -> None:
+        def work() -> bool:
+            (
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                duration,
+                _guard_enabled,
+                _guard_margin,
+                _twist_deg,
+            ) = self._numbers()
+            current_joint_state = self._read_current_joint_state()
+            try:
+                h_pose = self._current_cartesian_link_pose_from_tf()
+                h_source = "tf"
+            except RuntimeError as exc:
+                planner = self._ensure_planner()
+                current_positions = self._joint_state_msg_to_positions(current_joint_state)
+                h_pose = self._grasp_pose_from_joint_positions(planner, current_positions)
+                h_source = f"curobo_fk_fallback({exc})"
+
+            client = self._ensure_cartesian_path_client()
+            if not client.wait_for_service(timeout_sec=5.0):
+                raise RuntimeError("compute_cartesian_path service was not found. Start MoveIt/RViz first.")
+
+            start = time.monotonic()
+            h_xyz = np.array([h_pose.position.x, h_pose.position.y, h_pose.position.z], dtype=float)
+            valid_candidates: list[dict[str, object]] = []
+            last_error = ""
+            for gripper_x_sign in CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS:
+                b_pos, _c_pos, quat_xyzw, entry = target_b_c_pose(
+                    target,
+                    distance,
+                    stem_spin,
+                    taught_spin,
+                    right_offset,
+                    left_offset,
+                    approach_sign=1.0,
+                    gripper_x_sign=gripper_x_sign,
+                )
+                tomato_rotation = np.array(entry["tomato_rotation"], dtype=float)
+                approach_axis = float(entry.get("approach_sign", 1.0)) * tomato_rotation[:, 1]
+                a_pose = self._cartesian_a_pose(h_pose, b_pos, quat_xyzw, approach_axis)
+                b_pose = self._pose_from_xyz_quat(b_pos, quat_xyzw)
+
+                request = GetCartesianPath.Request()
+                request.header.frame_id = CARTESIAN_BASE_FRAME
+                request.header.stamp = self._ensure_replay_node().get_clock().now().to_msg()
+                # Match moveit_harvest_sequence.py: let MoveIt use its current state monitor.
+                request.start_state.is_diff = True
+                request.group_name = CARTESIAN_GROUP_NAME
+                request.link_name = CARTESIAN_LINK_NAME
+                request.waypoints = [a_pose, b_pose]
+                request.max_step = CARTESIAN_MAX_STEP
+                request.jump_threshold = 0.0
+                request.prismatic_jump_threshold = 0.0
+                request.revolute_jump_threshold = 0.0
+                request.avoid_collisions = True
+
+                future = client.call_async(request)
+                rclpy.spin_until_future_complete(self._ensure_replay_node(), future, timeout_sec=8.0)
+                if not future.done():
+                    raise RuntimeError("compute_cartesian_path did not return within 8.0s.")
+                response = future.result()
+                if response is None:
+                    raise RuntimeError("compute_cartesian_path returned no response.")
+
+                trajectory = response.solution.joint_trajectory
+                point_count = len(trajectory.points)
+                fraction = float(response.fraction)
+                success = response.error_code.val == 1 and fraction >= CARTESIAN_FRACTION_THRESHOLD and point_count > 0
+                duration_sec = self._joint_trajectory_duration_sec(trajectory)
+                path_deg = self._joint_trajectory_total_path_deg(trajectory)
+                a_xyz = np.array([a_pose.position.x, a_pose.position.y, a_pose.position.z], dtype=float)
+                b_xyz = np.array([b_pose.position.x, b_pose.position.y, b_pose.position.z], dtype=float)
+                self.worker_queue.put(
+                    (
+                        "log",
+                        "Cartesian H->A->B candidate "
+                        f"idx={entry['index']} side={entry['side']} "
+                        f"gripper_x_sign={gripper_x_sign:+.0f} success={success} "
+                        f"error_code={response.error_code.val} fraction={fraction:.3f}/{CARTESIAN_FRACTION_THRESHOLD:.3f} "
+                        f"points={point_count} duration={duration_sec:.3f}s path={path_deg:.1f}deg "
+                        f"H_source={h_source} "
+                        f"H=({h_xyz[0]:.4f},{h_xyz[1]:.4f},{h_xyz[2]:.4f}) "
+                        f"A=({a_xyz[0]:.4f},{a_xyz[1]:.4f},{a_xyz[2]:.4f}) "
+                        f"B=({b_xyz[0]:.4f},{b_xyz[1]:.4f},{b_xyz[2]:.4f})",
+                    )
+                )
+                if not success:
+                    last_error = (
+                        f"gripper_x_sign={gripper_x_sign:+.0f} "
+                        f"error_code={response.error_code.val} fraction={fraction:.3f} points={point_count}"
+                    )
+                    continue
+                valid_candidates.append(
+                    {
+                        "entry": entry,
+                        "trajectory": trajectory,
+                        "duration_sec": duration_sec,
+                        "point_count": point_count,
+                        "path_deg": path_deg,
+                        "gripper_x_sign": gripper_x_sign,
+                    }
+                )
+
+            if not valid_candidates:
+                raise RuntimeError("Cartesian H->A->B path failed for all gripper_x_sign candidates. " + last_error)
+
+            selected = min(
+                valid_candidates,
+                key=lambda item: (
+                    float(item["duration_sec"]) if float(item["duration_sec"]) > 0.0 else float(item["point_count"]),
+                    float(item["path_deg"]),
+                ),
+            )
+            trajectory = selected["trajectory"]
+            entry = selected["entry"]
+            self.worker_queue.put(
+                (
+                    "log",
+                    "Selected Cartesian H->A->B candidate "
+                    f"idx={entry['index']} side={entry['side']} "
+                    f"gripper_x_sign={float(selected['gripper_x_sign']):+.0f} "
+                    f"duration={float(selected['duration_sec']):.3f}s points={int(selected['point_count'])} "
+                    f"path={float(selected['path_deg']):.1f}deg "
+                    f"valid={len(valid_candidates)}/{len(CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS)} "
+                    f"wall={time.monotonic() - start:.3f}s",
+                )
+            )
+
+            self._retime_joint_trajectory(trajectory, max(0.5, duration))
+            maybe_plan = self._robot_trajectory_to_numpy(trajectory)
+            if maybe_plan is not None:
+                self.last_plan = maybe_plan
+            return self._execute_robot_trajectory(trajectory)
+
+        self._run_worker("Cartesian H->A->B", work)
+
+    def plan_harvest_home(self) -> None:
+        def work() -> bool:
+            (
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                duration,
+                guard_enabled,
+                guard_margin,
+                twist_deg,
+            ) = self._numbers()
+            planner = self._ensure_planner()
+            start = time.monotonic()
+            plan, info = planner.plan_b_c_harvest_home(
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                guard_enabled,
+                guard_margin,
+                twist_deg,
+            )
+            self.last_plan = plan
+            total_duration = max(1.0, duration) * 3.0 + 1.0
+            b = info["B"]
+            c = info["C"]
+            self.worker_queue.put(
+                (
+                    "log",
+                    "B->C harvest-home plan ok "
+                    f"idx={info['index']} side={info['side']} points={info['points']} "
+                    f"wall={time.monotonic() - start:.3f}s "
+                    f"B_solve={info['B_solve_time']:.3f}s C_solve={info['C_solve_time']:.3f}s "
+                    f"home_solve={info['home_solve_time']:.3f}s "
+                    f"B=({b[0]:.4f},{b[1]:.4f},{b[2]:.4f}) "
+                    f"C=({c[0]:.4f},{c[1]:.4f},{c[2]:.4f}) "
+                    f"{info['B_guard']} / {info['home_guard']}",
+                )
+            )
+            return self._ensure_replay_node().execute(plan, total_duration)
+
+        self._run_worker("B->C Harvest Home", work)
+
+    def home(self) -> None:
+        def work() -> bool:
+            duration = float(self.duration_sec.get())
+            plan = np.array([HOME], dtype=float)
+            return self._ensure_replay_node().execute(plan, duration)
+
+        self._run_worker("Home", work)
+
+    def _poll_worker_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.worker_queue.get_nowait()
+                if kind == "log":
+                    self.log(str(payload))
+                elif kind == "ok":
+                    label, result = payload
+                    self.log(f"{label} done: {result}")
+                    self.set_busy(False, f"{label} done.")
+                elif kind == "error":
+                    label, exc = payload
+                    self.log(f"{label} failed: {exc}")
+                    self.set_busy(False, f"{label} failed.")
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_worker_queue)
+
+    def _on_close(self) -> None:
+        if self.replay_node is not None:
+            self.replay_node.destroy_node()
+            self.replay_node = None
+        if self.tf_node is not None:
+            self.tf_node.destroy_node()
+            self.tf_node = None
+            self.tf_buffer = None
+            self.tf_listener = None
+        try:
+            rclpy.shutdown()
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo-root", default="/root/pybullet_ur_approach")
+    args = parser.parse_args()
+    rclpy.init()
+    root = tk.Tk()
+    CuroboBPoseGui(root, Path(args.repo_root).resolve())
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
