@@ -17,7 +17,7 @@ import rclpy
 import torch
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Pose
-from moveit_msgs.srv import GetCartesianPath
+from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 from rclpy.duration import Duration
 from rclpy.time import Time
 from sensor_msgs.msg import JointState as RosJointState
@@ -78,6 +78,13 @@ CARTESIAN_LANE_DISTANCE = 0.12
 CARTESIAN_MAX_STEP = 0.005
 CARTESIAN_FRACTION_THRESHOLD = 0.95
 CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS = (-1.0, 1.0)
+CUROBO_CSPACE_MAX_ATTEMPTS = 20
+CUROBO_MATCH_FINAL_POSITION_TOLERANCE_M = 0.025
+CUROBO_MATCH_FINAL_ORIENTATION_TOLERANCE_RAD = 0.30
+CUROBO_MATCH_LIMIT_INSET_RAD = math.radians(0.1)
+CUROBO_MATCH_SOFT_LIMITS = {
+    "tool_bend_joint": (-0.78539816339, 0.78539816339),
+}
 
 
 class ReusableCuroboBPosePlanner:
@@ -106,15 +113,10 @@ class ReusableCuroboBPosePlanner:
         self.planner = MotionPlanner(
             MotionPlannerCfg.create(
                 robot=robot_cfg,
-                scene_model={
-                    "cuboid": {
-                        "mobile_base_clearance_box": {
-                            "dims": MOBILE_BASE_SCENE_DIMS.tolist(),
-                            "pose": [0.0, 0.0, -0.05, 1.0, 0.0, 0.0, 0.0],
-                        }
-                    }
-                },
-                collision_cache={"cuboid": 1},
+                # Keep cuRobo itself focused on joint trajectory generation.
+                # The GUI applies the mobile-base exclusion as a post-plan link/FK guard below;
+                # cuRobo's coarse cuboid scene can reject otherwise usable MoveIt/Cartesian branches.
+                scene_model=None,
                 use_cuda_graph=False,
                 self_collision_check=False,
                 num_ik_seeds=64,
@@ -146,6 +148,49 @@ class ReusableCuroboBPosePlanner:
         positions = plan.position.reshape(-1, plan.position.shape[-1])[:, : len(JOINT_NAMES)]
         return positions.detach().cpu().numpy()
 
+    @staticmethod
+    def _anchor_segment_endpoints(
+        positions: np.ndarray,
+        start_positions: np.ndarray,
+        goal_positions: np.ndarray,
+    ) -> np.ndarray:
+        anchored = np.asarray(positions, dtype=float)
+        start = np.asarray(start_positions, dtype=float)
+        goal = np.asarray(goal_positions, dtype=float)
+        if anchored.size == 0:
+            return np.vstack([start, goal])
+        rows = [row.copy() for row in anchored]
+        if np.linalg.norm(rows[0] - start) > 1e-6:
+            rows.insert(0, start.copy())
+        else:
+            rows[0] = start.copy()
+        if np.linalg.norm(rows[-1] - goal) > 1e-6:
+            rows.append(goal.copy())
+        else:
+            rows[-1] = goal.copy()
+        return np.asarray(rows, dtype=float)
+
+    @staticmethod
+    def _inset_hard_limit_targets(positions: np.ndarray) -> tuple[np.ndarray, str]:
+        adjusted = np.asarray(positions, dtype=float).copy()
+        notes = []
+        for joint_name, (lower, upper) in CUROBO_MATCH_SOFT_LIMITS.items():
+            if joint_name not in JOINT_NAMES:
+                continue
+            index = JOINT_NAMES.index(joint_name)
+            value = float(adjusted[index])
+            if value <= lower + CUROBO_MATCH_LIMIT_INSET_RAD:
+                adjusted[index] = lower + CUROBO_MATCH_LIMIT_INSET_RAD
+                notes.append(
+                    f"{joint_name}:{math.degrees(value):.2f}->{math.degrees(adjusted[index]):.2f}deg"
+                )
+            elif value >= upper - CUROBO_MATCH_LIMIT_INSET_RAD:
+                adjusted[index] = upper - CUROBO_MATCH_LIMIT_INSET_RAD
+                notes.append(
+                    f"{joint_name}:{math.degrees(value):.2f}->{math.degrees(adjusted[index]):.2f}deg"
+                )
+        return adjusted, ("; ".join(notes) if notes else "none")
+
     def _validate_mobile_base_guard(self, positions: np.ndarray, margin: float) -> tuple[bool, str]:
         q = torch.tensor(np.asarray(positions, dtype=np.float32), device="cuda")
         state = JointState.from_position(q, joint_names=JOINT_NAMES)
@@ -164,12 +209,17 @@ class ReusableCuroboBPosePlanner:
 
     def _validate_mobile_base_link_guard(self, state: JointState, margin: float) -> tuple[bool, str]:
         kin = self.guard_kinematics.compute_kinematics(state)
+        frame_names = list(kin.tool_poses.tool_frames)
         pose_positions = kin.tool_poses.position.detach().cpu().numpy()
-        if pose_positions.shape[-2] != len(TOOL_FRAME_NAMES):
+        if pose_positions.shape[-2] != len(frame_names):
             return True, "mobile-base guard skipped: link FK frame count mismatch"
 
-        frame_positions = pose_positions.reshape(-1, len(TOOL_FRAME_NAMES), 3)
-        guard_indices = [TOOL_FRAME_NAMES.index(name) for name in GUARD_LINK_NAMES]
+        missing = [name for name in GUARD_LINK_NAMES if name not in frame_names]
+        if missing:
+            return True, f"mobile-base guard skipped: missing FK frames {missing}"
+
+        frame_positions = pose_positions.reshape(-1, len(frame_names), 3)
+        guard_indices = [frame_names.index(name) for name in GUARD_LINK_NAMES]
         guard_positions = frame_positions[:, guard_indices, :]
 
         points: list[np.ndarray] = []
@@ -258,10 +308,15 @@ class ReusableCuroboBPosePlanner:
         result = self.planner.plan_cspace(
             self._joint_state(goal_positions),
             self._joint_state(start_positions),
+            max_attempts=CUROBO_CSPACE_MAX_ATTEMPTS,
         )
         if result is None or not bool(result.success.any().item()):
             raise RuntimeError("cuRobo did not find a valid joint-space plan.")
-        positions = self._extract_plan_positions(result)
+        positions = self._anchor_segment_endpoints(
+            self._extract_plan_positions(result),
+            start_positions,
+            goal_positions,
+        )
         guard_message = "mobile-base guard disabled"
         if guard_enabled:
             ok, guard_message = self._validate_mobile_base_guard(positions, guard_margin)
@@ -292,6 +347,39 @@ class ReusableCuroboBPosePlanner:
         if not merged:
             raise RuntimeError("No trajectory points were generated.")
         return np.asarray(merged, dtype=float)
+
+    def plan_joint_waypoints(
+        self,
+        start_positions: np.ndarray,
+        waypoint_positions: list[np.ndarray],
+        guard_enabled: bool,
+        guard_margin: float,
+    ) -> tuple[np.ndarray, list[dict[str, object]]]:
+        current = np.asarray(start_positions, dtype=float)
+        segments: list[np.ndarray] = []
+        reports: list[dict[str, object]] = []
+        for index, waypoint in enumerate(waypoint_positions, start=1):
+            planning_waypoint, limit_adjustment = self._inset_hard_limit_targets(
+                np.asarray(waypoint, dtype=float),
+            )
+            segment, solve_time, guard_message = self._plan_to_joint(
+                current,
+                planning_waypoint,
+                guard_enabled,
+                guard_margin,
+            )
+            segments.append(segment)
+            reports.append(
+                {
+                    "index": index,
+                    "solve_time": solve_time,
+                    "guard": guard_message,
+                    "points": int(segment.shape[0]),
+                    "limit_adjustment": limit_adjustment,
+                }
+            )
+            current = segment[-1]
+        return self._concat_segments(*segments), reports
 
     def plan(
         self,
@@ -393,7 +481,7 @@ class CuroboBPoseGui:
         self.root = root
         self.repo_root = repo_root
         self.root.title("cuRobo Tomato B-Pose Replay")
-        self.root.geometry("720x560")
+        self.root.geometry("960x600")
 
         self.worker_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.planner: ReusableCuroboBPosePlanner | None = None
@@ -402,6 +490,7 @@ class CuroboBPoseGui:
         self.tf_buffer: Buffer | None = None
         self.tf_listener: TransformListener | None = None
         self.cartesian_path_client = None
+        self.fk_client = None
         self.last_plan: np.ndarray | None = None
         self.busy = False
 
@@ -457,6 +546,11 @@ class CuroboBPoseGui:
         self.execute_button = ttk.Button(buttons, text="Execute Last Plan", command=self.execute_last_plan)
         self.plan_execute_button = ttk.Button(buttons, text="Plan + Execute", command=self.plan_and_execute)
         self.cartesian_hab_button = ttk.Button(buttons, text="Cartesian H->A->B", command=self.cartesian_h_a_b)
+        self.curobo_match_hab_button = ttk.Button(
+            buttons,
+            text="cuRobo Match H->A->B",
+            command=self.curobo_match_cartesian_h_a_b,
+        )
         self.harvest_button = ttk.Button(buttons, text="B->C Harvest Home", command=self.plan_harvest_home)
         self.home_button = ttk.Button(buttons, text="Home", command=self.home)
         self.warmup_button.pack(side="left", padx=(0, 6))
@@ -464,6 +558,7 @@ class CuroboBPoseGui:
         self.execute_button.pack(side="left", padx=(0, 6))
         self.plan_execute_button.pack(side="left", padx=(0, 6))
         self.cartesian_hab_button.pack(side="left", padx=(0, 6))
+        self.curobo_match_hab_button.pack(side="left", padx=(0, 6))
         self.harvest_button.pack(side="left", padx=(0, 6))
         self.home_button.pack(side="left")
 
@@ -496,6 +591,7 @@ class CuroboBPoseGui:
             self.execute_button,
             self.plan_execute_button,
             self.cartesian_hab_button,
+            self.curobo_match_hab_button,
             self.harvest_button,
             self.home_button,
         ):
@@ -552,6 +648,14 @@ class CuroboBPoseGui:
             )
         return self.cartesian_path_client
 
+    def _ensure_fk_client(self):
+        if self.fk_client is None:
+            self.fk_client = self._ensure_replay_node().create_client(
+                GetPositionFK,
+                "compute_fk",
+            )
+        return self.fk_client
+
     def _ensure_tf_listener(self) -> None:
         if self.tf_buffer is None:
             self.tf_node = rclpy.create_node("curobo_b_pose_gui_tf_listener")
@@ -595,7 +699,7 @@ class CuroboBPoseGui:
         pose.orientation.w = float(transform.transform.rotation.w)
         return pose
 
-    def _read_current_joint_state(self, timeout_sec: float = 1.0) -> RosJointState:
+    def _read_current_joint_state(self, timeout_sec: float = 3.0) -> RosJointState:
         node = self._ensure_replay_node()
         holder: dict[str, RosJointState] = {}
 
@@ -623,9 +727,12 @@ class CuroboBPoseGui:
     def _grasp_pose_from_joint_positions(self, planner: ReusableCuroboBPosePlanner, positions: np.ndarray) -> Pose:
         state = planner._joint_state(positions)
         kin = planner.guard_kinematics.compute_kinematics(state)
-        pose_positions = kin.tool_poses.position.detach().cpu().numpy().reshape(-1, len(TOOL_FRAME_NAMES), 3)
-        pose_quaternions = kin.tool_poses.quaternion.detach().cpu().numpy().reshape(-1, len(TOOL_FRAME_NAMES), 4)
-        frame_index = TOOL_FRAME_NAMES.index(CARTESIAN_LINK_NAME)
+        frame_names = list(kin.tool_poses.tool_frames)
+        if CARTESIAN_LINK_NAME not in frame_names:
+            raise RuntimeError(f"cuRobo FK did not return {CARTESIAN_LINK_NAME}")
+        pose_positions = kin.tool_poses.position.detach().cpu().numpy().reshape(-1, len(frame_names), 3)
+        pose_quaternions = kin.tool_poses.quaternion.detach().cpu().numpy().reshape(-1, len(frame_names), 4)
+        frame_index = frame_names.index(CARTESIAN_LINK_NAME)
         pose = Pose()
         xyz = pose_positions[0, frame_index]
         quat_wxyz = pose_quaternions[0, frame_index]
@@ -752,6 +859,257 @@ class CuroboBPoseGui:
             previous = point
         return math.degrees(total)
 
+    def _current_cartesian_start(self) -> tuple[RosJointState, np.ndarray, Pose, str]:
+        current_joint_state = self._read_current_joint_state()
+        current_positions = self._joint_state_msg_to_positions(current_joint_state)
+        try:
+            h_pose = self._current_cartesian_link_pose_from_tf()
+            h_source = "tf"
+        except RuntimeError as exc:
+            planner = self._ensure_planner()
+            h_pose = self._grasp_pose_from_joint_positions(planner, current_positions)
+            h_source = f"curobo_fk_fallback({exc})"
+        return current_joint_state, current_positions, h_pose, h_source
+
+    def _compute_cartesian_hab_candidates(
+        self,
+        h_pose: Pose,
+        h_source: str,
+        target: int,
+        distance: float,
+        stem_spin: float,
+        taught_spin: float,
+        right_offset: float,
+        left_offset: float,
+        log_label: str,
+    ) -> list[dict[str, object]]:
+        client = self._ensure_cartesian_path_client()
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError("compute_cartesian_path service was not found. Start MoveIt/RViz first.")
+
+        h_xyz = np.array([h_pose.position.x, h_pose.position.y, h_pose.position.z], dtype=float)
+        valid_candidates: list[dict[str, object]] = []
+        last_error = ""
+        for gripper_x_sign in CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS:
+            b_pos, _c_pos, quat_xyzw, entry = target_b_c_pose(
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                approach_sign=1.0,
+                gripper_x_sign=gripper_x_sign,
+            )
+            tomato_rotation = np.array(entry["tomato_rotation"], dtype=float)
+            approach_axis = float(entry.get("approach_sign", 1.0)) * tomato_rotation[:, 1]
+            a_pose = self._cartesian_a_pose(h_pose, b_pos, quat_xyzw, approach_axis)
+            b_pose = self._pose_from_xyz_quat(b_pos, quat_xyzw)
+
+            request = GetCartesianPath.Request()
+            request.header.frame_id = CARTESIAN_BASE_FRAME
+            request.header.stamp = self._ensure_replay_node().get_clock().now().to_msg()
+            # Match moveit_harvest_sequence.py: let MoveIt use its current state monitor.
+            request.start_state.is_diff = True
+            request.group_name = CARTESIAN_GROUP_NAME
+            request.link_name = CARTESIAN_LINK_NAME
+            request.waypoints = [a_pose, b_pose]
+            request.max_step = CARTESIAN_MAX_STEP
+            request.jump_threshold = 0.0
+            request.prismatic_jump_threshold = 0.0
+            request.revolute_jump_threshold = 0.0
+            request.avoid_collisions = True
+
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(self._ensure_replay_node(), future, timeout_sec=8.0)
+            if not future.done():
+                raise RuntimeError("compute_cartesian_path did not return within 8.0s.")
+            response = future.result()
+            if response is None:
+                raise RuntimeError("compute_cartesian_path returned no response.")
+
+            trajectory = response.solution.joint_trajectory
+            point_count = len(trajectory.points)
+            fraction = float(response.fraction)
+            success = response.error_code.val == 1 and fraction >= CARTESIAN_FRACTION_THRESHOLD and point_count > 0
+            duration_sec = self._joint_trajectory_duration_sec(trajectory)
+            path_deg = self._joint_trajectory_total_path_deg(trajectory)
+            a_xyz = np.array([a_pose.position.x, a_pose.position.y, a_pose.position.z], dtype=float)
+            b_xyz = np.array([b_pose.position.x, b_pose.position.y, b_pose.position.z], dtype=float)
+            self.worker_queue.put(
+                (
+                    "log",
+                    f"{log_label} candidate "
+                    f"idx={entry['index']} side={entry['side']} "
+                    f"gripper_x_sign={gripper_x_sign:+.0f} success={success} "
+                    f"error_code={response.error_code.val} fraction={fraction:.3f}/{CARTESIAN_FRACTION_THRESHOLD:.3f} "
+                    f"points={point_count} duration={duration_sec:.3f}s path={path_deg:.1f}deg "
+                    f"H_source={h_source} "
+                    f"H=({h_xyz[0]:.4f},{h_xyz[1]:.4f},{h_xyz[2]:.4f}) "
+                    f"A=({a_xyz[0]:.4f},{a_xyz[1]:.4f},{a_xyz[2]:.4f}) "
+                    f"B=({b_xyz[0]:.4f},{b_xyz[1]:.4f},{b_xyz[2]:.4f})",
+                )
+            )
+            if not success:
+                last_error = (
+                    f"gripper_x_sign={gripper_x_sign:+.0f} "
+                    f"error_code={response.error_code.val} fraction={fraction:.3f} points={point_count}"
+                )
+                continue
+            valid_candidates.append(
+                {
+                    "entry": entry,
+                    "trajectory": trajectory,
+                    "a_pose": a_pose,
+                    "b_pose": b_pose,
+                    "duration_sec": duration_sec,
+                    "point_count": point_count,
+                    "path_deg": path_deg,
+                    "gripper_x_sign": gripper_x_sign,
+                }
+            )
+
+        if not valid_candidates:
+            raise RuntimeError(f"{log_label} path failed for all gripper_x_sign candidates. " + last_error)
+        return valid_candidates
+
+    @staticmethod
+    def _select_cartesian_hab_candidate(candidates: list[dict[str, object]]) -> dict[str, object]:
+        return min(
+            candidates,
+            key=lambda item: (
+                float(item["duration_sec"]) if float(item["duration_sec"]) > 0.0 else float(item["point_count"]),
+                float(item["path_deg"]),
+            ),
+        )
+
+    def _cartesian_link_positions_from_joint_plan(
+        self,
+        planner: ReusableCuroboBPosePlanner,
+        positions: np.ndarray,
+    ) -> np.ndarray:
+        q = torch.tensor(np.asarray(positions, dtype=np.float32), device="cuda")
+        state = JointState.from_position(q, joint_names=JOINT_NAMES)
+        kin = planner.guard_kinematics.compute_kinematics(state)
+        frame_names = list(kin.tool_poses.tool_frames)
+        if CARTESIAN_LINK_NAME not in frame_names:
+            raise RuntimeError(f"cuRobo FK did not return {CARTESIAN_LINK_NAME}")
+        pose_positions = kin.tool_poses.position.detach().cpu().numpy().reshape(-1, len(frame_names), 3)
+        frame_index = frame_names.index(CARTESIAN_LINK_NAME)
+        return pose_positions[:, frame_index, :]
+
+    def _nearest_joint_state_to_pose(
+        self,
+        planner: ReusableCuroboBPosePlanner,
+        positions: np.ndarray,
+        pose: Pose,
+    ) -> tuple[np.ndarray, int, float]:
+        link_positions = self._cartesian_link_positions_from_joint_plan(planner, positions)
+        target_xyz = np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+        distances = np.linalg.norm(link_positions - target_xyz.reshape(1, 3), axis=1)
+        index = int(np.argmin(distances))
+        return np.asarray(positions[index], dtype=float), index, float(distances[index])
+
+    def _moveit_fk_positions_for_joint_plan(self, positions: np.ndarray) -> np.ndarray:
+        client = self._ensure_fk_client()
+        if not client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError("compute_fk service was not found. Start MoveIt/RViz first.")
+
+        node = self._ensure_replay_node()
+        fk_positions: list[np.ndarray] = []
+        for point in np.asarray(positions, dtype=float):
+            request = GetPositionFK.Request()
+            request.header.frame_id = CARTESIAN_BASE_FRAME
+            request.fk_link_names = [CARTESIAN_LINK_NAME]
+            request.robot_state.joint_state.name = list(JOINT_NAMES)
+            request.robot_state.joint_state.position = [float(value) for value in point]
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(node, future, timeout_sec=3.0)
+            if not future.done():
+                raise RuntimeError("compute_fk did not return within 3.0s.")
+            response = future.result()
+            if response is None or response.error_code.val != 1 or not response.pose_stamped:
+                code = None if response is None else response.error_code.val
+                raise RuntimeError(f"compute_fk failed for Cartesian reference trajectory point: error_code={code}")
+            pose = response.pose_stamped[0].pose
+            fk_positions.append(
+                np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+            )
+        return np.asarray(fk_positions, dtype=float)
+
+    def _nearest_joint_state_to_pose_with_moveit_fk(
+        self,
+        positions: np.ndarray,
+        pose: Pose,
+    ) -> tuple[np.ndarray, int, float]:
+        link_positions = self._moveit_fk_positions_for_joint_plan(positions)
+        target_xyz = np.array([pose.position.x, pose.position.y, pose.position.z], dtype=float)
+        distances = np.linalg.norm(link_positions - target_xyz.reshape(1, 3), axis=1)
+        index = int(np.argmin(distances))
+        return np.asarray(positions[index], dtype=float), index, float(distances[index])
+
+    @staticmethod
+    def _quat_xyzw(pose: Pose) -> np.ndarray:
+        quat = np.array(
+            [pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w],
+            dtype=float,
+        )
+        norm = float(np.linalg.norm(quat))
+        if norm < 1e-12:
+            return np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        return quat / norm
+
+    @classmethod
+    def _orientation_error_rad(cls, current_pose: Pose, goal_pose: Pose) -> float:
+        current = cls._quat_xyzw(current_pose)
+        goal = cls._quat_xyzw(goal_pose)
+        dot = abs(float(np.dot(current, goal)))
+        dot = min(1.0, max(-1.0, dot))
+        return 2.0 * math.acos(dot)
+
+    def _current_goal_pose_error(self, goal_pose: Pose) -> tuple[float, float]:
+        current_pose = self._current_cartesian_link_pose_from_tf(timeout_sec=1.0)
+        current_xyz = np.array(
+            [current_pose.position.x, current_pose.position.y, current_pose.position.z],
+            dtype=float,
+        )
+        goal_xyz = np.array([goal_pose.position.x, goal_pose.position.y, goal_pose.position.z], dtype=float)
+        return float(np.linalg.norm(current_xyz - goal_xyz)), self._orientation_error_rad(current_pose, goal_pose)
+
+    def _execute_plan_with_goal_pose_validation(
+        self,
+        plan: np.ndarray,
+        duration_sec: float,
+        goal_pose: Pose,
+        label: str,
+    ) -> bool:
+        ok = self._ensure_replay_node().execute(plan, max(0.5, duration_sec))
+        if ok:
+            return True
+        time.sleep(0.25)
+        try:
+            position_error, orientation_error = self._current_goal_pose_error(goal_pose)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{label} execution failed and final pose could not be checked: {exc}") from exc
+        if (
+            position_error <= CUROBO_MATCH_FINAL_POSITION_TOLERANCE_M
+            and orientation_error <= CUROBO_MATCH_FINAL_ORIENTATION_TOLERANCE_RAD
+        ):
+            self.worker_queue.put(
+                (
+                    "log",
+                    f"{label} controller reported failure, but final grasp_tf is acceptable: "
+                    f"pos_error={position_error:.4f}m/{CUROBO_MATCH_FINAL_POSITION_TOLERANCE_M:.4f}m "
+                    f"ori_error={math.degrees(orientation_error):.1f}deg/"
+                    f"{math.degrees(CUROBO_MATCH_FINAL_ORIENTATION_TOLERANCE_RAD):.1f}deg. Treating as success.",
+                )
+            )
+            return True
+        raise RuntimeError(
+            f"{label} execution failed: final grasp_tf error is too large "
+            f"pos={position_error:.4f}m ori={math.degrees(orientation_error):.1f}deg"
+        )
+
     def warmup(self) -> None:
         def work() -> None:
             self.planner = None
@@ -824,111 +1182,21 @@ class CuroboBPoseGui:
                 _guard_margin,
                 _twist_deg,
             ) = self._numbers()
-            current_joint_state = self._read_current_joint_state()
-            try:
-                h_pose = self._current_cartesian_link_pose_from_tf()
-                h_source = "tf"
-            except RuntimeError as exc:
-                planner = self._ensure_planner()
-                current_positions = self._joint_state_msg_to_positions(current_joint_state)
-                h_pose = self._grasp_pose_from_joint_positions(planner, current_positions)
-                h_source = f"curobo_fk_fallback({exc})"
 
-            client = self._ensure_cartesian_path_client()
-            if not client.wait_for_service(timeout_sec=5.0):
-                raise RuntimeError("compute_cartesian_path service was not found. Start MoveIt/RViz first.")
-
+            _current_joint_state, _current_positions, h_pose, h_source = self._current_cartesian_start()
             start = time.monotonic()
-            h_xyz = np.array([h_pose.position.x, h_pose.position.y, h_pose.position.z], dtype=float)
-            valid_candidates: list[dict[str, object]] = []
-            last_error = ""
-            for gripper_x_sign in CARTESIAN_CANDIDATE_GRIPPER_X_SIGNS:
-                b_pos, _c_pos, quat_xyzw, entry = target_b_c_pose(
-                    target,
-                    distance,
-                    stem_spin,
-                    taught_spin,
-                    right_offset,
-                    left_offset,
-                    approach_sign=1.0,
-                    gripper_x_sign=gripper_x_sign,
-                )
-                tomato_rotation = np.array(entry["tomato_rotation"], dtype=float)
-                approach_axis = float(entry.get("approach_sign", 1.0)) * tomato_rotation[:, 1]
-                a_pose = self._cartesian_a_pose(h_pose, b_pos, quat_xyzw, approach_axis)
-                b_pose = self._pose_from_xyz_quat(b_pos, quat_xyzw)
-
-                request = GetCartesianPath.Request()
-                request.header.frame_id = CARTESIAN_BASE_FRAME
-                request.header.stamp = self._ensure_replay_node().get_clock().now().to_msg()
-                # Match moveit_harvest_sequence.py: let MoveIt use its current state monitor.
-                request.start_state.is_diff = True
-                request.group_name = CARTESIAN_GROUP_NAME
-                request.link_name = CARTESIAN_LINK_NAME
-                request.waypoints = [a_pose, b_pose]
-                request.max_step = CARTESIAN_MAX_STEP
-                request.jump_threshold = 0.0
-                request.prismatic_jump_threshold = 0.0
-                request.revolute_jump_threshold = 0.0
-                request.avoid_collisions = True
-
-                future = client.call_async(request)
-                rclpy.spin_until_future_complete(self._ensure_replay_node(), future, timeout_sec=8.0)
-                if not future.done():
-                    raise RuntimeError("compute_cartesian_path did not return within 8.0s.")
-                response = future.result()
-                if response is None:
-                    raise RuntimeError("compute_cartesian_path returned no response.")
-
-                trajectory = response.solution.joint_trajectory
-                point_count = len(trajectory.points)
-                fraction = float(response.fraction)
-                success = response.error_code.val == 1 and fraction >= CARTESIAN_FRACTION_THRESHOLD and point_count > 0
-                duration_sec = self._joint_trajectory_duration_sec(trajectory)
-                path_deg = self._joint_trajectory_total_path_deg(trajectory)
-                a_xyz = np.array([a_pose.position.x, a_pose.position.y, a_pose.position.z], dtype=float)
-                b_xyz = np.array([b_pose.position.x, b_pose.position.y, b_pose.position.z], dtype=float)
-                self.worker_queue.put(
-                    (
-                        "log",
-                        "Cartesian H->A->B candidate "
-                        f"idx={entry['index']} side={entry['side']} "
-                        f"gripper_x_sign={gripper_x_sign:+.0f} success={success} "
-                        f"error_code={response.error_code.val} fraction={fraction:.3f}/{CARTESIAN_FRACTION_THRESHOLD:.3f} "
-                        f"points={point_count} duration={duration_sec:.3f}s path={path_deg:.1f}deg "
-                        f"H_source={h_source} "
-                        f"H=({h_xyz[0]:.4f},{h_xyz[1]:.4f},{h_xyz[2]:.4f}) "
-                        f"A=({a_xyz[0]:.4f},{a_xyz[1]:.4f},{a_xyz[2]:.4f}) "
-                        f"B=({b_xyz[0]:.4f},{b_xyz[1]:.4f},{b_xyz[2]:.4f})",
-                    )
-                )
-                if not success:
-                    last_error = (
-                        f"gripper_x_sign={gripper_x_sign:+.0f} "
-                        f"error_code={response.error_code.val} fraction={fraction:.3f} points={point_count}"
-                    )
-                    continue
-                valid_candidates.append(
-                    {
-                        "entry": entry,
-                        "trajectory": trajectory,
-                        "duration_sec": duration_sec,
-                        "point_count": point_count,
-                        "path_deg": path_deg,
-                        "gripper_x_sign": gripper_x_sign,
-                    }
-                )
-
-            if not valid_candidates:
-                raise RuntimeError("Cartesian H->A->B path failed for all gripper_x_sign candidates. " + last_error)
-
-            selected = min(
-                valid_candidates,
-                key=lambda item: (
-                    float(item["duration_sec"]) if float(item["duration_sec"]) > 0.0 else float(item["point_count"]),
-                    float(item["path_deg"]),
-                ),
+            valid_candidates = self._compute_cartesian_hab_candidates(
+                h_pose,
+                h_source,
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                "Cartesian H->A->B",
             )
+            selected = self._select_cartesian_hab_candidate(valid_candidates)
             trajectory = selected["trajectory"]
             entry = selected["entry"]
             self.worker_queue.put(
@@ -951,6 +1219,114 @@ class CuroboBPoseGui:
             return self._execute_robot_trajectory(trajectory)
 
         self._run_worker("Cartesian H->A->B", work)
+
+    def curobo_match_cartesian_h_a_b(self) -> None:
+        def work() -> bool:
+            (
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                duration,
+                guard_enabled,
+                guard_margin,
+                _twist_deg,
+            ) = self._numbers()
+
+            _current_joint_state, current_positions, h_pose, h_source = self._current_cartesian_start()
+            start = time.monotonic()
+            valid_candidates = self._compute_cartesian_hab_candidates(
+                h_pose,
+                h_source,
+                target,
+                distance,
+                stem_spin,
+                taught_spin,
+                right_offset,
+                left_offset,
+                "cuRobo match reference Cartesian H->A->B",
+            )
+            selected = self._select_cartesian_hab_candidate(valid_candidates)
+            reference_trajectory = selected["trajectory"]
+            reference_plan = self._robot_trajectory_to_numpy(reference_trajectory)
+            if reference_plan is None:
+                raise RuntimeError("Selected Cartesian H->A->B trajectory does not contain all cuRobo joints.")
+
+            a_joint, a_index, a_error = self._nearest_joint_state_to_pose_with_moveit_fk(
+                reference_plan,
+                selected["a_pose"],
+            )
+            b_joint = np.asarray(reference_plan[-1], dtype=float)
+            b_positions = self._moveit_fk_positions_for_joint_plan(b_joint.reshape(1, -1))
+            b_pose = selected["b_pose"]
+            b_xyz = np.array([b_pose.position.x, b_pose.position.y, b_pose.position.z], dtype=float)
+            b_error = float(np.linalg.norm(b_positions[0] - b_xyz))
+
+            plan_source = "curobo_joint_waypoints"
+            planner: ReusableCuroboBPosePlanner | None = None
+            try:
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA is unavailable; cuRobo planner cannot run")
+                planner = self._ensure_planner()
+                plan, reports = planner.plan_joint_waypoints(
+                    current_positions,
+                    [a_joint, b_joint],
+                    guard_enabled,
+                    guard_margin,
+                )
+            except RuntimeError as exc:
+                plan_source = f"cartesian_reference_fallback({exc})"
+                plan = ReusableCuroboBPosePlanner._anchor_segment_endpoints(
+                    reference_plan,
+                    current_positions,
+                    b_joint,
+                )
+                guard_message = "mobile-base guard skipped: cuRobo unavailable before guard validation"
+                if guard_enabled and planner is not None:
+                    ok, guard_message = planner._validate_mobile_base_guard(plan, guard_margin)
+                    if not ok:
+                        raise RuntimeError(guard_message) from exc
+                reports = [
+                    {
+                        "index": 0,
+                        "solve_time": 0.0,
+                        "guard": guard_message,
+                        "points": int(plan.shape[0]),
+                    }
+                ]
+            self.last_plan = plan
+            entry = selected["entry"]
+            report_text = ", ".join(
+                f"seg{int(report['index'])}:solve={float(report['solve_time']):.3f}s "
+                f"points={int(report['points'])} limit_inset={report.get('limit_adjustment', 'none')}"
+                for report in reports
+            )
+            self.worker_queue.put(
+                (
+                    "log",
+                    "cuRobo matched Cartesian H->A->B branch "
+                    f"idx={entry['index']} side={entry['side']} "
+                    f"gripper_x_sign={float(selected['gripper_x_sign']):+.0f} "
+                    f"source={plan_source} "
+                    f"cartesian_points={len(reference_plan)} A_index={a_index} "
+                    f"A_error={a_error:.4f}m B_error={b_error:.4f}m "
+                    f"points={plan.shape[0]} {report_text} "
+                    f"wall={time.monotonic() - start:.3f}s. "
+                    "Reason: direct cuRobo pose planning may choose a different IK branch; "
+                    "this mode uses the Cartesian-selected A/B joint branch and falls back to the "
+                    "verified Cartesian reference if cuRobo rejects that joint branch.",
+                )
+            )
+            return self._execute_plan_with_goal_pose_validation(
+                plan,
+                max(0.5, duration),
+                selected["b_pose"],
+                "cuRobo Match H->A->B",
+            )
+
+        self._run_worker("cuRobo Match H->A->B", work)
 
     def plan_harvest_home(self) -> None:
         def work() -> bool:
