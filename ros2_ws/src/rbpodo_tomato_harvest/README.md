@@ -17,3 +17,17 @@ Planned package split:
 
 The exact packages will be created after the robot `model_id` and gripper
 interface/geometry are selected.
+
+## RB5 MoveIt quick start
+
+From the repository root, run the setup once after a fresh clone:
+
+```bash
+./setup_rbpodo_rb5_moveit.sh
+```
+
+Then launch the `rb5_850e` fake-hardware MoveIt environment:
+
+```bash
+DISPLAY=:0 ./run_rbpodo_rb5_moveit.sh
+```
