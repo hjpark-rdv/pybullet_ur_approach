@@ -35,14 +35,14 @@ JOINT_NAMES = [
 ]
 
 HOME = [
-    -1.4697272500599503,
-    -1.709368339146288,
-    1.7815454700655498,
-    1.5296236766370754,
-    1.5714380175053146,
-    -0.07934115505435917,
-    0.7853274181506107,
-    0.00013821118953632447,
+    -1.4379491029641744,
+    -1.1907401577003016,
+    -2.116742584205267,
+    -1.3810410438314462,
+    1.5765461198564021,
+    -8.504489148035646e-05,
+    0.6673960827876584,
+    0.035107627975484376,
 ]
 
 PALM_DEPTH = 0.012
@@ -209,6 +209,7 @@ def tomato_layout_entry(
     taught_tomato_z_spin_deg: float,
     right_tomato_z_spin_offset_deg: float,
     left_tomato_z_spin_offset_deg: float,
+    base_y_shift: float = 0.0,
 ) -> dict[str, object]:
     if target_index < 0 or target_index >= len(TOMATO_SPECS):
         raise ValueError(f"target tomato index must be 0..{len(TOMATO_SPECS) - 1}")
@@ -221,8 +222,9 @@ def tomato_layout_entry(
     base_branch_start = branch_start_for_down_angle(main_start, main_end, base_tomato_pos)
     main_axis = normalize(main_end - main_start)
     main_spin = axis_angle_matrix(main_axis, math.radians(float(tomato_z_spin_deg)))
-    tomato_pos = main_start + main_spin @ (base_tomato_pos - main_start)
-    branch_start = main_start + main_spin @ (base_branch_start - main_start)
+    target_shift = np.array([0.0, float(base_y_shift), 0.0], dtype=float)
+    tomato_pos = main_start + main_spin @ (base_tomato_pos - main_start) + target_shift
+    branch_start = main_start + main_spin @ (base_branch_start - main_start) + target_shift
     base_stem_axis = target_stem_axis(base_tomato_pos)
     is_left = is_left_of_vine_from_robot(branch_start, tomato_pos)
     local_z_spin = float(taught_tomato_z_spin_deg) + (
@@ -249,6 +251,7 @@ def target_b_c_pose(
     left_tomato_z_spin_offset_deg: float,
     approach_sign: float = 1.0,
     gripper_x_sign: float = -1.0,
+    base_y_shift: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float, float], dict[str, object]]:
     entry = tomato_layout_entry(
         target_index,
@@ -256,6 +259,7 @@ def target_b_c_pose(
         taught_tomato_z_spin_deg,
         right_tomato_z_spin_offset_deg,
         left_tomato_z_spin_offset_deg,
+        base_y_shift=base_y_shift,
     )
     object_position = np.array(entry["position"], dtype=float)
     tomato_rotation = np.array(entry["tomato_rotation"], dtype=float)
@@ -296,6 +300,7 @@ def target_b_pose(
     left_tomato_z_spin_offset_deg: float,
     approach_sign: float = 1.0,
     gripper_x_sign: float = -1.0,
+    base_y_shift: float = 0.0,
 ) -> tuple[np.ndarray, tuple[float, float, float, float], dict[str, object]]:
     b_pos, _, quat_xyzw, entry = target_b_c_pose(
         target_index,
@@ -306,6 +311,7 @@ def target_b_pose(
         left_tomato_z_spin_offset_deg,
         approach_sign=approach_sign,
         gripper_x_sign=gripper_x_sign,
+        base_y_shift=base_y_shift,
     )
     return b_pos, quat_xyzw, entry
 
@@ -418,7 +424,7 @@ class CuroboReplay(Node):
         goal = FollowJointTrajectory.Goal()
         goal.trajectory = trajectory
         self.get_logger().info(
-            f"Sending cuRobo B-pose trajectory: points={len(trajectory.points)} duration={duration_sec:.2f}s"
+            f"Sending joint trajectory: points={len(trajectory.points)} duration={duration_sec:.2f}s"
         )
         future = self.client.send_goal_async(goal)
         rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)

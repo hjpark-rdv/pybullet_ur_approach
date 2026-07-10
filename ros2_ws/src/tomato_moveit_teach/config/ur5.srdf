@@ -11,12 +11,12 @@
   </group>
 
   <group_state name="home" group="ur5_arm">
-    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
-    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
-    <joint name="elbow_joint" value="1.7815454700655498"/>
-    <joint name="wrist_1_joint" value="1.5296236766370754"/>
-    <joint name="wrist_2_joint" value="1.5714380175053146"/>
-    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
+    <joint name="shoulder_pan_joint" value="-1.4379491029641744"/>
+    <joint name="shoulder_lift_joint" value="-1.1907401577003016"/>
+    <joint name="elbow_joint" value="-2.116742584205267"/>
+    <joint name="wrist_1_joint" value="-1.3810410438314462"/>
+    <joint name="wrist_2_joint" value="1.5765461198564021"/>
+    <joint name="wrist_3_joint" value="-8.504489148035646e-05"/>
   </group_state>
 
   <group_state name="camera_pose_1" group="ur5_arm">
@@ -29,23 +29,23 @@
   </group_state>
 
   <group_state name="home_right" group="ur5_arm">
-    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
-    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
-    <joint name="elbow_joint" value="1.7815454700655498"/>
-    <joint name="wrist_1_joint" value="1.5296236766370754"/>
-    <joint name="wrist_2_joint" value="1.5714380175053146"/>
-    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
+    <joint name="shoulder_pan_joint" value="-1.4379491029641744"/>
+    <joint name="shoulder_lift_joint" value="-1.1907401577003016"/>
+    <joint name="elbow_joint" value="-2.116742584205267"/>
+    <joint name="wrist_1_joint" value="-1.3810410438314462"/>
+    <joint name="wrist_2_joint" value="1.5765461198564021"/>
+    <joint name="wrist_3_joint" value="-8.504489148035646e-05"/>
   </group_state>
 
   <group_state name="home" group="ur5_harvest">
-    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
-    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
-    <joint name="elbow_joint" value="1.7815454700655498"/>
-    <joint name="wrist_1_joint" value="1.5296236766370754"/>
-    <joint name="wrist_2_joint" value="1.5714380175053146"/>
-    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
-    <joint name="tool_bend_joint" value="0.7853274181506107"/>
-    <joint name="tool_gripper_z_joint" value="0.00013821118953632447"/>
+    <joint name="shoulder_pan_joint" value="-1.4379491029641744"/>
+    <joint name="shoulder_lift_joint" value="-1.1907401577003016"/>
+    <joint name="elbow_joint" value="-2.116742584205267"/>
+    <joint name="wrist_1_joint" value="-1.3810410438314462"/>
+    <joint name="wrist_2_joint" value="1.5765461198564021"/>
+    <joint name="wrist_3_joint" value="-8.504489148035646e-05"/>
+    <joint name="tool_bend_joint" value="0.6673960827876584"/>
+    <joint name="tool_gripper_z_joint" value="0.035107627975484376"/>
   </group_state>
 
   <group_state name="camera_pose_1" group="ur5_harvest">
@@ -60,14 +60,14 @@
   </group_state>
 
   <group_state name="home_right" group="ur5_harvest">
-    <joint name="shoulder_pan_joint" value="-1.4697272500599503"/>
-    <joint name="shoulder_lift_joint" value="-1.709368339146288"/>
-    <joint name="elbow_joint" value="1.7815454700655498"/>
-    <joint name="wrist_1_joint" value="1.5296236766370754"/>
-    <joint name="wrist_2_joint" value="1.5714380175053146"/>
-    <joint name="wrist_3_joint" value="-0.07934115505435917"/>
-    <joint name="tool_bend_joint" value="0.7853274181506107"/>
-    <joint name="tool_gripper_z_joint" value="0.00013821118953632447"/>
+    <joint name="shoulder_pan_joint" value="-1.4379491029641744"/>
+    <joint name="shoulder_lift_joint" value="-1.1907401577003016"/>
+    <joint name="elbow_joint" value="-2.116742584205267"/>
+    <joint name="wrist_1_joint" value="-1.3810410438314462"/>
+    <joint name="wrist_2_joint" value="1.5765461198564021"/>
+    <joint name="wrist_3_joint" value="-8.504489148035646e-05"/>
+    <joint name="tool_bend_joint" value="0.6673960827876584"/>
+    <joint name="tool_gripper_z_joint" value="0.035107627975484376"/>
   </group_state>
 
   <disable_collisions link1="base_link" link2="base_link_inertia" reason="Adjacent"/>
